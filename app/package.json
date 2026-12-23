@@ -6,10 +6,11 @@
   "main": "index.ts",
   "scripts": {
     "start": "expo start",
-    "android": "expo start --android",
+    "android": "expo run:android",
     "prebuild:android": "expo prebuild --platform android",
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --test test/core.test.ts"
+    "test": "node --experimental-strip-types --test test/core.test.ts",
+    "ios": "expo run:ios"
   },
   "dependencies": {
     "expo": "~52.0.0",
