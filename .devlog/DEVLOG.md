@@ -1,0 +1,61 @@
+# Project DevLog (Milestones & Changes)
+
+> 规则：
+> 1. 按“任务/里程碑”聚合记录，禁止记单条 shell 命令或碎片尝试。
+> 2. 每个条目必须包含：时间、动机、核心动作、最终影响与关联文件。
+
+---
+
+## [2026-12-22] 需求调研与方案设计定稿
+
+- **背景/动机**: 用户想要自研原生手机 App，替代 AI-HUB（网页端对话模式无终端；原生对话在 DSH 0.3.0-rc.4 有兼容问题），要求 EasyTier 直连、斜杠命令、终端、锁屏通知，且可长期自己修改。
+- **核心操作**:
+  1. 调研 AI-HUB（宿主插件 MIT、App 闭源）、dsh-zen-remote（MIT/PWA/Web Push 需 HTTPS）、dsh-pocket（GPL/无通知）、ds-harness-remote（MIT/RN App/无 DSH 斜杠命令）、dsh-notifier、dsh-mobile-push-notify、dsh-mobile-link。
+  2. 确认 EasyTier 默认 10.126.126.0/24 可被 zen-remote 私网墙放行；确认 AI-HUB 用原生 APNs 推送（独立于 EasyTier 数据面）。
+  3. 选定 React Native + Expo（TypeScript）客户端 + 自研宿主插件；终端用 xterm.js 组件；通知首版 Android 前台服务 + 本地通知。
+  4. 写出 `docs/requirements-and-design.md`；初始化 devlog 与两篇 AgDR（框架选型、架构路线）。
+- **影响/结果**: 方案设计完成，尚未写代码；待用户确认待确认项后进入 M0。
+- **关联文件**:
+  - `docs/requirements-and-design.md`
+  - `.devlog/decisions/0001-app-framework-react-native-expo.md`
+  - `.devlog/decisions/0002-architecture-self-built-host-plugin-and-native-app.md`
+
+---
+
+## [2026-12-23] M0-A Host 配对、会话与命令桥完成
+
+- **背景/动机**: 实现首个可验证 Host 里程碑，并修正配对凭据、命令分派、请求断连与双版本兼容边界。
+- **核心操作**:
+  1. 建成独立 HTTP(S) listener；按精确 loopback/私网地址绑定；TLS 证书 pin、配对码 loopback bootstrap、一次性设备令牌哈希与撤销均已覆盖。`webServer` 明确为 bootstrap 路由硬依赖，AI-HUB profile 未改动。
+  2. 配对/撤销写入通过 credential snapshot 比较与串行队列保护；失败回滚内存态；配对码过期时间持久化哈希元数据，消费码历史无固定 4096 条截断。
+  3. 补齐 Session 创建参数、Host/设备命名空间 requestId、命令 `definitionId`/`commandId`、RemoteError 稳定 HTTP code、断连 abort、卸载时等待 credential 写入。
+  4. 以故障注入和 loopback/私网 TLS 路径验证，分别在 DSH `0.2.2-rc.3`、`0.3.0-rc.4` 运行 Host 集成与契约测试。
+- **影响/结果**: M0-A 基础接口已通过；后续回归扩为核心 8/8、Host 集成两版各 25/25、DSH 契约 2/2。M0-B Host stream/answerer 基础随下一条记录；App、真机 TLS pin、M0-C PTY 尚未完成。
+- **关联文件**:
+  - `host-plugin/index.js`
+  - `host-plugin/core.js`
+  - `host-plugin/test/core.test.mjs`
+  - `host-plugin/test/host-routes.test.mjs`
+  - `docs/requirements-and-design.md`
+  - `host-plugin/README.md`
+
+---
+
+## [2026-12-23] M0-B Host live stream and interaction foundation
+
+- **背景/动机**: 让原生客户端可消费连续 Session 更新，并在手机在线期间参与 DSH 审批与用户提问；配对与长连接必须可撤销、可取消并能跨 DSH 两个目标版本。
+- **核心操作**:
+  1. 新增 SSE `session/follow`：以 DSH opening snapshot/cursor 起步，输出 durable event 和 assistant stream；客户端断线会中止 follow，单 frame 2 MiB 上限，背压 drain 5 秒超时关闭。
+  2. `/session/messages` 增加 `throughSeq` fixed cut；应用层后续按 `(instanceId, sessionId, seq)` 倒查 backfill、检查 gap、去重。
+  3. 加入 `approval/request` 与 `user-questions/request` waterfall answerer；在线 stream 时公开短期 `/interactions` 请求，首个有效回答认领；最后一个手机 stream 断开/插件卸载会委托给 DSH 后续 answerer。continued timed question 使用官方 `userQuestions.answer(agent, callId, answer)`。
+  4. `/devices/revoke` 现在终止该设备所有活动 stream / 请求；配对 nonce 支持响应丢失后确定性恢复同一 token。
+  5. pairing code hash 改为 HMAC；pepper 来自稳定、独立于 pairing record 的 Host 进程环境 ref；record v2 固化 pepper fingerprint，v1 旧 SHA-256 denylist 与到期时间在迁移中保留，pepper 改变时 fail closed。
+- **影响/结果**: 最新回归核心 8/8、DSH `0.2.2-rc.3` Host 25/25、`0.3.0-rc.4` Host 25/25、契约 2/2。App cursor catch-up、真实 DSH 实例外部交互流、SSE 背压超限直接测试、Android UI/通知仍待实现或验证。
+- **关联文件**:
+  - `host-plugin/index.js`
+  - `host-plugin/core.js`
+  - `host-plugin/test/core.test.mjs`
+  - `host-plugin/test/host-routes.test.mjs`
+  - `host-plugin/test/dsh-version-contract.test.mjs`
+  - `host-plugin/README.md`
+  - `docs/requirements-and-design.md`

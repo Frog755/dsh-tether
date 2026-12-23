@@ -1,0 +1,29 @@
+# Binary reference APK (not source code)
+base.apk
+*.apk
+*.aab
+
+# Dependencies
+node_modules/
+
+# Build / Expo / native generated artifacts
+.expo/
+dist/
+web-build/
+*.tsbuildinfo
+
+# Secrets / TLS / local env
+*.pem
+*.key
+*.crt
+*.p12
+*.jks
+*.keystore
+.env
+.env.*
+!.env.example
+
+# Logs & OS junk
+*.log
+.DS_Store
+Thumbs.db
