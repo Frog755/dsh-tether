@@ -10,6 +10,7 @@ import {
 import { WebView } from 'react-native-webview';
 import * as Clipboard from 'expo-clipboard';
 import type { AppTheme } from '../theme.ts';
+import { DshUiBlock, parseDshUiPayload } from './DshUiBlock.tsx';
 
 interface Props {
   text: string;
@@ -231,7 +232,8 @@ function renderInline(
   return nodes;
 }
 
-const PREVIEWABLE_LANGS = new Set(['html', 'htm', 'svg', 'dsh-ui', 'ui', 'widget']);
+const DSH_UI_LANGS = new Set(['dsh-ui', 'ui', 'widget']);
+const HTML_PREVIEW_LANGS = new Set(['html', 'htm', 'svg']);
 
 function buildPreviewHtml(lang: string, content: string, theme: AppTheme): string {
   const lower = lang.toLowerCase();
@@ -264,13 +266,26 @@ const CodeBlock = React.memo(function CodeBlock({
   theme: AppTheme;
 }) {
   const [copied, setCopied] = useState(false);
-  const canPreview = PREVIEWABLE_LANGS.has(lang.toLowerCase()) || /^\s*<(?:svg|div|section|table|!doctype html|html)[\s>]/i.test(content);
-  const [showPreview, setShowPreview] = useState(canPreview);
+  const lowerLang = lang.toLowerCase();
+  const dshUiItems = useMemo(() => {
+    if (DSH_UI_LANGS.has(lowerLang)) return parseDshUiPayload(content);
+    if ((!lowerLang || lowerLang === 'json') && content.trim().startsWith('{') && content.includes('"items"')) {
+      return parseDshUiPayload(content);
+    }
+    return null;
+  }, [content, lowerLang]);
+  const isHtmlPreview =
+    !dshUiItems &&
+    (HTML_PREVIEW_LANGS.has(lowerLang) ||
+      (!DSH_UI_LANGS.has(lowerLang) && /^\s*<(?:svg|div|section|table|!doctype html|html)[\s>]/i.test(content)));
+  const canPreview = Boolean(dshUiItems) || isHtmlPreview;
+  const [forceSource, setForceSource] = useState(false);
+  const showPreview = canPreview && !forceSource;
   const [webHeight, setWebHeight] = useState(140);
 
   const previewHtml = useMemo(
-    () => (canPreview ? buildPreviewHtml(lang, content, theme) : ''),
-    [canPreview, content, lang, theme],
+    () => (isHtmlPreview ? buildPreviewHtml(lang, content, theme) : ''),
+    [content, isHtmlPreview, lang, theme],
   );
 
   const handleCopy = async () => {
@@ -287,7 +302,7 @@ const CodeBlock = React.memo(function CodeBlock({
         </Text>
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
           {canPreview ? (
-            <TouchableOpacity onPress={() => setShowPreview(v => !v)} hitSlop={{ top: 6, bottom: 6, left: 8, right: 8 }}>
+            <TouchableOpacity onPress={() => setForceSource(v => !v)} hitSlop={{ top: 6, bottom: 6, left: 8, right: 8 }}>
               <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '600' }}>
                 {showPreview ? '源码' : '预览'}
               </Text>
@@ -300,7 +315,9 @@ const CodeBlock = React.memo(function CodeBlock({
           </TouchableOpacity>
         </View>
       </View>
-      {canPreview && showPreview ? (
+      {dshUiItems && showPreview ? (
+        <DshUiBlock items={dshUiItems} theme={theme} />
+      ) : isHtmlPreview && showPreview ? (
         <View style={{ height: webHeight, backgroundColor: theme.surface }}>
           <WebView
             source={{ html: previewHtml }}

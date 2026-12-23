@@ -89,7 +89,13 @@ export const DrawerModal = React.memo(function DrawerModal({
   const [showAddWorkspace, setShowAddWorkspace] = useState(false);
   const [collapsedWs, setCollapsedWs] = useState<Record<string, boolean>>({});
   const [expandedWsAll, setExpandedWsAll] = useState<Record<string, boolean>>({});
-  const [expandedOtherHosts, setExpandedOtherHosts] = useState<Record<string, boolean>>({});
+  // Peer-level device expand/collapse: active host defaults expanded; others default collapsed.
+  const [hostExpanded, setHostExpanded] = useState<Record<string, boolean>>({});
+  // Track sessions removed from "最近对话" (keyed by `${instanceId}:${sessionId}` -> updatedAt when dismissed).
+  const [dismissedRecent, setDismissedRecent] = useState<Record<string, number>>({});
+  // Track sessions that recently transitioned from running -> completed (green dot marker).
+  const prevRunningRef = useRef<Record<string, boolean>>({});
+  const [completedRecentAt, setCompletedRecentAt] = useState<Record<string, number>>({});
   const [menuSession, setMenuSession] = useState<SessionSummary | null>(null);
   const [renameTarget, setRenameTarget] = useState<SessionSummary | null>(null);
   const [menuWorkspace, setMenuWorkspace] = useState<WorkspaceView | null>(null);
@@ -164,14 +170,124 @@ export const DrawerModal = React.memo(function DrawerModal({
       .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
   }, [cache.sessions, archivedSet, query]);
 
-  const attentionSessions = useMemo(() => {
-    // 关注会话：只按「运行中优先 + 最近更新时间」排序，不把很久以前的置顶会话塞进关注区
-    const byRecent = [...activeSessions].sort((a, b) => {
-      if (Boolean(a.running) !== Boolean(b.running)) return a.running ? -1 : 1;
-      return (b.updatedAt ?? 0) - (a.updatedAt ?? 0);
+  const RECENT_WINDOW_MS = 30 * 60_000;
+
+  const allHosts = useMemo(
+    () => (profiles && profiles.length > 0 ? profiles : [activeProfile]),
+    [activeProfile, profiles],
+  );
+
+  // Detect running -> completed transitions across all paired devices.
+  useEffect(() => {
+    const prev = prevRunningRef.current;
+    const nextRunning: Record<string, boolean> = {};
+    const newlyCompleted: string[] = [];
+    for (const host of allHosts) {
+      const hCache = host.instanceId === activeProfile.instanceId ? cache : allCaches?.[host.instanceId];
+      for (const s of hCache?.sessions || []) {
+        const key = `${host.instanceId}:${s.sessionId}`;
+        const isRun = Boolean(s.running);
+        nextRunning[key] = isRun;
+        if (prev[key] && !isRun) newlyCompleted.push(key);
+      }
+    }
+    prevRunningRef.current = nextRunning;
+    if (newlyCompleted.length > 0) {
+      const now = Date.now();
+      setCompletedRecentAt(cur => {
+        const merged = { ...cur };
+        for (const k of newlyCompleted) merged[k] = now;
+        return merged;
+      });
+    }
+  }, [activeProfile.instanceId, allCaches, allHosts, cache]);
+
+  // Helper to build workspace groups for ANY device (active or secondary).
+  const buildHostGroups = (
+    hostCache: DrawerCacheData | undefined,
+    q: string,
+  ) => {
+    const archivedSetForHost = new Set(hostCache?.archivedIds || []);
+    const pinnedForHost = new Map((hostCache?.pinnedIds || []).map((id, i) => [id, i]));
+    const sessions = [...(hostCache?.sessions || [])]
+      .filter(s => {
+        if (archivedSetForHost.has(s.sessionId)) return false;
+        if (s.blank || s.origin === 'subagent' || s.parentSessionId) return false;
+        if (!q) return true;
+        return `${getSessionTitle(s)} ${s.cwd || ''} ${s.sessionId}`.toLowerCase().includes(q);
+      })
+      .sort((a, b) => {
+        const pa = pinnedForHost.get(a.sessionId);
+        const pb = pinnedForHost.get(b.sessionId);
+        if (pa !== undefined && pb !== undefined) return pa - pb;
+        if (pa !== undefined) return -1;
+        if (pb !== undefined) return 1;
+        return (b.updatedAt ?? 0) - (a.updatedAt ?? 0);
+      });
+
+    const normPath = (p?: string) => (p ? p.replace(/\/+$/, '') : '');
+    const claimed = new Set<string>();
+    const groups = (hostCache?.workspaces || []).map(ws => {
+      const byId = new Set(ws.sessionIds || []);
+      const wsNorm = normPath(ws.path);
+      const members = sessions.filter(s => {
+        if (byId.has(s.sessionId)) return true;
+        const projCwd =
+          typeof s.projections?.values?.workingDirectory === 'string'
+            ? s.projections.values.workingDirectory
+            : undefined;
+        const scwd = normPath(s.cwd || projCwd);
+        return Boolean(wsNorm && scwd && scwd === wsNorm);
+      });
+      for (const m of members) claimed.add(m.sessionId);
+      return { workspace: ws, sessions: members };
     });
-    return byRecent.slice(0, 2);
-  }, [activeSessions]);
+    const ungrouped = sessions.filter(s => !claimed.has(s.sessionId));
+    return { sessions, groups, ungrouped };
+  };
+
+  // 最近对话：仅保留 30 分钟内活跃、运行中、刚刚完成任务或有特殊状态的对话（跨所有设备）
+  const recentSessions = useMemo(() => {
+    const now = Date.now();
+    const list: Array<{
+      host: HostProfile;
+      session: SessionSummary;
+      key: string;
+      status: 'running' | 'completed';
+    }> = [];
+    for (const host of allHosts) {
+      const hCache = host.instanceId === activeProfile.instanceId ? cache : allCaches?.[host.instanceId];
+      const hostArchived = new Set(hCache?.archivedIds || []);
+      for (const s of hCache?.sessions || []) {
+        if (hostArchived.has(s.sessionId)) continue;
+        if (s.blank || s.origin === 'subagent' || s.parentSessionId) continue;
+        const key = `${host.instanceId}:${s.sessionId}`;
+        const updatedAt = s.updatedAt ?? 0;
+        const isRunning = Boolean(s.running);
+        const completedAt = completedRecentAt[key] ?? 0;
+        const isRecentlyCompleted = completedAt > 0 && now - completedAt <= RECENT_WINDOW_MS;
+        const isWithin30m = updatedAt > 0 && now - updatedAt <= RECENT_WINDOW_MS;
+        if (!isRunning && !isRecentlyCompleted && !isWithin30m) continue;
+        const dismissedAt = dismissedRecent[key];
+        // Reappear automatically if the session received new activity after dismissal.
+        if (!isRunning && dismissedAt !== undefined && Math.max(updatedAt, completedAt) <= dismissedAt) {
+          continue;
+        }
+        list.push({
+          host,
+          session: s,
+          key,
+          status: isRunning ? 'running' : 'completed',
+        });
+      }
+    }
+    return list
+      .sort((a, b) => {
+        if ((a.status === 'running') !== (b.status === 'running')) return a.status === 'running' ? -1 : 1;
+        return (b.session.updatedAt ?? 0) - (a.session.updatedAt ?? 0);
+      })
+      .slice(0, 6);
+  }, [activeProfile.instanceId, allCaches, allHosts, cache, completedRecentAt, dismissedRecent]);
 
   const workspaceGroups = useMemo(() => {
     const normPath = (p?: string) => (p ? p.replace(/\/+$/, '') : '');
@@ -363,50 +479,106 @@ export const DrawerModal = React.memo(function DrawerModal({
           </TouchableOpacity>
         ) : null}
         <View style={[styles.attentionWrap, { borderBottomColor: theme.divider }]}>
-          <TouchableOpacity
-            style={styles.attentionHeader}
-            onPress={() => setAttentionOpen(v => !v)}
-            activeOpacity={0.7}
-          >
-            <Text style={[styles.attentionTitle, { color: theme.text }]}>关注会话</Text>
-            <DshIcon
-              name={attentionOpen ? 'ChevronDown' : 'ChevronRight'}
-              size={15}
-              color={theme.textMuted}
-            />
-          </TouchableOpacity>
-          {attentionOpen && attentionSessions.length > 0 ? (
+          <View style={styles.attentionHeaderRow}>
+            <TouchableOpacity
+              style={styles.attentionHeader}
+              onPress={() => setAttentionOpen(v => !v)}
+              activeOpacity={0.7}
+            >
+              <Text style={[styles.attentionTitle, { color: theme.text }]}>
+                最近对话{recentSessions.length > 0 ? ` (${recentSessions.length})` : ''}
+              </Text>
+              <DshIcon
+                name={attentionOpen ? 'ChevronDown' : 'ChevronRight'}
+                size={15}
+                color={theme.textMuted}
+              />
+            </TouchableOpacity>
+            {attentionOpen && recentSessions.length >= 2 ? (
+              <TouchableOpacity
+                hitSlop={{ top: 6, bottom: 6, left: 8, right: 8 }}
+                onPress={() => {
+                  const now = Date.now();
+                  setDismissedRecent(prev => {
+                    const next = { ...prev };
+                    for (const item of recentSessions) {
+                      if (item.status !== 'running') {
+                        next[item.key] = Math.max(item.session.updatedAt ?? 0, completedRecentAt[item.key] ?? 0, now);
+                      }
+                    }
+                    return next;
+                  });
+                }}
+              >
+                <Text style={{ color: theme.textMuted, fontSize: 11.5 }}>清空</Text>
+              </TouchableOpacity>
+            ) : null}
+          </View>
+          {attentionOpen && recentSessions.length > 0 ? (
             <View style={styles.attentionList}>
-              {attentionSessions.map(item => (
-                <TouchableOpacity
-                  key={`att-${item.sessionId}`}
-                  style={styles.attentionRow}
-                  onPress={() => {
-                    onClose();
-                    onSelectSession(item);
-                  }}
-                  activeOpacity={0.65}
-                >
-                  <View
-                    style={[
-                      styles.attDot,
-                      { backgroundColor: item.running ? theme.success : theme.textMuted },
-                    ]}
-                  />
-                  <View style={{ flex: 1 }}>
-                    <Text style={[styles.attTitle, { color: theme.text }]} numberOfLines={1}>
-                      {getSessionTitle(item)}
-                    </Text>
-                    <Text style={[styles.attSub, { color: theme.textMuted }]} numberOfLines={1}>
-                      {pathBasename(item.cwd) || activeProfile.label}
-                    </Text>
+              {recentSessions.map(entry => {
+                const { host, session: item, key, status } = entry;
+                const isOtherHost = host.instanceId !== activeProfile.instanceId;
+                return (
+                  <View key={`recent-${key}`} style={styles.attentionRow}>
+                    <TouchableOpacity
+                      style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 9 }}
+                      onPress={() => {
+                        onClose();
+                        if (isOtherHost && onSelectHostSession) {
+                          onSelectHostSession(host.instanceId, item);
+                        } else {
+                          onSelectSession(item);
+                        }
+                      }}
+                      activeOpacity={0.65}
+                    >
+                      <View
+                        style={[
+                          styles.attDot,
+                          {
+                            backgroundColor:
+                              status === 'running' ? theme.accent : theme.success,
+                          },
+                        ]}
+                      />
+                      <View style={{ flex: 1 }}>
+                        <Text style={[styles.attTitle, { color: theme.text }]} numberOfLines={1}>
+                          {getSessionTitle(item)}
+                        </Text>
+                        <Text style={[styles.attSub, { color: theme.textMuted }]} numberOfLines={1}>
+                          {allHosts.length > 1
+                            ? `${host.label} · ${pathBasename(item.cwd) || '会话'}`
+                            : pathBasename(item.cwd) || host.label}
+                        </Text>
+                      </View>
+                      <Text style={[styles.timeText, { color: theme.textMuted }]}>
+                        {status === 'running' ? '运行中' : formatRelativeTime(item.updatedAt)}
+                      </Text>
+                    </TouchableOpacity>
+                    {status !== 'running' ? (
+                      <TouchableOpacity
+                        accessibilityLabel="从最近对话移除"
+                        style={styles.dismissBtn}
+                        hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
+                        onPress={() =>
+                          setDismissedRecent(prev => ({
+                            ...prev,
+                            [key]: Math.max(item.updatedAt ?? 0, completedRecentAt[key] ?? 0, Date.now()),
+                          }))
+                        }
+                      >
+                        <Text style={{ color: theme.textMuted, fontSize: 13 }}>✕</Text>
+                      </TouchableOpacity>
+                    ) : null}
                   </View>
-                  <Text style={[styles.timeText, { color: theme.textMuted }]}>
-                    {formatRelativeTime(item.updatedAt)}
-                  </Text>
-                </TouchableOpacity>
-              ))}
+                );
+              })}
             </View>
+          ) : attentionOpen ? (
+            <Text style={{ color: theme.textMuted, fontSize: 12, paddingTop: 2, paddingBottom: 4 }}>
+              30 分钟内暂无活跃或刚完成的对话
+            </Text>
           ) : null}
         </View>
 
@@ -456,40 +628,8 @@ export const DrawerModal = React.memo(function DrawerModal({
           </View>
         ) : null}
 
-        {/* 3. Device Row (clean device name without emoji prefix + latency + add workspace) */}
-        <View style={[styles.deviceRow, { borderBottomColor: theme.divider }]}>
-          <View
-            style={[
-              styles.deviceStatusDot,
-              {
-                backgroundColor:
-                  cache.online === false ? theme.warning : cache.online === true ? theme.success : theme.textMuted,
-              },
-            ]}
-          />
-          <Text style={[styles.deviceName, { color: theme.text }]} numberOfLines={1}>
-            {activeProfile.label}
-          </Text>
-          <View style={{ flex: 1 }} />
-          {cache.pingMs !== null ? (
-            <View style={styles.latencyBox}>
-              <Text style={{ color: theme.textSecondary, fontSize: 11.5, fontWeight: '600' }}>
-                {cache.pingMs} ms
-              </Text>
-              <View style={styles.signalBars}>
-                <View style={[styles.bar, { height: 4, backgroundColor: theme.success }]} />
-                <View style={[styles.bar, { height: 7, backgroundColor: theme.success }]} />
-                <View style={[styles.bar, { height: 10, backgroundColor: theme.success }]} />
-              </View>
-            </View>
-          ) : null}
-          <TouchableOpacity style={styles.iconBtn} onPress={() => setShowAddWorkspace(true)}>
-            <DshIcon name="FolderPlus" size={19} color={theme.textSecondary} />
-          </TouchableOpacity>
-        </View>
-
-        {/* 4. Instant Cached Workspace & Session Tree */}
-        {!cache.loaded && cache.sessions.length === 0 ? (
+        {/* 3. Peer-level Device -> Workspace -> Session Tree */}
+        {!cache.loaded && cache.sessions.length === 0 && allHosts.length === 1 ? (
           <View style={styles.center}>
             <ActivityIndicator color={theme.accent} />
           </View>
@@ -497,171 +637,78 @@ export const DrawerModal = React.memo(function DrawerModal({
           <ScrollView ref={scrollRef} contentContainerStyle={styles.treeBody} showsVerticalScrollIndicator={false}>
             {tab === 'workspaces' ? (
               <>
-                {workspaceGroups.groups.map(({ workspace, sessions }) => {
-                  const isCreating = creatingCwd === workspace.workspaceId || creatingCwd === workspace.path;
-                  const isCollapsed = !query.trim() && Boolean(collapsedWs[workspace.workspaceId]);
-                  const showAll = Boolean(query.trim()) || Boolean(expandedWsAll[workspace.workspaceId]);
-                  const visibleMembers = isCollapsed ? [] : showAll ? sessions : sessions.slice(0, 6);
-                  const hiddenCount = isCollapsed ? 0 : sessions.length - visibleMembers.length;
-                  return (
-                    <View key={workspace.workspaceId} style={styles.wsBlock}>
-                      <View style={styles.wsHeader}>
-                        <TouchableOpacity
-                          accessibilityLabel={`展开或收起工作区 ${workspace.title}`}
-                          style={styles.wsTitleHit}
-                          activeOpacity={0.65}
-                          onPress={() =>
-                            setCollapsedWs(prev => ({
-                              ...prev,
-                              [workspace.workspaceId]: !prev[workspace.workspaceId],
-                            }))
-                          }
-                        >
-                          <View style={{ marginRight: 5 }}>
-                            <DshIcon
-                              name={isCollapsed ? 'ChevronRight' : 'ChevronDown'}
-                              size={13}
-                              color={theme.textMuted}
-                            />
-                          </View>
-                          <View style={{ marginRight: 6 }}>
-                            <DshIcon name="Folder" size={16} color={theme.textSecondary} />
-                          </View>
-                          <Text style={[styles.wsTitle, { color: theme.text }]} numberOfLines={1}>
-                            {workspace.title}
-                          </Text>
-                          {isCollapsed && sessions.length > 0 ? (
-                            <Text style={{ color: theme.textMuted, fontSize: 11.5, marginLeft: 5 }}>
-                              {sessions.length}
-                            </Text>
-                          ) : null}
-                        </TouchableOpacity>
-                        <TouchableOpacity
-                          accessibilityLabel={`工作区 ${workspace.title} 更多操作`}
-                          style={styles.wsMoreBtn}
-                          onPress={() => setMenuWorkspace(workspace)}
-                        >
-                          <DshIcon name="DotsHorizontalMoreMenu" size={16} color={theme.textMuted} />
-                        </TouchableOpacity>
-                        <TouchableOpacity
-                          accessibilityLabel={`在 ${workspace.title} 新建对话`}
-                          style={[styles.newChatPill, { flexDirection: 'row', alignItems: 'center', gap: 4 }]}
-                          onPress={() => void handleNewChatIn(workspace.path, workspace.workspaceId)}
-                          disabled={Boolean(creatingCwd)}
-                        >
-                          {isCreating ? (
-                            <ActivityIndicator size="small" color={theme.accent} />
-                          ) : (
-                            <>
-                              <DshIcon name="PlusCircle" size={15} color={theme.textSecondary} />
-                              <Text style={{ color: theme.textSecondary, fontSize: 13, fontWeight: '500' }}>
-                                对话
-                              </Text>
-                            </>
-                          )}
-                        </TouchableOpacity>
-                      </View>
-                      {visibleMembers.map(s => renderSessionRow(s, true))}
-                      {!isCollapsed && hiddenCount > 0 ? (
-                        <TouchableOpacity
-                          style={styles.expandMoreRow}
-                          onPress={() =>
-                            setExpandedWsAll(prev => ({ ...prev, [workspace.workspaceId]: true }))
-                          }
-                        >
-                          <Text style={{ color: theme.textMuted, fontSize: 12.5 }}>
-                            展开其余 {hiddenCount} 条 ⌄
-                          </Text>
-                        </TouchableOpacity>
-                      ) : !isCollapsed && sessions.length > 6 && !query.trim() ? (
-                        <TouchableOpacity
-                          style={styles.expandMoreRow}
-                          onPress={() =>
-                            setExpandedWsAll(prev => ({ ...prev, [workspace.workspaceId]: false }))
-                          }
-                        >
-                          <Text style={{ color: theme.textMuted, fontSize: 12.5 }}>收起 ⌃</Text>
-                        </TouchableOpacity>
-                      ) : null}
-                    </View>
-                  );
-                })}
+                {allHosts.map((host, hostIdx) => {
+                  const isActiveHost = host.instanceId === activeProfile.instanceId;
+                  const hostCache = isActiveHost ? cache : allCaches?.[host.instanceId];
+                  const q = query.trim().toLowerCase();
+                  const isHostExpanded = Boolean(q) || (hostExpanded[host.instanceId] ?? isActiveHost);
+                  const { sessions: hostSessions, groups: hostWsGroups, ungrouped: hostUngrouped } =
+                    buildHostGroups(hostCache, q);
 
-                {workspaceGroups.ungrouped.length > 0 ? (
-                  <View style={styles.wsBlock}>
-                    <View style={styles.wsHeader}>
-                      <View style={{ marginRight: 7 }}>
-                        <DshIcon name="Chat" size={15} color={theme.textMuted} />
-                      </View>
-                      <Text style={[styles.wsTitle, { color: theme.textMuted }]}>其他会话</Text>
-                      <TouchableOpacity
-                        accessibilityLabel="新建对话"
-                        style={[styles.newChatPill, { flexDirection: 'row', alignItems: 'center', gap: 4 }]}
-                        onPress={() => void handleNewChatIn(undefined)}
-                        disabled={Boolean(creatingCwd)}
-                      >
-                        <DshIcon name="PlusCircle" size={15} color={theme.textSecondary} />
-                        <Text style={{ color: theme.textSecondary, fontSize: 13, fontWeight: '500' }}>对话</Text>
-                      </TouchableOpacity>
-                    </View>
-                    {workspaceGroups.ungrouped.map(s => renderSessionRow(s, true))}
-                  </View>
-                ) : null}
+                  const handleSelectAnySession = (s: SessionSummary) => {
+                    onClose();
+                    if (isActiveHost) onSelectSession(s);
+                    else if (onSelectHostSession) onSelectHostSession(host.instanceId, s);
+                  };
 
-                {activeSessions.length === 0 && workspaceGroups.groups.length === 0 ? (
-                  <View style={styles.center}>
-                    <Text style={{ color: theme.textMuted, fontSize: 13.5, marginBottom: 12 }}>暂无会话</Text>
-                    <TouchableOpacity
-                      style={[styles.emptyNewBtn, { backgroundColor: theme.accent }]}
-                      onPress={() => void handleNewChatIn(undefined)}
-                    >
-                      <Text style={{ color: theme.accentText, fontWeight: '700', fontSize: 13.5 }}>＋ 新建对话</Text>
-                    </TouchableOpacity>
-                  </View>
-                ) : null}
+                  const handleNewOnHost = async (cwd?: string, workspaceId?: string) => {
+                    if (isActiveHost) {
+                      await handleNewChatIn(cwd, workspaceId);
+                    } else if (onQuickNewChatOnHost) {
+                      onClose();
+                      await onQuickNewChatOnHost(host.instanceId, cwd, workspaceId);
+                    }
+                  };
 
-                {/* Other paired devices listed inline for one-tap seamless session switching */}
-                {(profiles || [])
-                  .filter(p => p.instanceId !== activeProfile.instanceId)
-                  .map(host => {
-                    const hostCache = allCaches?.[host.instanceId];
-                    const q = query.trim().toLowerCase();
-                    const hostArchived = new Set(hostCache?.archivedIds || []);
-                    const hostPinned = new Map((hostCache?.pinnedIds || []).map((id, i) => [id, i]));
-                    const hostSessions = [...(hostCache?.sessions || [])]
-                      .filter(s => {
-                        if (hostArchived.has(s.sessionId)) return false;
-                        if (s.blank || s.origin === 'subagent' || s.parentSessionId) return false;
-                        if (!q) return true;
-                        return `${getSessionTitle(s)} ${s.cwd || ''} ${s.sessionId} ${host.label}`.toLowerCase().includes(q);
-                      })
-                      .sort((a, b) => {
-                        const pa = hostPinned.get(a.sessionId);
-                        const pb = hostPinned.get(b.sessionId);
-                        if (pa !== undefined && pb !== undefined) return pa - pb;
-                        if (pa !== undefined) return -1;
-                        if (pb !== undefined) return 1;
-                        return (b.updatedAt ?? 0) - (a.updatedAt ?? 0);
-                      });
-                    const isExpanded = Boolean(q) || Boolean(expandedOtherHosts[host.instanceId]);
-                    const visibleHostSessions = isExpanded ? hostSessions.slice(0, 8) : [];
+                  const renderPeerSession = (s: SessionSummary, indented: boolean) => {
+                    if (isActiveHost) return renderSessionRow(s, indented);
+                    const sKey = `${host.instanceId}:${s.sessionId}`;
+                    const completedAt = completedRecentAt[sKey] ?? 0;
+                    const showDoneDot = !s.running && completedAt > 0 && Date.now() - completedAt <= RECENT_WINDOW_MS;
                     return (
-                      <View
-                        key={host.instanceId}
-                        style={[styles.otherHostBlock, { borderTopColor: theme.divider }]}
+                      <TouchableOpacity
+                        key={sKey}
+                        style={[styles.sessionRow, indented && styles.sessionRowIndented]}
+                        activeOpacity={0.65}
+                        onPress={() => handleSelectAnySession(s)}
                       >
+                        {s.running ? (
+                          <View style={[styles.liveDot, { backgroundColor: theme.accent }]} />
+                        ) : showDoneDot ? (
+                          <View style={[styles.liveDot, { backgroundColor: theme.success }]} />
+                        ) : null}
+                        <Text style={[styles.sessionTitle, { color: theme.text }]} numberOfLines={1}>
+                          {getSessionTitle(s)}
+                        </Text>
+                        <Text style={[styles.timeText, { color: theme.textMuted }]}>
+                          {formatRelativeTime(s.updatedAt)}
+                        </Text>
+                      </TouchableOpacity>
+                    );
+                  };
+
+                  return (
+                    <View
+                      key={host.instanceId}
+                      style={[
+                        styles.peerHostSection,
+                        hostIdx > 0 ? { borderTopColor: theme.divider, borderTopWidth: StyleSheet.hairlineWidth, paddingTop: 10 } : null,
+                      ]}
+                    >
+                      {/* Unified peer device header (identical for 9292, 19292, and any future server) */}
+                      <View style={styles.peerHostHeader}>
                         <TouchableOpacity
-                          style={styles.otherHostHeader}
+                          style={styles.peerHostHit}
                           activeOpacity={0.65}
                           onPress={() => {
-                            const nextOpen = !expandedOtherHosts[host.instanceId];
-                            setExpandedOtherHosts(prev => ({ ...prev, [host.instanceId]: nextOpen }));
+                            const nextOpen = !isHostExpanded;
+                            setHostExpanded(prev => ({ ...prev, [host.instanceId]: nextOpen }));
                             if (nextOpen && onRefreshHost) void onRefreshHost(host.instanceId);
                           }}
                         >
                           <DshIcon
-                            name={isExpanded ? 'ChevronDown' : 'ChevronRight'}
-                            size={13}
+                            name={isHostExpanded ? 'ChevronDown' : 'ChevronRight'}
+                            size={14}
                             color={theme.textMuted}
                           />
                           <View
@@ -677,67 +724,171 @@ export const DrawerModal = React.memo(function DrawerModal({
                               },
                             ]}
                           />
-                          <Text style={[styles.otherHostName, { color: theme.text }]} numberOfLines={1}>
+                          <Text style={[styles.deviceName, { color: theme.text }]} numberOfLines={1}>
                             {host.label}
                           </Text>
-                          {hostCache?.pingMs !== null && hostCache?.pingMs !== undefined ? (
-                            <Text style={{ color: theme.textMuted, fontSize: 11, fontWeight: '600' }}>
+                          {isActiveHost && allHosts.length > 1 ? (
+                            <View style={[styles.currentHostBadge, { backgroundColor: theme.accentSoft }]}>
+                              <Text style={{ color: theme.accent, fontSize: 10, fontWeight: '700' }}>当前</Text>
+                            </View>
+                          ) : null}
+                        </TouchableOpacity>
+                        {hostCache?.pingMs !== null && hostCache?.pingMs !== undefined ? (
+                          <View style={styles.latencyBox}>
+                            <Text style={{ color: theme.textSecondary, fontSize: 11.5, fontWeight: '600' }}>
                               {hostCache.pingMs} ms
                             </Text>
-                          ) : null}
-                          <View style={{ flex: 1 }} />
-                          <TouchableOpacity
-                            style={[styles.newChatPill, { flexDirection: 'row', alignItems: 'center', gap: 4 }]}
-                            onPress={() => {
-                              onClose();
-                              if (onQuickNewChatOnHost) {
-                                void onQuickNewChatOnHost(host.instanceId);
-                              }
-                            }}
-                          >
-                            <DshIcon name="PlusCircle" size={14} color={theme.textSecondary} />
-                            <Text style={{ color: theme.textSecondary, fontSize: 12.5, fontWeight: '500' }}>
-                              对话
-                            </Text>
-                          </TouchableOpacity>
-                        </TouchableOpacity>
-
-                        {isExpanded && !hostCache?.loaded ? (
-                          <View style={{ paddingVertical: 10, paddingLeft: 26 }}>
-                            <ActivityIndicator size="small" color={theme.accent} />
+                            <View style={styles.signalBars}>
+                              <View style={[styles.bar, { height: 4, backgroundColor: theme.success }]} />
+                              <View style={[styles.bar, { height: 7, backgroundColor: theme.success }]} />
+                              <View style={[styles.bar, { height: 10, backgroundColor: theme.success }]} />
+                            </View>
                           </View>
-                        ) : isExpanded && visibleHostSessions.length === 0 ? (
-                          <Text style={{ color: theme.textMuted, fontSize: 12.5, paddingVertical: 8, paddingLeft: 26 }}>
-                            {hostCache?.online === false ? '设备暂不可达' : '暂无会话'}
-                          </Text>
-                        ) : (
-                          visibleHostSessions.map(s => (
-                            <TouchableOpacity
-                              key={`${host.instanceId}:${s.sessionId}`}
-                              style={[styles.sessionRow, styles.sessionRowIndented]}
-                              activeOpacity={0.65}
-                              onPress={() => {
-                                onClose();
-                                if (onSelectHostSession) {
-                                  onSelectHostSession(host.instanceId, s);
-                                }
-                              }}
-                            >
-                              {s.running ? (
-                                <View style={[styles.liveDot, { backgroundColor: theme.success }]} />
-                              ) : null}
-                              <Text style={[styles.sessionTitle, { color: theme.text }]} numberOfLines={1}>
-                                {getSessionTitle(s)}
-                              </Text>
-                              <Text style={[styles.timeText, { color: theme.textMuted }]}>
-                                {formatRelativeTime(s.updatedAt)}
-                              </Text>
-                            </TouchableOpacity>
-                          ))
-                        )}
+                        ) : null}
+                        {isActiveHost ? (
+                          <TouchableOpacity style={styles.iconBtn} onPress={() => setShowAddWorkspace(true)}>
+                            <DshIcon name="FolderPlus" size={18} color={theme.textSecondary} />
+                          </TouchableOpacity>
+                        ) : null}
                       </View>
-                    );
-                  })}
+
+                      {isHostExpanded ? (
+                        <View style={styles.peerHostBody}>
+                          {!hostCache?.loaded && hostSessions.length === 0 ? (
+                            <View style={{ paddingVertical: 14, alignItems: 'center' }}>
+                              <ActivityIndicator size="small" color={theme.accent} />
+                            </View>
+                          ) : (
+                            <>
+                              {hostWsGroups.map(({ workspace, sessions }) => {
+                                const wsKey = `${host.instanceId}:${workspace.workspaceId}`;
+                                const isCreating = creatingCwd === workspace.workspaceId || creatingCwd === workspace.path;
+                                const isCollapsed = !q && Boolean(collapsedWs[wsKey]);
+                                const showAll = Boolean(q) || Boolean(expandedWsAll[wsKey]);
+                                const visibleMembers = isCollapsed ? [] : showAll ? sessions : sessions.slice(0, 6);
+                                const hiddenCount = isCollapsed ? 0 : sessions.length - visibleMembers.length;
+                                return (
+                                  <View key={wsKey} style={styles.wsBlock}>
+                                    <View style={styles.wsHeader}>
+                                      <TouchableOpacity
+                                        accessibilityLabel={`展开或收起工作区 ${workspace.title}`}
+                                        style={styles.wsTitleHit}
+                                        activeOpacity={0.65}
+                                        onPress={() =>
+                                          setCollapsedWs(prev => ({ ...prev, [wsKey]: !prev[wsKey] }))
+                                        }
+                                      >
+                                        <View style={{ marginRight: 5 }}>
+                                          <DshIcon
+                                            name={isCollapsed ? 'ChevronRight' : 'ChevronDown'}
+                                            size={13}
+                                            color={theme.textMuted}
+                                          />
+                                        </View>
+                                        <View style={{ marginRight: 6 }}>
+                                          <DshIcon name="Folder" size={15} color={theme.textSecondary} />
+                                        </View>
+                                        <Text style={[styles.wsTitle, { color: theme.text }]} numberOfLines={1}>
+                                          {workspace.title}
+                                        </Text>
+                                        {isCollapsed && sessions.length > 0 ? (
+                                          <Text style={{ color: theme.textMuted, fontSize: 11.5, marginLeft: 5 }}>
+                                            {sessions.length}
+                                          </Text>
+                                        ) : null}
+                                      </TouchableOpacity>
+                                      {isActiveHost ? (
+                                        <TouchableOpacity
+                                          accessibilityLabel={`工作区 ${workspace.title} 更多操作`}
+                                          style={styles.wsMoreBtn}
+                                          onPress={() => setMenuWorkspace(workspace)}
+                                        >
+                                          <DshIcon name="DotsHorizontalMoreMenu" size={16} color={theme.textMuted} />
+                                        </TouchableOpacity>
+                                      ) : null}
+                                      <TouchableOpacity
+                                        accessibilityLabel={`在 ${workspace.title} 新建对话`}
+                                        style={[styles.newChatPill, { flexDirection: 'row', alignItems: 'center', gap: 4 }]}
+                                        onPress={() => void handleNewOnHost(workspace.path, workspace.workspaceId)}
+                                        disabled={Boolean(creatingCwd)}
+                                      >
+                                        {isCreating ? (
+                                          <ActivityIndicator size="small" color={theme.accent} />
+                                        ) : (
+                                          <>
+                                            <DshIcon name="PlusCircle" size={14} color={theme.textSecondary} />
+                                            <Text style={{ color: theme.textSecondary, fontSize: 12.5, fontWeight: '500' }}>
+                                              对话
+                                            </Text>
+                                          </>
+                                        )}
+                                      </TouchableOpacity>
+                                    </View>
+                                    {visibleMembers.map(s => renderPeerSession(s, true))}
+                                    {!isCollapsed && hiddenCount > 0 ? (
+                                      <TouchableOpacity
+                                        style={styles.expandMoreRow}
+                                        onPress={() => setExpandedWsAll(prev => ({ ...prev, [wsKey]: true }))}
+                                      >
+                                        <Text style={{ color: theme.textMuted, fontSize: 12.5 }}>
+                                          展开其余 {hiddenCount} 条 ⌄
+                                        </Text>
+                                      </TouchableOpacity>
+                                    ) : !isCollapsed && sessions.length > 6 && !q ? (
+                                      <TouchableOpacity
+                                        style={styles.expandMoreRow}
+                                        onPress={() => setExpandedWsAll(prev => ({ ...prev, [wsKey]: false }))}
+                                      >
+                                        <Text style={{ color: theme.textMuted, fontSize: 12.5 }}>收起 ⌃</Text>
+                                      </TouchableOpacity>
+                                    ) : null}
+                                  </View>
+                                );
+                              })}
+
+                              {hostUngrouped.length > 0 ? (
+                                <View style={styles.wsBlock}>
+                                  <View style={styles.wsHeader}>
+                                    <View style={{ marginRight: 7 }}>
+                                      <DshIcon name="Chat" size={15} color={theme.textMuted} />
+                                    </View>
+                                    <Text style={[styles.wsTitle, { color: theme.textMuted }]}>其他会话</Text>
+                                    <TouchableOpacity
+                                      accessibilityLabel="新建对话"
+                                      style={[styles.newChatPill, { flexDirection: 'row', alignItems: 'center', gap: 4 }]}
+                                      onPress={() => void handleNewOnHost(undefined)}
+                                      disabled={Boolean(creatingCwd)}
+                                    >
+                                      <DshIcon name="PlusCircle" size={14} color={theme.textSecondary} />
+                                      <Text style={{ color: theme.textSecondary, fontSize: 12.5, fontWeight: '500' }}>对话</Text>
+                                    </TouchableOpacity>
+                                  </View>
+                                  {hostUngrouped.map(s => renderPeerSession(s, true))}
+                                </View>
+                              ) : null}
+
+                              {hostSessions.length === 0 && hostWsGroups.length === 0 ? (
+                                <View style={{ paddingVertical: 14, alignItems: 'center' }}>
+                                  <Text style={{ color: theme.textMuted, fontSize: 13, marginBottom: 8 }}>
+                                    {hostCache?.online === false ? '设备暂不可达' : '暂无会话'}
+                                  </Text>
+                                  {hostCache?.online !== false ? (
+                                    <TouchableOpacity
+                                      style={[styles.emptyNewBtn, { backgroundColor: theme.accent }]}
+                                      onPress={() => void handleNewOnHost(undefined)}
+                                    >
+                                      <Text style={{ color: theme.accentText, fontWeight: '700', fontSize: 13 }}>＋ 新建对话</Text>
+                                    </TouchableOpacity>
+                                  ) : null}
+                                </View>
+                              ) : null}
+                            </>
+                          )}
+                        </View>
+                      ) : null}
+                    </View>
+                  );
+                })}
               </>
             ) : (
               <>
@@ -995,5 +1146,41 @@ const styles = StyleSheet.create({
     fontSize: 14.5,
     fontWeight: '700',
     flexShrink: 1,
+  },
+  attentionHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  dismissBtn: {
+    paddingHorizontal: 6,
+    paddingVertical: 4,
+    marginLeft: 2,
+  },
+  peerHostSection: {
+    marginBottom: 8,
+  },
+  peerHostHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 6,
+    gap: 4,
+  },
+  peerHostHit: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    paddingVertical: 3,
+    minWidth: 0,
+  },
+  peerHostBody: {
+    paddingLeft: 10,
+    paddingTop: 4,
+  },
+  currentHostBadge: {
+    borderRadius: 5,
+    paddingHorizontal: 5,
+    paddingVertical: 1.5,
   },
 });
