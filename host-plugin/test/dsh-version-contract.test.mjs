@@ -23,6 +23,8 @@ for (const target of targets) {
     const questionTypes = await readFile(resolve(root, 'node_modules/@deepseek-ai/dsh-user-questions/src/types.ts'), 'utf8')
     const approvalSource = await readFile(resolve(root, 'node_modules/@deepseek-ai/dsh-user-approval/src/index.ts'), 'utf8')
     const approvalTypes = await readFile(resolve(root, 'node_modules/@deepseek-ai/dsh-user-approval/src/types.ts'), 'utf8')
+    const terminalSource = await readFile(resolve(root, 'node_modules/@deepseek-ai/dsh-api-terminal-controller/src/index.ts'), 'utf8')
+    const terminalTypes = await readFile(resolve(root, 'node_modules/@deepseek-ai/dsh-api-terminal-controller/src/types.ts'), 'utf8')
     for (const method of ['resolveAgent(', "@Remote('list')", "@Remote('create')", "@Remote('prompt')", 'events(request:', 'cancel(request:']) {
       assert.ok(sessionSource.includes(method), `missing session contract: ${method}`)
     }
@@ -38,13 +40,20 @@ for (const target of targets) {
     assert.match(questionTypes, /'user-questions\/request'\([\s\S]{0,350}next: \(\) => Promise<AskUserQuestionAnswer>/)
     assert.match(approvalSource, /async request\(req: ApprovalRequest\): Promise<ApprovalOutcome>/)
     assert.match(approvalTypes, /'approval\/request'\([\s\S]{0,300}next: \(\) => Promise<ApprovalOutcome>/)
+    for (const method of ['environment(', 'shells(', 'list(', 'create(', 'attach(', 'rename(', 'close(']) {
+      assert.ok(terminalSource.includes(method), `missing terminal contract: ${method}`)
+    }
+    assert.match(terminalSource, /this\.ctx\.invocation/)
+    assert.match(terminalTypes, /export type TerminalFrame =/)
+    assert.match(terminalTypes, /export type TerminalInput =/)
 
-    const [sessionRuntime, commandRuntime, credentialRuntime, questionRuntime, approvalRuntime] = await Promise.all([
+    const [sessionRuntime, commandRuntime, credentialRuntime, questionRuntime, approvalRuntime, terminalRuntime] = await Promise.all([
       import(pathToFileURL(resolve(root, 'node_modules/@deepseek-ai/dsh-api-session-controller/lib/index.js'))),
       import(pathToFileURL(resolve(root, 'node_modules/@deepseek-ai/dsh-commands/lib/index.js'))),
       import(pathToFileURL(resolve(root, 'node_modules/@deepseek-ai/dsh-credentials/lib/index.js'))),
       import(pathToFileURL(resolve(root, 'node_modules/@deepseek-ai/dsh-user-questions/lib/index.js'))),
       import(pathToFileURL(resolve(root, 'node_modules/@deepseek-ai/dsh-user-approval/lib/index.js'))),
+      import(pathToFileURL(resolve(root, 'node_modules/@deepseek-ai/dsh-api-terminal-controller/lib/index.js'))),
     ])
     for (const method of ['resolveAgent', 'list', 'create', 'prompt', 'events', 'cancel', 'follow']) {
       assert.equal(typeof sessionRuntime.SessionController.prototype[method], 'function', `runtime lacks sessionController.${method}`)
@@ -55,5 +64,8 @@ for (const target of targets) {
     assert.equal(credentialRuntime.credentialKey('dsh-native-bridge', 'pairing'), 'dsh-native-bridge/pairing')
     assert.equal(typeof questionRuntime.UserQuestionService.prototype.answer, 'function')
     assert.equal(typeof approvalRuntime.ApprovalService.prototype.request, 'function')
+    for (const method of ['environment', 'shells', 'list', 'create', 'attach', 'rename', 'close']) {
+      assert.equal(typeof terminalRuntime.TerminalController.prototype[method], 'function', `runtime lacks terminalController.${method}`)
+    }
   })
 }

@@ -4,11 +4,11 @@ This package exposes a small HTTP API through a dedicated mobile listener. The l
 
 ## M0-A status
 
-Implemented endpoints: `/health` (loopback listener only), `/pair` (phone-facing listener), `/instance`, `/pairing-code/rotate`, `/devices/revoke`, `/sessions`, `/session/new`, `/commands`, `/session/send`, `/session/follow` (SSE), `/session/messages`, `/session/stop`, `/interactions`, `/interactions/respond`, and `/question/answer`. The loopback-only DSH Web route is `/api/companion/v1/pairing-code` by default. Slash commands call DSH `commands.execute`; unknown commands return 404 and never become model prompts.
+Implemented endpoints: `/health` (loopback listener only), `/pair` (phone-facing listener), `/instance`, `/pairing-code/rotate`, `/devices/revoke`, `/sessions`, `/session/new`, `/commands`, `/session/send`, `/session/follow` (SSE), `/session/messages`, `/session/stop`, `/interactions`, `/interactions/respond`, `/question/answer`, `/terminals`, `/terminal/env`, `/terminal/new`, `/terminal/rename`, `/terminal/close`, `/terminal/follow` (SSE), and `/terminal/input`. The loopback-only DSH Web route is `/api/companion/v1/pairing-code` by default. Slash commands call DSH `commands.execute`; unknown commands return 404 and never become model prompts.
 
-The Host tests cover loopback and private-interface TLS listeners, pin reporting, invalid certificate/key pairs, the DSH Web pairing-code route, persisted code expiry, one-use/idempotent pairing, credential-write conflicts/rollback, revocation, request cancellation, stable error codes, command dispatch, SSE disconnect cleanup, and approval/question waterfall replies. Contract tests cover DSH `0.2.2-rc.3` and `0.3.0-rc.4`.
+The Host tests cover loopback and private-interface TLS listeners, pin reporting, invalid certificate/key pairs, the DSH Web pairing-code route, persisted code expiry, one-use/idempotent pairing, credential-write conflicts/rollback, revocation, request cancellation, stable error codes, command dispatch, SSE disconnect cleanup, oversized SSE frame rejection, backpressure drain timeout, approval/question waterfall replies, and M0-C PTY terminal routes (availability, ownership, lifecycle, input sequencing, and revoke cleanup). Contract tests cover DSH `0.2.2-rc.3` and `0.3.0-rc.4` (including `terminalController`).
 
-M0-B is in progress: a live SSE `session/follow` route, a pollable pending-interaction list, mobile answerer waterfall hooks, and the continued-question answer route are implemented; reconnect catch-up orchestration in the app is not yet built. Still pending: native mobile UI, PTY/terminal transport, and Android notifications. A full real-device TLS client flow has not been verified.
+M0-B and M0-C Host routes are implemented; native Android app lives in `../app/` (React Native + Expo TypeScript). A full real-device TLS client flow, Android SDK APK build, and OS notification/Doze tests remain to be verified on device.
 
 ## Install and compose
 
@@ -53,6 +53,13 @@ The phone-facing API binds to the configured `listenHost` and `listenPort`. Exce
 - `GET /interactions?sessionId=...`: poll currently open mobile approval/question requests while following the Session.
 - `POST /interactions/respond`: answer one open approval or question request; the first response claims it. If the mobile stream disconnects, the bridge delegates to the next DSH answerer.
 - `POST /question/answer`: answer a timed question that DSH marks `continued`, through `userQuestions.answer(agent, callId, answer)`.
+- `GET /terminals?sessionId=...`: list retained Session-owned PTY terminals.
+- `GET /terminal/env?sessionId=...`: read terminal limits and available shells for the Session.
+- `POST /terminal/new`: create an idempotent PTY terminal (`sessionId`, optional `terminalId`, `cols`, `rows`, `shellPath`).
+- `POST /terminal/rename`: rename an existing terminal (`sessionId`, `terminalId`, `title`).
+- `POST /terminal/close`: close a terminal and terminate its process group.
+- `GET /terminal/follow?sessionId=...&terminalId=...`: SSE stream starting with `attached` (`attachmentId`), then `snapshot`, `output`, `state`, and `ack` frames; disconnecting or revoking the device closes the input uplink without killing the shell.
+- `POST /terminal/input`: send `write` or `resize` commands bound to the caller's `attachmentId` with Host-assigned monotonic `sequence`.
 
 The DSH Web server separately exposes `GET /api/companion/v1/pairing-code` by default. It accepts requests from loopback only; the dedicated phone listener returns 404 for this path.
 

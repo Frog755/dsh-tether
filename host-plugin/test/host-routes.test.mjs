@@ -17,7 +17,7 @@ const PAIRING_PEPPER = 'f'.repeat(64)
 const PAIRING_RECORD_KEY = ['dsh-native-bridge', 'pairing'].join('/')
 const pairingCodeHash = code => createHmac('sha256', Buffer.from(PAIRING_PEPPER, 'hex')).update(code).digest('hex')
 
-async function mount(t, configOverrides = {}, { credentialStore, throwOnEffect = false, pairingPepper = PAIRING_PEPPER, pairingPepperSource = 'env' } = {}) {
+async function mount(t, configOverrides = {}, { credentialStore, throwOnEffect = false, pairingPepper = PAIRING_PEPPER, pairingPepperSource = 'env', withTerminal = true } = {}) {
   const storage = credentialStore || { records: new Map() }
   storage.records ||= new Map()
   let persistFailure = null
@@ -29,7 +29,50 @@ async function mount(t, configOverrides = {}, { credentialStore, throwOnEffect =
   const localRoutes = new Map()
   const eventHandlers = new Map()
   const cleanups = []
-  const calls = { prompt: [], execute: [], list: 0, create: [], follow: [], questionAnswer: [] }
+  const calls = { prompt: [], execute: [], list: 0, create: [], follow: [], questionAnswer: [], terminalInputs: [], terminalCloses: [] }
+  const terminals = new Map()
+  let nextFollowFrame = null
+  const terminalController = withTerminal ? {
+    environment() {
+      return { cwd: '/tmp/workspace', maxInputBytes: 65536, maxBufferedBytes: 2097152, maxCols: 500, maxRows: 200, scrollback: 1000 }
+    },
+    async shells() {
+      return [{ path: '/bin/bash', args: ['-l'], name: 'bash' }]
+    },
+    list(sessionId) {
+      return [...terminals.values()].filter(row => row.sessionId === sessionId).map(row => row.info)
+    },
+    async create(agent, request) {
+      const existing = terminals.get(request.id)
+      if (existing) return existing.info
+      const info = {
+        id: request.id,
+        title: 'bash',
+        shell: { path: request.shellPath || '/bin/bash', args: [], name: 'bash' },
+        cwd: '/tmp/workspace',
+        cols: request.cols,
+        rows: request.rows,
+        state: 'running',
+        exitCode: null,
+        origin: 'user',
+        control: 'user',
+      }
+      terminals.set(request.id, { sessionId: agent.id, info })
+      return info
+    },
+    rename(_agent, id, title) {
+      const row = terminals.get(id)
+      if (!row) throw Object.assign(new Error('missing terminal'), { isDSHRemoteError: true, code: 'terminal/unavailable' })
+      row.info = { ...row.info, title }
+    },
+    async close(_agent, id) {
+      calls.terminalCloses.push(id)
+      terminals.delete(id)
+    },
+    attach() {
+      throw new Error('attach must receive ctx.invocation via ctx.extend')
+    },
+  } : undefined
   const ctx = {
     credentials: {
       async resolve(ref) { return { value: pairingPepper, source: pairingPepperSource } },
@@ -71,6 +114,14 @@ async function mount(t, configOverrides = {}, { credentialStore, throwOnEffect =
       async *follow(value, signal) {
         calls.follow.push(value)
         calls.lastFollowSignal = signal
+        if (nextFollowFrame) {
+          const frame = nextFollowFrame
+          nextFollowFrame = null
+          yield { type: 'snapshot', cursor: 4, records: [], hasMore: false, header: {}, projections: {} }
+          await new Promise(resolve => setTimeout(resolve, 10))
+          yield frame
+          return
+        }
         yield { type: 'snapshot', cursor: 4, records: [], hasMore: false, header: {}, projections: {} }
         await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
       },
@@ -100,6 +151,56 @@ async function mount(t, configOverrides = {}, { credentialStore, throwOnEffect =
         localRoutes.set(route.path, route.handler)
         return () => localRoutes.delete(route.path)
       },
+    },
+    get(name) {
+      return name === 'terminalController' ? terminalController : undefined
+    },
+    extend({ invocation }) {
+      return {
+        get(name) {
+          if (name !== 'terminalController' || !terminalController) return undefined
+          return {
+            async *attach(_agent, id, signal) {
+              const row = terminals.get(id)
+              if (!row) throw Object.assign(new Error('missing terminal'), { isDSHRemoteError: true, code: 'terminal/unavailable' })
+              const out = []
+              let wake
+              let done = false
+              const push = frame => { out.push(frame); wake?.() }
+              const inputLoop = (async () => {
+                const uplink = invocation.uplink()
+                try {
+                  for await (const item of uplink) {
+                    calls.terminalInputs.push({ id, item })
+                    if (item.type === 'write') push({ type: 'output', sequence: item.sequence, data: `echo:${item.data}` })
+                    if (item.type === 'resize') row.info = { ...row.info, cols: item.cols, rows: item.rows }
+                    push({ type: 'ack', sequence: item.sequence })
+                  }
+                } finally {
+                  done = true
+                  wake?.()
+                }
+              })()
+              const onAbort = () => { done = true; wake?.() }
+              signal.addEventListener('abort', onAbort, { once: true })
+              try {
+                yield { type: 'snapshot', sequence: 0, screen: '$ ', info: row.info, writable: true }
+                while (!signal.aborted && (!done || out.length > 0)) {
+                  if (out.length > 0) {
+                    yield out.shift()
+                    continue
+                  }
+                  await new Promise(resolve => { wake = resolve })
+                  wake = undefined
+                }
+              } finally {
+                signal.removeEventListener('abort', onAbort)
+                await inputLoop.catch(() => {})
+              }
+            },
+          }
+        },
+      }
     },
     effect(make) {
       if (throwOnEffect) throw new Error('fiber already closing')
@@ -184,6 +285,7 @@ async function mount(t, configOverrides = {}, { credentialStore, throwOnEffect =
         aborted: new Promise(resolve => { promptAborted = resolve }),
       }
     },
+    setNextFollowFrame(frame) { nextFollowFrame = frame },
     get listenerUrl() { return listenerUrl },
     get record() { return storage.records.get(PAIRING_RECORD_KEY) },
   }
@@ -748,4 +850,101 @@ test('only single-text prompts are admitted and HTTP verbs are checked', async t
   })
   assert.equal(invalidRequestId.res.status, 400)
   assert.equal(host.calls.prompt.length, 0)
+})
+
+test('session follow destroys stream when a single SSE frame exceeds 2 MiB', async t => {
+  const host = await mount(t)
+  const bootstrap = await host.callLocalPairingCode()
+  const paired = await host.call('pair', { method: 'POST', body: { pairingCode: bootstrap.value.pairingCode, pairingNonce: PAIRING_NONCE } })
+  host.setNextFollowFrame({ type: 'event', event: { seq: 9, data: 'x'.repeat(2 * 1024 * 1024 + 128) } })
+  const response = await fetch(`${host.listenerUrl}${host.config.routePrefix}/session/follow?sessionId=session-a`, {
+    headers: { authorization: `Bearer ${paired.value.deviceToken}` },
+  })
+  assert.equal(response.status, 200)
+  await assert.rejects(() => response.text())
+})
+
+test('terminal routes enforce availability, ownership, lifecycle, input ordering, and revoke cleanup', async t => {
+  const missingHost = await mount(t, {}, { withTerminal: false })
+  const missingBoot = await missingHost.callLocalPairingCode()
+  const missingPair = await missingHost.call('pair', { method: 'POST', body: { pairingCode: missingBoot.value.pairingCode, pairingNonce: PAIRING_NONCE } })
+  const unavailable = await missingHost.call('terminals', { token: missingPair.value.deviceToken, query: '?sessionId=session-a' })
+  assert.equal(unavailable.res.status, 503)
+  assert.equal(unavailable.value.error.code, 'terminal-unavailable')
+
+  const host = await mount(t)
+  const boot1 = await host.callLocalPairingCode()
+  const device1 = await host.call('pair', { method: 'POST', body: { pairingCode: boot1.value.pairingCode, pairingNonce: PAIRING_NONCE, deviceName: 'phone-1' } })
+  const boot2 = await host.callLocalPairingCode()
+  const device2 = await host.call('pair', { method: 'POST', body: { pairingCode: boot2.value.pairingCode, pairingNonce: 'B'.repeat(43), deviceName: 'phone-2' } })
+  const token1 = device1.value.deviceToken
+  const token2 = device2.value.deviceToken
+
+  const env = await host.call('terminal/env', { token: token1, query: '?sessionId=session-a' })
+  assert.equal(env.res.status, 200)
+  assert.equal(env.value.shells[0].name, 'bash')
+
+  const created = await host.call('terminal/new', {
+    method: 'POST', token: token1,
+    body: { sessionId: 'session-a', terminalId: 'term-1', cols: 80, rows: 24 },
+  })
+  assert.equal(created.res.status, 201)
+  assert.equal(created.value.terminal.id, 'term-1')
+
+  const renamed = await host.call('terminal/rename', {
+    method: 'POST', token: token1,
+    body: { sessionId: 'session-a', terminalId: 'term-1', title: 'build' },
+  })
+  assert.equal(renamed.res.status, 200)
+  const listed = await host.call('terminals', { token: token1, query: '?sessionId=session-a' })
+  assert.equal(listed.value.items[0].title, 'build')
+
+  const sseRes = await fetch(`${host.listenerUrl}${host.config.routePrefix}/terminal/follow?sessionId=session-a&terminalId=term-1`, {
+    headers: { authorization: `Bearer ${token1}` },
+  })
+  assert.equal(sseRes.status, 200)
+  const reader = sseRes.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  const readUntil = async pattern => {
+    while (!pattern.test(buffer)) {
+      const { value, done } = await reader.read()
+      if (done) throw new Error(`stream ended before ${pattern}`)
+      buffer += decoder.decode(value, { stream: true })
+    }
+    return buffer
+  }
+  await readUntil(/event: snapshot/)
+  const attachmentMatch = /"attachmentId":"([^"]+)"/.exec(buffer)
+  assert.ok(attachmentMatch, 'expected attachmentId in attached SSE event')
+  const attachmentId = attachmentMatch[1]
+
+  const foreignInput = await host.call('terminal/input', {
+    method: 'POST', token: token2,
+    body: { sessionId: 'session-a', terminalId: 'term-1', attachmentId, type: 'write', data: 'whoami\n' },
+  })
+  assert.equal(foreignInput.res.status, 403)
+
+  const writeRes = await host.call('terminal/input', {
+    method: 'POST', token: token1,
+    body: { sessionId: 'session-a', terminalId: 'term-1', attachmentId, type: 'write', data: 'ls\n', typed: true },
+  })
+  assert.equal(writeRes.res.status, 202)
+  assert.equal(writeRes.value.sequence, 1)
+  await readUntil(/echo:ls\\n/)
+
+  const resizeRes = await host.call('terminal/input', {
+    method: 'POST', token: token1,
+    body: { sessionId: 'session-a', terminalId: 'term-1', attachmentId, type: 'resize', cols: 100, rows: 32 },
+  })
+  assert.equal(resizeRes.res.status, 202)
+  assert.equal(resizeRes.value.sequence, 2)
+  await readUntil(/event: ack\ndata: \{"type":"ack","sequence":2\}/)
+
+  const revoked = await host.call('devices/revoke', { method: 'POST', token: token1, body: { deviceId: device1.value.deviceId } })
+  assert.equal(revoked.res.status, 200)
+  await assert.rejects(() => readUntil(/never-arrives/))
+  const closed = await host.call('terminal/close', { method: 'POST', token: token2, body: { sessionId: 'session-a', terminalId: 'term-1' } })
+  assert.equal(closed.res.status, 200)
+  assert.deepEqual(host.calls.terminalCloses, ['term-1'])
 })

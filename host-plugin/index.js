@@ -1,7 +1,6 @@
 import { createServer } from 'node:http'
 import { createServer as createSecureServer } from 'node:https'
 import { randomUUID, X509Certificate } from 'node:crypto'
-import { once } from 'node:events'
 import { readFile } from 'node:fs/promises'
 import { isDeepStrictEqual } from 'node:util'
 import { networkInterfaces } from 'node:os'
@@ -11,6 +10,7 @@ import {
   DEFAULT_ROUTE_PREFIX,
   PairingAttemptLimiter,
   PairingRegistry,
+  createInputQueue,
   isPrivateRemoteAddress,
   isSecureRequest,
   isSlashCommand,
@@ -18,16 +18,20 @@ import {
   parseBearer,
   readJsonBody,
   routeFor,
+  safeTerminalId,
   sendJson,
   sessionAddress,
   singleTextOf,
   tokenHash,
+  writeSseEvent,
 } from './core.js'
 
 const RECORD_KEY_SCOPE = ['dsh', 'native', 'bridge'].join('-')
 const RECORD_KEY_ID = 'pairing'
 const MAX_BODY_BYTES = 2 * 1024 * 1024
 const MAX_STREAM_FRAME_BYTES = 2 * 1024 * 1024
+const MAX_TERMINAL_INPUT_BYTES = 64 * 1024
+const DEFAULT_SSE_DRAIN_TIMEOUT_MS = 5000
 
 export const inject = ['commands', 'credentials', 'sessionController', 'userQuestions', 'webServer']
 
@@ -95,6 +99,24 @@ function safeSessionId(value) {
 
 function safeCallId(value) {
   return typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(value) ? value : ''
+}
+
+function getTerminalController(ctx, res) {
+  const controller = typeof ctx.get === 'function' ? ctx.get('terminalController') : ctx.terminalController
+  if (!controller) {
+    sendError(res, 503, 'terminal-unavailable', 'terminal service is unavailable')
+    return null
+  }
+  return controller
+}
+
+function attachTerminalReceiver(ctx, controller, invocation) {
+  if (typeof ctx.extend === 'function') {
+    const extended = ctx.extend({ invocation })
+    const receiver = typeof extended?.get === 'function' ? extended.get('terminalController') : undefined
+    if (receiver && typeof receiver.attach === 'function') return receiver
+  }
+  return controller
 }
 
 function publicLocalizedText(value) {
@@ -418,6 +440,7 @@ export async function apply(ctx, rawConfig) {
   }
   const mobileSessions = new Map()
   const pendingInteractions = new Map()
+  const terminalAttachments = new Map()
   const eventDisposers = []
   const delegate = Symbol('delegate')
   const waitForMobileInteraction = (kind, sessionId, details, signal) => new Promise((resolve, reject) => {
@@ -557,6 +580,12 @@ export async function apply(ctx, rawConfig) {
     for (const [controller, deviceId] of activeRequests) {
       if (controller !== ownController && deviceId === device.deviceId) controller.abort()
     }
+    for (const [attachmentId, attachment] of terminalAttachments) {
+      if (attachment.deviceId === device.deviceId) {
+        attachment.queue.close()
+        terminalAttachments.delete(attachmentId)
+      }
+    }
     return sendJson(res, 200, { ok: true })
   })
   register('sessions', async (req, res, _device, signal) => {
@@ -650,27 +679,22 @@ export async function apply(ctx, rawConfig) {
         connection: 'keep-alive',
         'x-accel-buffering': 'no',
       })
+      res.flushHeaders?.()
       const stream = ctx.sessionController.follow({
         address: sessionAddress(sessionId),
         maxMessages: Math.min(200, requestedMax),
         assistantStream: true,
       }, signal)
       for await (const frame of stream) {
-        signal.throwIfAborted()
         const id = frame.type === 'event' ? frame.event.seq : frame.type === 'snapshot' ? frame.cursor : undefined
-        const data = `${id === undefined ? '' : `id: ${id}\n`}event: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`
-        if (Buffer.byteLength(data) > MAX_STREAM_FRAME_BYTES) {
-          res.destroy()
-          throw Object.assign(new Error('SSE frame exceeds the bridge limit'), { statusCode: 413 })
-        }
-        if (!res.write(data)) {
-          try {
-            await once(res, 'drain', { signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]) })
-          } catch (error) {
-            if (!signal.aborted) res.destroy()
-            throw error
-          }
-        }
+        await writeSseEvent(res, {
+          id,
+          event: frame.type,
+          data: frame,
+          signal,
+          maxBytes: MAX_STREAM_FRAME_BYTES,
+          drainTimeoutMs: DEFAULT_SSE_DRAIN_TIMEOUT_MS,
+        })
       }
       if (!res.destroyed && !res.writableEnded) res.end()
     } finally {
@@ -766,6 +790,180 @@ export async function apply(ctx, rawConfig) {
     if (!accepted) return sendError(res, 409, 'question-expired', 'question is no longer continued')
     return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, sessionId, callId })
   })
+  register('terminals', async (req, res) => {
+    if (!allowMethod(req, res, 'GET')) return
+    const url = new URL(req.url || '/', 'http://dsh-native-bridge.invalid')
+    const sessionId = safeSessionId(url.searchParams.get('sessionId'))
+    if (!sessionId) return sendError(res, 400, 'session-required', 'sessionId is required')
+    const controller = getTerminalController(ctx, res)
+    if (!controller) return
+    const items = controller.list(sessionId)
+    return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, sessionId, items })
+  })
+  register('terminal/env', async (req, res, _device, signal) => {
+    if (!allowMethod(req, res, 'GET')) return
+    const url = new URL(req.url || '/', 'http://dsh-native-bridge.invalid')
+    const sessionId = safeSessionId(url.searchParams.get('sessionId'))
+    if (!sessionId) return sendError(res, 400, 'session-required', 'sessionId is required')
+    const controller = getTerminalController(ctx, res)
+    if (!controller) return
+    const agent = await agentFor(ctx.sessionController, sessionId)
+    const environment = controller.environment(agent, signal)
+    const shells = typeof controller.shells === 'function' ? await controller.shells(agent, signal) : []
+    return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, sessionId, environment, shells })
+  })
+  register('terminal/new', async (req, res, _device, signal) => {
+    if (!allowMethod(req, res, 'POST')) return
+    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    if (Object.keys(body).some(key => !['sessionId', 'terminalId', 'cols', 'rows', 'shellPath'].includes(key))) {
+      return sendError(res, 400, 'bad-request', 'only sessionId, terminalId, cols, rows and shellPath are accepted')
+    }
+    const sessionId = safeSessionId(body.sessionId)
+    if (!sessionId) return sendError(res, 400, 'session-required', 'sessionId is required')
+    const terminalId = body.terminalId === undefined ? randomUUID() : safeTerminalId(body.terminalId)
+    if (!terminalId) return sendError(res, 400, 'bad-request', 'terminalId is invalid')
+    const cols = body.cols === undefined ? 80 : body.cols
+    const rows = body.rows === undefined ? 24 : body.rows
+    if (!Number.isSafeInteger(cols) || cols < 2 || cols > 500 || !Number.isSafeInteger(rows) || rows < 1 || rows > 200) {
+      return sendError(res, 400, 'bad-request', 'cols must be 2-500 and rows must be 1-200')
+    }
+    if (body.shellPath !== undefined && (typeof body.shellPath !== 'string' || body.shellPath.length === 0 || body.shellPath.length > 1024 || body.shellPath.includes('\0'))) {
+      return sendError(res, 400, 'bad-request', 'shellPath is invalid')
+    }
+    const controller = getTerminalController(ctx, res)
+    if (!controller) return
+    const agent = await agentFor(ctx.sessionController, sessionId)
+    const terminal = await controller.create(agent, {
+      id: terminalId,
+      cols,
+      rows,
+      ...(body.shellPath === undefined ? {} : { shellPath: body.shellPath }),
+    }, signal)
+    return sendJson(res, 201, { ok: true, instanceId: registry.instanceId, sessionId, terminal })
+  })
+  register('terminal/rename', async (req, res) => {
+    if (!allowMethod(req, res, 'POST')) return
+    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const sessionId = safeSessionId(body.sessionId)
+    const terminalId = safeTerminalId(body.terminalId)
+    const title = typeof body.title === 'string' ? body.title.trim() : ''
+    if (!sessionId || !terminalId || title.length === 0 || title.length > 120
+      || Object.keys(body).some(key => !['sessionId', 'terminalId', 'title'].includes(key))) {
+      return sendError(res, 400, 'bad-request', 'sessionId, terminalId and a 1-120 character title are required')
+    }
+    const controller = getTerminalController(ctx, res)
+    if (!controller) return
+    const agent = await agentFor(ctx.sessionController, sessionId)
+    controller.rename(agent, terminalId, title)
+    return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, sessionId, terminalId, title })
+  })
+  register('terminal/close', async (req, res) => {
+    if (!allowMethod(req, res, 'POST')) return
+    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const sessionId = safeSessionId(body.sessionId)
+    const terminalId = safeTerminalId(body.terminalId)
+    if (!sessionId || !terminalId || Object.keys(body).some(key => !['sessionId', 'terminalId'].includes(key))) {
+      return sendError(res, 400, 'bad-request', 'sessionId and terminalId are required')
+    }
+    const controller = getTerminalController(ctx, res)
+    if (!controller) return
+    const agent = await agentFor(ctx.sessionController, sessionId)
+    await controller.close(agent, terminalId)
+    for (const [attachmentId, attachment] of terminalAttachments) {
+      if (attachment.sessionId === sessionId && attachment.terminalId === terminalId) {
+        attachment.queue.close()
+        terminalAttachments.delete(attachmentId)
+      }
+    }
+    return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, sessionId, terminalId })
+  })
+  register('terminal/follow', async (req, res, device, signal) => {
+    if (!allowMethod(req, res, 'GET')) return
+    const url = new URL(req.url || '/', 'http://dsh-native-bridge.invalid')
+    const sessionId = safeSessionId(url.searchParams.get('sessionId'))
+    const terminalId = safeTerminalId(url.searchParams.get('terminalId'))
+    if (!sessionId || !terminalId) return sendError(res, 400, 'bad-request', 'sessionId and terminalId are required')
+    const controller = getTerminalController(ctx, res)
+    if (!controller) return
+    const agent = await agentFor(ctx.sessionController, sessionId)
+    const attachmentId = randomUUID()
+    const queue = createInputQueue()
+    const attachment = { deviceId: device.deviceId, sessionId, terminalId, queue, sequence: 0 }
+    terminalAttachments.set(attachmentId, attachment)
+    const invocation = { signal, uplink: () => queue }
+    try {
+      res.writeHead(200, {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-cache, no-transform',
+        connection: 'keep-alive',
+        'x-accel-buffering': 'no',
+      })
+      res.flushHeaders?.()
+      await writeSseEvent(res, {
+        event: 'attached',
+        data: { attachmentId, sessionId, terminalId },
+        signal,
+        maxBytes: MAX_STREAM_FRAME_BYTES,
+        drainTimeoutMs: DEFAULT_SSE_DRAIN_TIMEOUT_MS,
+      })
+      const receiver = attachTerminalReceiver(ctx, controller, invocation)
+      const stream = receiver.attach(agent, terminalId, signal)
+      for await (const frame of stream) {
+        await writeSseEvent(res, {
+          id: typeof frame.sequence === 'number' ? frame.sequence : undefined,
+          event: frame.type,
+          data: frame,
+          signal,
+          maxBytes: MAX_STREAM_FRAME_BYTES,
+          drainTimeoutMs: DEFAULT_SSE_DRAIN_TIMEOUT_MS,
+        })
+      }
+      if (!res.destroyed && !res.writableEnded) res.end()
+    } finally {
+      queue.close()
+      terminalAttachments.delete(attachmentId)
+    }
+  })
+  register('terminal/input', async (req, res, device) => {
+    if (!allowMethod(req, res, 'POST')) return
+    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const sessionId = safeSessionId(body.sessionId)
+    const terminalId = safeTerminalId(body.terminalId)
+    const attachmentId = typeof body.attachmentId === 'string' ? body.attachmentId : ''
+    if (!sessionId || !terminalId || !attachmentId) {
+      return sendError(res, 400, 'bad-request', 'sessionId, terminalId and attachmentId are required')
+    }
+    const attachment = terminalAttachments.get(attachmentId)
+    if (!attachment || attachment.sessionId !== sessionId || attachment.terminalId !== terminalId) {
+      return sendError(res, 409, 'terminal-detached', 'terminal attachment is no longer active')
+    }
+    if (attachment.deviceId !== device.deviceId) {
+      return sendError(res, 403, 'device-owner-required', 'only the attached device may send terminal input')
+    }
+    if (body.type === 'write') {
+      if (Object.keys(body).some(key => !['sessionId', 'terminalId', 'attachmentId', 'type', 'data', 'typed'].includes(key))
+        || typeof body.data !== 'string' || Buffer.byteLength(body.data, 'utf8') > MAX_TERMINAL_INPUT_BYTES
+        || (body.typed !== undefined && typeof body.typed !== 'boolean')) {
+        return sendError(res, 400, 'bad-request', 'write input requires string data within the size limit')
+      }
+      const sequence = attachment.sequence + 1
+      attachment.queue.push({ type: 'write', sequence, data: body.data, ...(body.typed === undefined ? {} : { typed: body.typed }) })
+      attachment.sequence = sequence
+      return sendJson(res, 202, { ok: true, attachmentId, sequence })
+    }
+    if (body.type === 'resize') {
+      if (Object.keys(body).some(key => !['sessionId', 'terminalId', 'attachmentId', 'type', 'cols', 'rows'].includes(key))
+        || !Number.isSafeInteger(body.cols) || body.cols < 2 || body.cols > 500
+        || !Number.isSafeInteger(body.rows) || body.rows < 1 || body.rows > 200) {
+        return sendError(res, 400, 'bad-request', 'resize requires cols (2-500) and rows (1-200)')
+      }
+      const sequence = attachment.sequence + 1
+      attachment.queue.push({ type: 'resize', sequence, cols: body.cols, rows: body.rows })
+      attachment.sequence = sequence
+      return sendJson(res, 202, { ok: true, attachmentId, sequence })
+    }
+    return sendError(res, 400, 'bad-request', 'type must be write or resize')
+  })
 
   const cert = rawConfig.tlsCertFile ? await readFile(rawConfig.tlsCertFile) : undefined
   const key = rawConfig.tlsKeyFile ? await readFile(rawConfig.tlsKeyFile) : undefined
@@ -853,6 +1051,8 @@ export async function apply(ctx, rawConfig) {
     for (const pending of pendingInteractions.values()) pending.finish(delegate)
     pendingInteractions.clear()
     mobileSessions.clear()
+    for (const attachment of terminalAttachments.values()) attachment.queue.close()
+    terminalAttachments.clear()
     disposeRoutes()
     for (const controller of activeRequests.keys()) controller.abort()
     const closing = closeServer()

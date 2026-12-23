@@ -1,14 +1,18 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import {
   PairingAttemptLimiter,
   PairingRegistry,
+  createInputQueue,
   deriveLegacyDeviceToken,
   isPrivateRemoteAddress,
   isSlashCommand,
   newPairingCode,
+  safeTerminalId,
   tokenHash,
   tokenMatches,
+  writeSseEvent,
 } from '../core.js'
 
 const PAIRING_PEPPER = Buffer.alloc(32, 0x5a)
@@ -143,4 +147,49 @@ test('consumed pairing-code hashes remain one-use beyond 4096 entries', () => {
   const registry = new PairingRegistry({ pairingPepper: PAIRING_PEPPER, record: { kind: 'grant', payload: { version: 1, usedCodeHashes, devices: [] } } })
   assert.equal(registry.hasUsedPairingCode(firstCode), true)
   assert.equal(registry.toRecord().payload.legacyUsedCodeHashes.length, 4097)
+})
+
+test('safeTerminalId and createInputQueue enforce bounds and wake cleanly on close', async () => {
+  assert.equal(safeTerminalId('term_1-abc'), 'term_1-abc')
+  assert.equal(safeTerminalId('../bad'), '')
+  assert.equal(safeTerminalId(''), '')
+
+  const queue = createInputQueue({ maxItems: 2, maxBytes: 128 })
+  const iterator = queue[Symbol.asyncIterator]()
+  const pending = iterator.next()
+  queue.push({ type: 'write', sequence: 1, data: 'hi' })
+  assert.deepEqual(await pending, { value: { type: 'write', sequence: 1, data: 'hi' }, done: false })
+
+  queue.push({ type: 'write', sequence: 2, data: 'a' })
+  queue.push({ type: 'write', sequence: 3, data: 'b' })
+  assert.throws(() => queue.push({ type: 'write', sequence: 4, data: 'c' }), { statusCode: 429, code: 'terminal-input-full' })
+  assert.deepEqual(await iterator.next(), { value: { type: 'write', sequence: 2, data: 'a' }, done: false })
+  const waitingClose = iterator.next()
+  queue.close()
+  assert.equal((await waitingClose).done, false)
+  assert.equal((await iterator.next()).done, true)
+  assert.throws(() => queue.push({ type: 'write', sequence: 5, data: 'x' }), { statusCode: 409, code: 'terminal-detached' })
+})
+
+test('writeSseEvent rejects oversized frames and times out on un-drained backpressure', async () => {
+  let destroyed = 0
+  const oversizedRes = {
+    write() { throw new Error('must not write oversized frame') },
+    destroy() { destroyed++ },
+  }
+  await assert.rejects(
+    writeSseEvent(oversizedRes, { event: 'event', data: { text: 'x'.repeat(200) }, maxBytes: 64 }),
+    { statusCode: 413 },
+  )
+  assert.equal(destroyed, 1)
+
+  const stalledRes = Object.assign(new EventEmitter(), {
+    write() { return false },
+    destroy() { destroyed++ },
+  })
+  await assert.rejects(
+    writeSseEvent(stalledRes, { event: 'output', data: { ok: true }, drainTimeoutMs: 40 }),
+    error => error?.cause?.name === 'TimeoutError' || error?.name === 'TimeoutError',
+  )
+  assert.equal(destroyed, 2)
 })

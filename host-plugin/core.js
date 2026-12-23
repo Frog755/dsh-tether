@@ -1,4 +1,5 @@
 import { createHash, createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto'
+import { once } from 'node:events'
 import { isIP } from 'node:net'
 
 export const PROTOCOL_VERSION = '0.1'
@@ -134,6 +135,83 @@ export function isSlashCommand(text) {
 
 export function sessionAddress(sessionId) {
   return { kind: 'session', sessionId }
+}
+
+export function safeTerminalId(value) {
+  return typeof value === 'string' && /^[\w-]{1,128}$/.test(value) ? value : ''
+}
+
+export function createInputQueue({ maxItems = 64, maxBytes = 256 * 1024 } = {}) {
+  const items = []
+  let queuedBytes = 0
+  let closed = false
+  let waiter = null
+
+  const wake = () => {
+    const resolve = waiter
+    waiter = null
+    resolve?.()
+  }
+
+  const close = () => {
+    if (closed) return
+    closed = true
+    items.length = 0
+    queuedBytes = 0
+    wake()
+  }
+
+  const push = item => {
+    if (closed) throw Object.assign(new Error('terminal attachment is closed'), { statusCode: 409, code: 'terminal-detached' })
+    const bytes = Buffer.byteLength(JSON.stringify(item), 'utf8')
+    if (items.length >= maxItems || queuedBytes + bytes > maxBytes) {
+      throw Object.assign(new Error('terminal input buffer is full'), { statusCode: 429, code: 'terminal-input-full' })
+    }
+    items.push({ item, bytes })
+    queuedBytes += bytes
+    wake()
+  }
+
+  return {
+    push,
+    close,
+    get closed() { return closed },
+    [Symbol.asyncIterator]() {
+      return {
+        async next() {
+          while (!closed && items.length === 0) {
+            await new Promise(resolve => { waiter = resolve })
+          }
+          if (items.length === 0) return { value: undefined, done: true }
+          const next = items.shift()
+          queuedBytes -= next.bytes
+          return { value: next.item, done: false }
+        },
+        async return() {
+          close()
+          return { value: undefined, done: true }
+        },
+      }
+    },
+  }
+}
+
+export async function writeSseEvent(res, { id, event, data, signal, maxBytes = 2 * 1024 * 1024, drainTimeoutMs = 5000 }) {
+  signal?.throwIfAborted()
+  const payload = `${id === undefined ? '' : `id: ${id}\n`}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
+  if (Buffer.byteLength(payload) > maxBytes) {
+    res.destroy()
+    throw Object.assign(new Error('SSE frame exceeds the bridge limit'), { statusCode: 413 })
+  }
+  if (!res.write(payload)) {
+    const drainSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(drainTimeoutMs)]) : AbortSignal.timeout(drainTimeoutMs)
+    try {
+      await once(res, 'drain', { signal: drainSignal })
+    } catch (error) {
+      if (!signal?.aborted) res.destroy()
+      throw error
+    }
+  }
 }
 
 export function routeFor(prefix, suffix = '') {
