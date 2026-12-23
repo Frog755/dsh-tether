@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Modal,
   ScrollView,
   StyleSheet,
   Text,
@@ -13,6 +12,7 @@ import type { DshBridgeClient } from '../core/client.ts';
 import type { SessionSummary, TerminalInfo } from '../core/types.ts';
 import type { AppTheme } from '../theme.ts';
 import { buildTerminalHtml } from '../services/terminalHtml.ts';
+import { DshIcon } from '../components/DshIcon.tsx';
 
 interface Props {
   theme: AppTheme;
@@ -27,9 +27,8 @@ export function TerminalScreen({ theme, session, client, onBack }: Props) {
   const [attachmentId, setAttachmentId] = useState<string | null>(null);
   const [fontSize, setFontSize] = useState(13);
   const [ctrlArmed, setCtrlArmed] = useState(false);
-  const [status, setStatus] = useState('未连接');
+  const [status, setStatus] = useState('连接中...');
   const [error, setError] = useState('');
-  const [showRiskModal, setShowRiskModal] = useState(true);
   const [webReady, setWebReady] = useState(false);
 
   const webRef = useRef<WebView>(null);
@@ -42,22 +41,41 @@ export function TerminalScreen({ theme, session, client, onBack }: Props) {
     webRef.current?.injectJavaScript(`${js}; true;`);
   }, []);
 
-  const refreshTerminals = useCallback(async () => {
-    try {
-      const res = await client.terminals(session.sessionId);
-      setTerminals(res.items || []);
-      if (!activeId && res.items?.length) setActiveId(res.items[0].id);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '获取终端列表失败');
-    }
-  }, [activeId, client, session.sessionId]);
+  // Immediately fetch existing terminals on entry; if none is running, auto-create one and connect.
+  useEffect(() => {
+    let cancelled = false;
+    const bootstrapTerminal = async () => {
+      setError('');
+      setStatus('连接中...');
+      try {
+        const res = await client.terminals(session.sessionId);
+        if (cancelled) return;
+        const list = res.items || [];
+        const running = list.find(t => t.state === 'running') ?? list[0];
+        if (running) {
+          setTerminals(list);
+          setActiveId(running.id);
+          return;
+        }
+        const created = await client.createTerminal({ sessionId: session.sessionId, cols: 80, rows: 24 });
+        if (cancelled) return;
+        setTerminals([created.terminal]);
+        setActiveId(created.terminal.id);
+      } catch (err) {
+        if (!cancelled) {
+          setStatus('连接失败');
+          setError(err instanceof Error ? err.message : '初始化终端失败');
+        }
+      }
+    };
+    void bootstrapTerminal();
+    return () => {
+      cancelled = true;
+    };
+  }, [client, session.sessionId]);
 
   useEffect(() => {
-    if (!showRiskModal) void refreshTerminals();
-  }, [refreshTerminals, showRiskModal]);
-
-  useEffect(() => {
-    if (!activeId || !webReady || showRiskModal) return;
+    if (!activeId || !webReady) return;
     const abort = new AbortController();
     setStatus('正在附着...');
     setAttachmentId(null);
@@ -83,7 +101,7 @@ export function TerminalScreen({ theme, session, client, onBack }: Props) {
       abort.abort();
       setAttachmentId(null);
     };
-  }, [activeId, client, injectTerm, session.sessionId, showRiskModal, webReady]);
+  }, [activeId, client, injectTerm, session.sessionId, webReady]);
 
   const sendInput = useCallback(
     async (raw: string) => {
@@ -150,14 +168,15 @@ export function TerminalScreen({ theme, session, client, onBack }: Props) {
   return (
     <View style={[styles.container, { backgroundColor: '#0B0E14' }]}>
       <View style={[styles.header, { backgroundColor: theme.surface, borderBottomColor: theme.border }]}>
-        <TouchableOpacity style={styles.hBtn} onPress={onBack}>
-          <Text style={{ color: theme.accent, fontSize: 15 }}>‹ 会话</Text>
+        <TouchableOpacity style={[styles.hBtn, { flexDirection: 'row', alignItems: 'center', gap: 4 }]} onPress={onBack}>
+          <DshIcon name="ArrowLeft" size={18} color={theme.text} />
+          <Text style={{ color: theme.text, fontSize: 14, fontWeight: '600' }}>会话</Text>
         </TouchableOpacity>
         <Text style={[styles.hTitle, { color: theme.text }]} numberOfLines={1}>
           终端 · {status}
         </Text>
         <TouchableOpacity style={styles.hBtn} onPress={() => void handleCreate()}>
-          <Text style={{ color: theme.accent, fontSize: 13, fontWeight: '600' }}>+ 新建</Text>
+          <Text style={{ color: theme.accent, fontSize: 13.5, fontWeight: '600' }}>+ 新建</Text>
         </TouchableOpacity>
       </View>
 
@@ -266,30 +285,6 @@ export function TerminalScreen({ theme, session, client, onBack }: Props) {
           <Text style={styles.keyText}>→</Text>
         </TouchableOpacity>
       </View>
-
-      <Modal visible={showRiskModal} transparent animationType="fade">
-        <View style={styles.modalOverlay}>
-          <View style={[styles.modalCard, { backgroundColor: theme.surface, borderColor: theme.warning }]}>
-            <Text style={{ color: theme.warning, fontWeight: '700', fontSize: 16 }}>
-              安全提示：宿主用户级终端
-            </Text>
-            <Text style={{ color: theme.text, fontSize: 13, lineHeight: 20, marginTop: 10 }}>
-              此终端以 DSH 宿主操作系统用户权限运行，不受 Agent sandbox 限制。请确认你仅在受信任的 EasyTier 私网与 TLS 连接下使用。
-            </Text>
-            <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 12, marginTop: 18 }}>
-              <TouchableOpacity onPress={onBack} style={{ padding: 10 }}>
-                <Text style={{ color: theme.textMuted }}>返回</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                onPress={() => setShowRiskModal(false)}
-                style={{ backgroundColor: theme.accent, paddingHorizontal: 16, paddingVertical: 10, borderRadius: 8 }}
-              >
-                <Text style={{ color: '#fff', fontWeight: '600' }}>已知悉并继续</Text>
-              </TouchableOpacity>
-            </View>
-          </View>
-        </View>
-      </Modal>
     </View>
   );
 }

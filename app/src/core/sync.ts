@@ -4,6 +4,8 @@ import type {
   MessagesPage,
   SessionEventRecord,
   SessionFollowFrame,
+  SessionSummary,
+  TraceStep,
 } from './types.ts';
 
 export interface SequenceGap {
@@ -16,6 +18,10 @@ export interface SessionSyncState {
   readonly sessionId: string;
   /** Highest contiguous confirmed durable event sequence number (-1 before first event). */
   confirmedCursor: number;
+  /** Lowest durable seq loaded locally (used to page older history). */
+  oldestSeq: number | null;
+  /** Whether the host indicated older history exists before `oldestSeq`. */
+  hasMoreHistory: boolean;
   /** Snapshot cut C currently being backfilled, or null when live. */
   snapshotCut: number | null;
   /** Seen dedup keys: `${instanceId}:${sessionId}:${seq}`. */
@@ -26,6 +32,8 @@ export interface SessionSyncState {
   liveBuffer: SessionEventRecord[];
   /** Latest assistant streaming delta text not yet committed as a durable event. */
   streamingText: string;
+  /** Latest assistant streaming reasoning delta text. */
+  streamingThinking: string;
   /** Detected gaps where durable seq jumped without backfill covering them. */
   gaps: SequenceGap[];
 }
@@ -44,11 +52,14 @@ export function createSessionSyncState(instanceId: string, sessionId: string, co
     instanceId,
     sessionId,
     confirmedCursor,
+    oldestSeq: null,
+    hasMoreHistory: false,
     snapshotCut: null,
     seenKeys: new Set(),
     records: [],
     liveBuffer: [],
     streamingText: '',
+    streamingThinking: '',
     gaps: [],
   };
 }
@@ -57,28 +68,32 @@ export function createSessionSyncState(instanceId: string, sessionId: string, co
  * Append a durable record if not already seen, preserving ascending seq order
  * and tracking any gap relative to the previous confirmed cursor.
  */
-function insertRecord(state: SessionSyncState, record: SessionEventRecord): boolean {
+function insertRecord(state: SessionSyncState, record: SessionEventRecord, isBackfill = false): boolean {
   const seq = recordSeq(record);
   if (seq === null) return false;
   const key = eventDedupKey(state.instanceId, state.sessionId, seq);
   if (state.seenKeys.has(key)) return false;
   state.seenKeys.add(key);
 
-  if (state.confirmedCursor >= 0 && seq > state.confirmedCursor + 1) {
+  if (!isBackfill && state.confirmedCursor >= 0 && seq > state.confirmedCursor + 1) {
     state.gaps.push({ expectedFrom: state.confirmedCursor + 1, actualNext: seq });
   }
   state.records.push(record);
   state.records.sort((a, b) => (recordSeq(a) ?? 0) - (recordSeq(b) ?? 0));
   if (seq > state.confirmedCursor) state.confirmedCursor = seq;
+  if (state.oldestSeq === null || seq < state.oldestSeq) state.oldestSeq = seq;
   return true;
+}
+
+function clearStreaming(state: SessionSyncState) {
+  state.streamingText = '';
+  state.streamingThinking = '';
 }
 
 /**
  * Handle an incoming follow SSE frame.
- * - On `snapshot`: record cut C and return `{ needsBackfill: true, cut: C, fromCursor: A }`
- *   whenever C > confirmedCursor (or when local records are empty).
- * - On `event`: buffer if backfill is active and `seq > snapshotCut`, else apply directly.
- * - On `assistant-stream`: accumulate ephemeral streaming text.
+ * Supports both real DSH 0.2.2/0.3.0 nested `assistant-stream.frame` chunks
+ * and flat `{ delta, text }` shapes.
  */
 export function ingestFollowFrame(
   state: SessionSyncState,
@@ -87,11 +102,11 @@ export function ingestFollowFrame(
   if (frame.type === 'snapshot') {
     const cut = typeof frame.cursor === 'number' && Number.isSafeInteger(frame.cursor) ? frame.cursor : -1;
     const afterSeq = state.confirmedCursor;
-    state.streamingText = '';
+    clearStreaming(state);
+    if (typeof frame.hasMore === 'boolean') state.hasMoreHistory = frame.hasMore;
     if (Array.isArray(frame.records) && frame.records.length > 0 && afterSeq < 0) {
-      // Initial cold open: seed with snapshot records, still allow backfill if caller wants more.
       const sorted = [...frame.records].sort((a, b) => (recordSeq(a) ?? 0) - (recordSeq(b) ?? 0));
-      for (const rec of sorted) insertRecord(state, rec);
+      for (const rec of sorted) insertRecord(state, rec, true);
       state.snapshotCut = null;
       return { needsBackfill: false, throughSeq: cut, afterSeq, inserted: true };
     }
@@ -109,19 +124,60 @@ export function ingestFollowFrame(
       return { needsBackfill: false, throughSeq: state.snapshotCut, afterSeq: state.confirmedCursor, inserted: false };
     }
     if (frame.event.type === 'assistant/message' || frame.event.type === 'turn/end') {
-      state.streamingText = '';
+      clearStreaming(state);
     }
     const inserted = insertRecord(state, record);
     return { needsBackfill: false, throughSeq: state.snapshotCut ?? state.confirmedCursor, afterSeq: state.confirmedCursor, inserted };
   }
 
   if (frame.type === 'assistant-stream') {
+    // DSH 0.2.2 / 0.3.0 real wire shape: { type: 'assistant-stream', frame: { type, chunk } }
+    if (frame.frame && typeof frame.frame === 'object') {
+      const inner = frame.frame;
+      if (inner.type === 'start') {
+        clearStreaming(state);
+      } else if (inner.type === 'chunk' && inner.chunk && typeof inner.chunk === 'object') {
+        const chunk = inner.chunk;
+        if (chunk.type === 'text-delta' && typeof chunk.text === 'string') {
+          state.streamingText += chunk.text;
+        } else if (chunk.type === 'reasoning-delta' && typeof chunk.text === 'string') {
+          state.streamingThinking += chunk.text;
+        }
+      } else if (inner.type === 'end') {
+        if (inner.outcome?.kind === 'abandoned') {
+          clearStreaming(state);
+        }
+      }
+      return { needsBackfill: false, throughSeq: state.snapshotCut ?? state.confirmedCursor, afterSeq: state.confirmedCursor, inserted: false };
+    }
+    // Flat fallback shape (tests / simple bridges)
     if (typeof frame.delta === 'string') state.streamingText += frame.delta;
     else if (typeof frame.text === 'string') state.streamingText = frame.text;
     return { needsBackfill: false, throughSeq: state.snapshotCut ?? state.confirmedCursor, afterSeq: state.confirmedCursor, inserted: false };
   }
 
   return { needsBackfill: false, throughSeq: state.snapshotCut ?? state.confirmedCursor, afterSeq: state.confirmedCursor, inserted: false };
+}
+
+/**
+ * Load one page of older durable history before `state.oldestSeq`.
+ */
+export async function prependOlderPage(
+  state: SessionSyncState,
+  fetchPage: (params: { beforeSeq: number; maxMessages: number }) => Promise<MessagesPage>,
+  pageSize = 40,
+): Promise<{ applied: number; hasMore: boolean }> {
+  if (state.oldestSeq === null || state.oldestSeq <= 0) {
+    state.hasMoreHistory = false;
+    return { applied: 0, hasMore: false };
+  }
+  const page = await fetchPage({ beforeSeq: state.oldestSeq, maxMessages: pageSize });
+  let applied = 0;
+  for (const record of page.records || []) {
+    if (insertRecord(state, record, true)) applied++;
+  }
+  state.hasMoreHistory = Boolean(page.hasMore && (page.records?.length ?? 0) > 0);
+  return { applied, hasMore: state.hasMoreHistory };
 }
 
 /**
@@ -159,7 +215,7 @@ export async function backfillFromCut(
   collected.sort((a, b) => (recordSeq(a) ?? 0) - (recordSeq(b) ?? 0));
   let applied = 0;
   for (const record of collected) {
-    if (insertRecord(state, record)) applied++;
+    if (insertRecord(state, record, true)) applied++;
   }
 
   state.snapshotCut = null;
@@ -172,50 +228,280 @@ export async function backfillFromCut(
   return { applied, replayed, truncated };
 }
 
+function readBlocks(raw: unknown): Array<Record<string, unknown>> {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'));
+}
+
+function extractBlocksText(blocks: Array<Record<string, unknown>>): string {
+  const parts: string[] = [];
+  for (const block of blocks) {
+    if (block.type === 'text' && typeof block.text === 'string') {
+      parts.push(block.text);
+    } else if (block.type === 'image') {
+      parts.push('[图片]');
+    } else if (block.type === 'file') {
+      const att = block.attachment as { name?: string } | undefined;
+      parts.push(`[文件: ${att?.name || '附件'}]`);
+    } else if (!block.type && typeof block.text === 'string') {
+      parts.push(block.text);
+    }
+  }
+  return parts.join('\n');
+}
+
 function extractText(data: Record<string, unknown> | undefined): string {
   if (!data) return '';
-  if (typeof data.text === 'string') return data.text;
-  if (typeof data.message === 'string') return data.message;
-  const content = data.content;
-  if (Array.isArray(content)) {
-    const parts: string[] = [];
-    for (const block of content) {
-      if (block && typeof block === 'object' && 'text' in block && typeof (block as { text?: unknown }).text === 'string') {
-        parts.push((block as { text: string }).text);
-      }
-    }
-    return parts.join('\n');
+  if (typeof data.text === 'string' && data.text.length > 0) return data.text;
+  if (typeof data.message === 'string' && data.message.length > 0) return data.message;
+  const msgObj = data.message && typeof data.message === 'object' ? (data.message as Record<string, unknown>) : undefined;
+  const msgContent = readBlocks(msgObj?.content);
+  if (msgContent.length > 0) {
+    const text = extractBlocksText(msgContent);
+    if (text) return text;
+  }
+  const directContent = readBlocks(data.content);
+  if (directContent.length > 0) {
+    return extractBlocksText(directContent);
   }
   return '';
 }
 
+function extractThinking(data: Record<string, unknown> | undefined): string | undefined {
+  if (!data) return undefined;
+  if (typeof data.thinking === 'string' && data.thinking.trim()) return data.thinking;
+  const msgObj = data.message && typeof data.message === 'object' ? (data.message as Record<string, unknown>) : undefined;
+  const blocks = readBlocks(msgObj?.content ?? data.content);
+  const parts: string[] = [];
+  for (const block of blocks) {
+    if ((block.type === 'reasoning' || block.type === 'thinking') && typeof block.text === 'string' && block.text.trim()) {
+      parts.push(block.text);
+    }
+  }
+  return parts.length > 0 ? parts.join('\n') : undefined;
+}
+
+function formatJsonPreview(raw: unknown, maxLen = 600): string {
+  if (raw === undefined || raw === null) return '';
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return '';
+    try {
+      const parsed = JSON.parse(trimmed);
+      return JSON.stringify(parsed, null, 2).slice(0, maxLen);
+    } catch {
+      return trimmed.slice(0, maxLen);
+    }
+  }
+  try {
+    return JSON.stringify(raw, null, 2).slice(0, maxLen);
+  } catch {
+    return String(raw).slice(0, maxLen);
+  }
+}
+
+function extractUsageTokens(data: Record<string, unknown> | undefined): number | undefined {
+  if (!data) return undefined;
+  const u = (data.usage && typeof data.usage === 'object' ? data.usage : null) as Record<string, unknown> | null;
+  if (!u) return undefined;
+  const pick = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
+  const directTotal = pick(u.totalTokens);
+  if (directTotal > 0) return Math.round(directTotal);
+  const sum =
+    pick(u.inputTokens) +
+    pick(u.outputTokens) +
+    pick(u.cacheReadTokens) +
+    pick(u.cacheWriteTokens) +
+    pick(u.uncachedInputTokens);
+  return sum > 0 ? Math.round(sum) : undefined;
+}
+
+export function formatTokenCount(tokens?: number): string {
+  if (!tokens || tokens <= 0) return '';
+  if (tokens >= 1_000_000) {
+    return `${(tokens / 1_000_000).toFixed(1).replace(/\.0$/, '')}M tok`;
+  }
+  if (tokens >= 1_000) {
+    const k = tokens / 1_000;
+    return `${(k >= 100 ? Math.round(k).toString() : k.toFixed(1).replace(/\.0$/, ''))}K tok`;
+  }
+  return `${Math.round(tokens)} tok`;
+}
+
+export function formatMessageTime(ts?: number): string {
+  if (!ts || !Number.isFinite(ts)) return '';
+  const d = new Date(ts);
+  const now = new Date();
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  if (
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate()
+  ) {
+    return `${hh}:${mm}`;
+  }
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${hh}:${mm}`;
+}
+
 export function buildDisplayMessages(state: SessionSyncState): ChatDisplayMessage[] {
   const messages: ChatDisplayMessage[] = [];
+  const callNames = new Map<string, string>();
+  let turnTokensAccum = 0;
+
+  // Accumulate consecutive thinking + tool calls + tool results into ONE compact trace pill
+  // so small phone screens stay focused on the assistant's actual answer.
+  let pendingTrace: {
+    id: string;
+    seq?: number;
+    timestamp?: number;
+    steps: TraceStep[];
+    toolCount: number;
+    errorCount: number;
+    hasThinking: boolean;
+  } | null = null;
+
+  const ensureTrace = (id: string, seq?: number, timestamp?: number) => {
+    if (!pendingTrace) {
+      pendingTrace = { id, seq, timestamp, steps: [], toolCount: 0, errorCount: 0, hasThinking: false };
+    }
+    return pendingTrace;
+  };
+
+  const flushTrace = (streaming = false) => {
+    if (!pendingTrace || pendingTrace.steps.length === 0) {
+      pendingTrace = null;
+      return;
+    }
+    const { id, seq, timestamp, steps, toolCount, errorCount, hasThinking } = pendingTrace;
+    const parts: string[] = [];
+    if (hasThinking) parts.push(streaming ? '思考中' : '已思考');
+    if (toolCount > 0) parts.push(streaming ? `已调用 ${toolCount} 次工具…` : `调用 ${toolCount} 次工具`);
+    if (errorCount > 0) parts.push(`${errorCount} 项出错`);
+    messages.push({
+      id,
+      role: 'trace',
+      text: parts.join(' · ') || '过程记录',
+      traceSteps: steps,
+      traceToolCount: toolCount,
+      traceErrorCount: errorCount,
+      traceHasThinking: hasThinking,
+      isError: errorCount > 0,
+      seq,
+      timestamp,
+      streaming,
+    });
+    pendingTrace = null;
+  };
+
   for (const record of state.records) {
     const ev = record.event;
     if (!ev) continue;
     const data = ev.data;
     const baseId = `${state.instanceId}:${state.sessionId}:${ev.seq}`;
+    const timestamp = typeof ev.time === 'number' ? ev.time : ev.timestamp;
+
     if (ev.type === 'user/message') {
-      messages.push({ id: baseId, role: 'user', text: extractText(data) || '[消息]', seq: ev.seq, timestamp: ev.timestamp });
+      const src = data?.source && typeof data.source === 'object' ? (data.source as Record<string, unknown>) : null;
+      if (src && src.kind !== 'user') {
+        flushTrace();
+        if (src.kind === 'plugin' && src.plugin === 'compact') {
+          messages.push({ id: baseId, role: 'system', text: '已压缩上下文', seq: ev.seq, timestamp });
+        } else if (src.kind === 'schedule') {
+          messages.push({ id: baseId, role: 'system', text: '定时任务触发', seq: ev.seq, timestamp });
+        }
+        continue;
+      }
+      const text = extractText(data);
+      if (!text) continue;
+      flushTrace();
+      turnTokensAccum = 0;
+      messages.push({ id: baseId, role: 'user', text, seq: ev.seq, timestamp });
     } else if (ev.type === 'assistant/message') {
-      const thinking = typeof data?.thinking === 'string' ? data.thinking : undefined;
-      messages.push({ id: baseId, role: 'assistant', text: extractText(data) || '', thinking, seq: ev.seq, timestamp: ev.timestamp });
-    } else if (ev.type === 'tool/call' || ev.type === 'tool/result') {
-      const toolName = typeof data?.toolName === 'string' ? data.toolName : typeof data?.name === 'string' ? data.name : ev.type;
-      const body = extractText(data) || (data ? JSON.stringify(data, null, 2).slice(0, 600) : '');
-      messages.push({ id: baseId, role: 'tool', toolName, text: body, seq: ev.seq, timestamp: ev.timestamp });
-    } else if (ev.type === 'turn/end' && typeof data?.status === 'string' && data.status !== 'completed') {
-      messages.push({ id: baseId, role: 'system', text: `轮次结束: ${data.status}`, seq: ev.seq, timestamp: ev.timestamp });
+      const thinking = extractThinking(data);
+      const text = extractText(data);
+      const stepTokens = extractUsageTokens(data) ?? 0;
+      if (stepTokens > 0) turnTokensAccum += stepTokens;
+      const msgObj = data?.message && typeof data.message === 'object' ? (data.message as Record<string, unknown>) : undefined;
+      const blocks = readBlocks(msgObj?.content ?? data?.content);
+      const hasToolCalls = blocks.some(b => b.type === 'tool-call');
+
+      if (thinking) {
+        const trace = ensureTrace(`${baseId}:trace`, ev.seq, timestamp);
+        trace.hasThinking = true;
+        trace.steps.push({ kind: 'thinking', title: '思考过程', detail: thinking });
+      }
+      if (text) {
+        // Flush any accumulated thinking/tool chain as one compact line right above the answer.
+        flushTrace();
+        messages.push({
+          id: baseId,
+          role: 'assistant',
+          text,
+          seq: ev.seq,
+          timestamp,
+          ...(turnTokensAccum > 0 ? { totalTokens: turnTokensAccum } : {}),
+        });
+      } else if (!thinking && !hasToolCalls) {
+        flushTrace();
+      }
+    } else if (ev.type === 'tool/call') {
+      const callId = typeof data?.callId === 'string' ? data.callId : undefined;
+      const toolName =
+        typeof data?.name === 'string'
+          ? data.name
+          : typeof data?.toolName === 'string'
+            ? data.toolName
+            : 'tool';
+      if (callId) callNames.set(callId, toolName);
+      const argsText = formatJsonPreview(data?.arguments ?? data, 600);
+      const trace = ensureTrace(`${baseId}:trace`, ev.seq, timestamp);
+      trace.toolCount += 1;
+      trace.steps.push({ kind: 'call', title: toolName, detail: argsText || undefined });
+    } else if (ev.type === 'tool/result') {
+      const msgObj = data?.message && typeof data.message === 'object' ? (data.message as Record<string, unknown>) : undefined;
+      const callId = typeof msgObj?.callId === 'string' ? msgObj.callId : typeof data?.callId === 'string' ? data.callId : undefined;
+      const toolName =
+        (callId ? callNames.get(callId) : undefined) ||
+        (typeof data?.toolName === 'string' ? data.toolName : typeof data?.name === 'string' ? data.name : '结果');
+      const isError = Boolean(msgObj?.isError || data?.error);
+      const body = extractText(data) || formatJsonPreview(data?.error ?? data, 800);
+      const trace = ensureTrace(`${baseId}:trace`, ev.seq, timestamp);
+      if (isError) trace.errorCount += 1;
+      trace.steps.push({ kind: 'result', title: isError ? `${toolName} · 出错` : `${toolName} · 完成`, detail: body || undefined, isError });
+    } else if (ev.type === 'turn/end') {
+      flushTrace();
+      const reasonObj = data?.reason && typeof data.reason === 'object' ? (data.reason as Record<string, unknown>) : undefined;
+      const status = typeof data?.status === 'string' ? data.status : typeof reasonObj?.kind === 'string' ? reasonObj.kind : undefined;
+      if (status && status !== 'completed') {
+        const label =
+          status === 'cancelled' || status === 'aborted'
+            ? '已停止'
+            : status === 'max-tokens'
+              ? '已达最大输出长度'
+              : status === 'error'
+                ? '本轮出错'
+                : `轮次结束: ${status}`;
+        messages.push({ id: baseId, role: 'system', text: label, seq: ev.seq, timestamp });
+      }
     }
   }
+
+  if (state.streamingThinking) {
+    const trace = ensureTrace(`${state.instanceId}:${state.sessionId}:streaming:trace`);
+    trace.hasThinking = true;
+    trace.steps.push({ kind: 'thinking', title: '思考中', detail: state.streamingThinking });
+  }
   if (state.streamingText) {
+    flushTrace(false);
     messages.push({
       id: `${state.instanceId}:${state.sessionId}:streaming`,
       role: 'assistant',
       text: state.streamingText,
       streaming: true,
     });
+  } else {
+    flushTrace(true);
   }
   return messages;
 }
@@ -240,4 +526,55 @@ export function filterSlashCommands(commands: CommandEntry[], rawInput: string):
     .filter((item): item is { cmd: CommandEntry; score: number } => item !== null)
     .sort((a, b) => a.score - b.score || a.cmd.name.localeCompare(b.cmd.name))
     .map(item => item.cmd);
+}
+
+/** Resolve the best human-readable title for a DSH SessionSummary. */
+export function getSessionTitle(session: SessionSummary): string {
+  if (typeof session.title === 'string' && session.title.trim()) return session.title.trim();
+  const projTitle = session.projections?.values?.title;
+  if (typeof projTitle === 'string' && projTitle.trim()) return projTitle.trim();
+  if (session.blank) return '新对话';
+  const folder = pathBasename(session.cwd);
+  if (folder) return folder;
+  return '新对话';
+}
+
+/** Resolve the preset ID/label associated with a session summary if available. */
+export function getSessionPreset(session: SessionSummary): string | undefined {
+  if (typeof session.agentPreset === 'string' && session.agentPreset.trim()) return session.agentPreset.trim();
+  const p = session.projections?.values?.agentPreset;
+  if (typeof p === 'string' && p.trim()) return p.trim();
+  return undefined;
+}
+
+/** Extract the leaf folder name from an absolute path. */
+export function pathBasename(path?: string): string {
+  if (!path) return '';
+  const cleaned = path.replace(/[\\/]+$/, '');
+  const idx = Math.max(cleaned.lastIndexOf('/'), cleaned.lastIndexOf('\\'));
+  return idx >= 0 ? cleaned.slice(idx + 1) || cleaned : cleaned;
+}
+
+/** Format epoch ms into concise Chinese relative time. */
+export function formatRelativeTime(timestamp?: number, now = Date.now()): string {
+  if (typeof timestamp !== 'number' || !Number.isFinite(timestamp)) return '';
+  const diff = Math.max(0, now - timestamp);
+  if (diff < 60_000) return '刚刚';
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}分钟前`;
+  const d = new Date(timestamp);
+  const n = new Date(now);
+  const sameDay =
+    d.getFullYear() === n.getFullYear() &&
+    d.getMonth() === n.getMonth() &&
+    d.getDate() === n.getDate();
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  if (sameDay) return `${hh}:${mm}`;
+  const y = new Date(now - 86_400_000);
+  const isYesterday =
+    d.getFullYear() === y.getFullYear() &&
+    d.getMonth() === y.getMonth() &&
+    d.getDate() === y.getDate();
+  if (isYesterday) return `昨天 ${hh}:${mm}`;
+  return `${d.getMonth() + 1}/${d.getDate()}`;
 }

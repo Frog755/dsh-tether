@@ -1,17 +1,37 @@
-import { consumeSseStream } from './sse.ts';
+import { consumeSseStream, consumeSseWithXhr } from './sse.ts';
+import type { ChannelHealthLedger } from './channelHealth.ts';
 import { DEFAULT_ROUTE_PREFIX } from './types.ts';
 import type {
+  AgentPresetsResponse,
   CommandEntry,
+  DirectoryListing,
+  EndpointProbeResult,
+  GitBranchInfo,
+  GitCommitInfo,
+  GitOverviewResponse,
+  HostEndpoint,
   HostProfile,
+  HostRoutes,
   MessagesPage,
+  ModelSelection,
+  ModelsResponse,
+  ParsedPairingInvite,
   PendingInteraction,
   QuestionAnswerEntry,
+  RouteKind,
+  RouteMode,
+  RouteProbeResult,
   SessionFollowFrame,
   SessionSummary,
+  SkillEntry,
   TerminalEnvironment,
   TerminalFrame,
   TerminalInfo,
   TerminalShell,
+  WorkspaceFileReadResponse,
+  WorkspaceFilesListResponse,
+  WorkspaceView,
+  WorkspacesResponse,
 } from './types.ts';
 
 export class BridgeApiError extends Error {
@@ -27,7 +47,10 @@ export class BridgeApiError extends Error {
 }
 
 export function normalizeBaseUrl(raw: string): string {
-  const trimmed = raw.trim().replace(/\/+$/, '');
+  let trimmed = raw.trim().replace(/\/+$/, '');
+  if (!/^https?:\/\//i.test(trimmed)) {
+    trimmed = `https://${trimmed}`;
+  }
   if (!/^https?:\/\/[^/\s]+$/i.test(trimmed)) {
     throw new Error('请输入有效的 Host 地址，例如 https://10.126.126.8:39841');
   }
@@ -40,30 +63,518 @@ export function buildEndpoint(baseUrl: string, routePrefix: string, suffix: stri
   return `${normalizeBaseUrl(baseUrl)}${prefix}/${tail}`;
 }
 
+/**
+ * Parse a pasted pairing URI (`dshnative://pair?...`), JSON response from
+ * `/api/companion/v1/pairing-code`, or plain 8-digit pairing code.
+ */
+export function parsePairingInvite(raw: string): ParsedPairingInvite | null {
+  const text = raw.trim();
+  if (!text) return null;
+
+  // 1. Deep-link URI: dshnative://pair?v=1&url=...&code=...&id=...&pin=...
+  if (/^dshnative:\/\/pair\b/i.test(text)) {
+    try {
+      const qIndex = text.indexOf('?');
+      if (qIndex === -1) return null;
+      const params = new URLSearchParams(text.slice(qIndex + 1));
+      const url = params.get('url') || undefined;
+      const code = params.get('code') || undefined;
+      const id = params.get('id') || undefined;
+      const pin = params.get('pin') || undefined;
+      const label = params.get('label') || undefined;
+      const lan = params.get('lan') || undefined;
+      const et = params.get('et') || undefined;
+      const relay = params.get('relay') || undefined;
+      const cf = params.get('cf') || undefined;
+      const routes: HostRoutes = {
+        ...(lan ? { lan } : {}),
+        ...(et ? { easytier: et } : {}),
+        ...(relay ? { relay } : {}),
+        ...(cf ? { tunnel: cf } : {}),
+      };
+      const hasRoutes = Object.keys(routes).length > 0;
+      if (!url && !code && !hasRoutes) return null;
+      return {
+        ...(url ? { baseUrl: url } : {}),
+        ...(hasRoutes ? { routes } : {}),
+        ...(code && /^\d{8}$/.test(code) ? { pairingCode: code } : {}),
+        ...(id ? { instanceId: id } : {}),
+        ...(pin ? { certificatePin: pin.replaceAll(':', '').toLowerCase() } : {}),
+        ...(label ? { label } : {}),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  // 2. JSON object pasted directly from curl .../pairing-code
+  if (text.startsWith('{') && text.endsWith('}')) {
+    try {
+      const obj = JSON.parse(text) as Record<string, unknown>;
+      const url = typeof obj.hostUrl === 'string' ? obj.hostUrl : typeof obj.url === 'string' ? obj.url : undefined;
+      const code = typeof obj.pairingCode === 'string' ? obj.pairingCode : typeof obj.code === 'string' ? obj.code : undefined;
+      const id = typeof obj.instanceId === 'string' ? obj.instanceId : undefined;
+      const pin = typeof obj.certificatePin === 'string' ? obj.certificatePin : undefined;
+      const pairUri = typeof obj.pairUri === 'string' ? parsePairingInvite(obj.pairUri) : null;
+      if (pairUri) {
+        return {
+          ...pairUri,
+          ...(url ? { baseUrl: url } : {}),
+          ...(code ? { pairingCode: code } : {}),
+          ...(id ? { instanceId: id } : {}),
+          ...(pin ? { certificatePin: pin } : {}),
+        };
+      }
+      if (!url && !code && !pin) return null;
+      return {
+        ...(url ? { baseUrl: url } : {}),
+        ...(code && /^\d{8}$/.test(code) ? { pairingCode: code } : {}),
+        ...(id ? { instanceId: id } : {}),
+        ...(pin ? { certificatePin: pin.replaceAll(':', '').toLowerCase() } : {}),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  // 3. Plain 8-digit pairing code
+  if (/^\d{8}$/.test(text)) {
+    return { pairingCode: text };
+  }
+
+  return null;
+}
+
+export function normalizeRouteMode(mode: unknown): RouteMode {
+  if (mode === 'auto' || mode === undefined || mode === null || mode === '') return 'auto';
+  return 'manual';
+}
+
+export function makeEndpointId(seed = ''): string {
+  const clean = seed
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 28);
+  const rand = Math.random().toString(36).slice(2, 8);
+  return clean ? `ep-${clean}-${rand}` : `ep-${rand}`;
+}
+
+export function isQuickTunnelUrl(url: string): boolean {
+  try {
+    return /\.trycloudflare\.com$/i.test(new URL(normalizeBaseUrl(url)).hostname);
+  } catch {
+    return false;
+  }
+}
+
+/** Suggest a clean, vendor-neutral category label when auto-importing or when left blank. */
+export function suggestEndpointLabel(url: string): string {
+  try {
+    const normalized = normalizeBaseUrl(url);
+    const parsed = new URL(normalized);
+    const host = parsed.hostname;
+    if (/^10\./.test(host)) return '虚拟组网';
+    if (/^(192\.168\.|172\.(1[6-9]|2\d|3[01])\.|127\.)/.test(host)) return '局域网';
+    if (/\.trycloudflare\.com$/i.test(host)) return '公网隧道';
+    if (/^bridge-|^relay/i.test(host)) return '服务器中转';
+    return host;
+  } catch {
+    return '自定义通道';
+  }
+}
+
+const LEGACY_AUTO_LABELS: Record<string, string> = {
+  EasyTier: '虚拟组网',
+  'GCE 中转': '服务器中转',
+  Cloudflare: '公网隧道',
+};
+
+export function endpointsFromHostRoutes(
+  routes?: HostRoutes | null,
+  fallbackUrl?: string,
+  preferredUrl?: string,
+): HostEndpoint[] {
+  const rawList: Array<{ url: string; label?: string; source: 'auto' }> = [];
+  if (routes) {
+    if (routes.lan) rawList.push({ url: routes.lan, label: '局域网', source: 'auto' });
+    if (routes.easytier) rawList.push({ url: routes.easytier, label: '虚拟组网', source: 'auto' });
+    if (routes.relay) rawList.push({ url: routes.relay, label: '服务器中转', source: 'auto' });
+    if (routes.tunnel) rawList.push({ url: routes.tunnel, label: '公网隧道', source: 'auto' });
+  }
+  if (fallbackUrl) {
+    rawList.push({ url: fallbackUrl, label: suggestEndpointLabel(fallbackUrl), source: 'auto' });
+  }
+  const seen = new Set<string>();
+  const out: HostEndpoint[] = [];
+  for (const item of rawList) {
+    let url: string;
+    try {
+      url = normalizeBaseUrl(item.url);
+    } catch {
+      continue;
+    }
+    if (seen.has(url)) continue;
+    seen.add(url);
+    out.push({
+      id: makeEndpointId(url),
+      label: item.label || suggestEndpointLabel(url),
+      url,
+      enabled: true,
+      source: item.source,
+    });
+  }
+  if (preferredUrl) {
+    try {
+      const normalizedPreferred = normalizeBaseUrl(preferredUrl);
+      const idx = out.findIndex(e => e.url === normalizedPreferred);
+      if (idx > 0) {
+        const [picked] = out.splice(idx, 1);
+        out.unshift(picked);
+      }
+    } catch {
+      // ignore invalid preferredUrl
+    }
+  }
+  return out;
+}
+
+export function getProfileEndpoints(profile: HostProfile): HostEndpoint[] {
+  if (Array.isArray(profile.endpoints) && profile.endpoints.length > 0) {
+    const seen = new Set<string>();
+    const normalized: HostEndpoint[] = [];
+    for (const ep of profile.endpoints) {
+      if (!ep || typeof ep.url !== 'string') continue;
+      let url: string;
+      try {
+        url = normalizeBaseUrl(ep.url);
+      } catch {
+        continue;
+      }
+      if (seen.has(url)) continue;
+      seen.add(url);
+      normalized.push({
+        id: typeof ep.id === 'string' && ep.id.trim() ? ep.id : makeEndpointId(url),
+        label: typeof ep.label === 'string' && ep.label.trim() ? ep.label.trim() : suggestEndpointLabel(url),
+        url,
+        enabled: typeof ep.enabled === 'boolean' ? ep.enabled : true,
+        ...(ep.source === 'manual' || ep.source === 'auto' ? { source: ep.source } : {}),
+      });
+    }
+    if (normalized.length > 0) return normalized;
+  }
+  const legacyMode = profile.routeMode as unknown as string | undefined;
+  const legacyPreferred =
+    legacyMode && legacyMode !== 'auto' && legacyMode !== 'manual' && profile.routes
+      ? profile.routes[legacyMode as RouteKind]
+      : undefined;
+  return endpointsFromHostRoutes(profile.routes, profile.baseUrl, legacyPreferred);
+}
+
+/**
+ * Merge newly discovered host endpoints into the user's list WITHOUT overwriting
+ * custom labels, enabled states, or priority order. Rotated auto trycloudflare
+ * quick tunnels replace the previous auto quick-tunnel entry in place.
+ */
+export function mergeDiscoveredEndpoints(
+  existing: HostEndpoint[],
+  discovered: HostEndpoint[],
+): { endpoints: HostEndpoint[]; changed: boolean } {
+  const next = existing.map(ep => ({ ...ep }));
+  let changed = false;
+
+  for (const incoming of discovered) {
+    let url: string;
+    try {
+      url = normalizeBaseUrl(incoming.url);
+    } catch {
+      continue;
+    }
+    const existingIdx = next.findIndex(ep => ep.url === url);
+    if (existingIdx >= 0) {
+      const cur = next[existingIdx];
+      // Upgrade old vendor-specific auto labels to clean category names without touching user-edited names.
+      if (cur.source !== 'manual' && LEGACY_AUTO_LABELS[cur.label]) {
+        next[existingIdx] = { ...cur, label: LEGACY_AUTO_LABELS[cur.label] };
+        changed = true;
+      }
+      continue;
+    }
+
+    if (isQuickTunnelUrl(url)) {
+      const staleAutoIdx = next.findIndex(ep => ep.source !== 'manual' && isQuickTunnelUrl(ep.url));
+      if (staleAutoIdx >= 0) {
+        const cur = next[staleAutoIdx];
+        const nextLabel = LEGACY_AUTO_LABELS[cur.label] || (cur.source === 'manual' ? cur.label : '公网隧道');
+        next[staleAutoIdx] = { ...cur, url, label: nextLabel };
+        changed = true;
+        continue;
+      }
+    }
+
+    next.push({
+      id: incoming.id || makeEndpointId(url),
+      label: incoming.label?.trim() || suggestEndpointLabel(url),
+      url,
+      enabled: true,
+      source: 'auto',
+    });
+    changed = true;
+  }
+
+  return { endpoints: next, changed };
+}
+
+export function moveEndpoint(
+  endpoints: HostEndpoint[],
+  index: number,
+  direction: 'up' | 'down' | 'top',
+): HostEndpoint[] {
+  if (index < 0 || index >= endpoints.length) return endpoints;
+  const next = [...endpoints];
+  if (direction === 'top') {
+    if (index === 0) return endpoints;
+    const [item] = next.splice(index, 1);
+    next.unshift(item);
+    return next;
+  }
+  const target = direction === 'up' ? index - 1 : index + 1;
+  if (target < 0 || target >= next.length) return endpoints;
+  const tmp = next[target];
+  next[target] = next[index];
+  next[index] = tmp;
+  return next;
+}
+
+/**
+ * Pick the best endpoint from probe results:
+ * - 'auto': lowest latency among enabled reachable endpoints (small 15ms hysteresis to avoid flapping).
+ * - 'manual': strictly walks user-defined priority order and picks the first enabled reachable endpoint.
+ */
+export function pickBestEndpoint(
+  endpoints: HostEndpoint[],
+  results: EndpointProbeResult[],
+  mode: RouteMode = 'auto',
+  currentUrl?: string,
+  ledger?: ChannelHealthLedger,
+): EndpointProbeResult | null {
+  const resultMap = new Map(results.map(r => [r.endpointId, r]));
+  const enabled = endpoints.filter(ep => ep.enabled);
+
+  if (mode === 'manual') {
+    for (const ep of enabled) {
+      const r = resultMap.get(ep.id);
+      if (r && r.ok) return r;
+    }
+    return null;
+  }
+
+  const reachable = enabled
+    .map(ep => resultMap.get(ep.id))
+    .filter((r): r is EndpointProbeResult => Boolean(r && r.ok));
+  if (reachable.length === 0) return null;
+
+  const healthy = ledger ? reachable.filter(r => !ledger.isSuspended(r.url)) : reachable;
+  const pool = healthy.length > 0 ? healthy : reachable;
+
+  pool.sort((a, b) => a.latencyMs - b.latencyMs);
+  const fastest = pool[0];
+  if (currentUrl) {
+    let normalizedCurrent = currentUrl;
+    try {
+      normalizedCurrent = normalizeBaseUrl(currentUrl);
+    } catch {
+      // ignore
+    }
+    const currentResult = pool.find(r => r.url === normalizedCurrent);
+    if (currentResult && currentResult.latencyMs - fastest.latencyMs <= 15) {
+      return currentResult;
+    }
+  }
+  return fastest;
+}
+
+export async function probeSingleEndpoint(
+  routePrefix: string,
+  endpoint: HostEndpoint,
+  token: string,
+  timeoutMs = 6000,
+): Promise<EndpointProbeResult> {
+  if (!endpoint.enabled) {
+    return { endpointId: endpoint.id, url: endpoint.url, ok: false, skipped: true, latencyMs: 0 };
+  }
+  const client = new DshBridgeClient({
+    baseUrl: endpoint.url,
+    routePrefix,
+    deviceToken: token,
+  });
+  const res = await client.ping(timeoutMs);
+  return {
+    endpointId: endpoint.id,
+    url: endpoint.url,
+    ok: res.ok,
+    latencyMs: res.latencyMs,
+    ...(res.error ? { error: res.error } : {}),
+  };
+}
+
+export async function probeAllEndpoints(
+  profile: HostProfile,
+  token: string,
+  timeoutMs = 6000,
+  opts?: { ledger?: ChannelHealthLedger; respectSuspend?: boolean },
+): Promise<EndpointProbeResult[]> {
+  const endpoints = getProfileEndpoints(profile);
+  const candidates = opts?.ledger
+    ? opts.ledger.filterActiveCandidates(endpoints, opts.respectSuspend ?? true)
+    : endpoints.filter(ep => ep.enabled);
+  const candidateIds = new Set(candidates.map(ep => ep.id));
+
+  return Promise.all(
+    endpoints.map(async ep => {
+      if (!ep.enabled || !candidateIds.has(ep.id)) {
+        return { endpointId: ep.id, url: ep.url, ok: false, skipped: true, latencyMs: 0 };
+      }
+      const perTimeout = opts?.ledger ? Math.max(timeoutMs, opts.ledger.getBudgets(ep.url).probeMs) : timeoutMs;
+      const result = await probeSingleEndpoint(profile.routePrefix, ep, token, perTimeout);
+      if (opts?.ledger) {
+        if (result.ok) {
+          opts.ledger.noteSuccess(ep.url, result.latencyMs, ep.url === profile.baseUrl);
+        } else {
+          opts.ledger.noteFailure(ep.url, {
+            kind: inferRouteKind(ep.url),
+            error: result.error,
+            isActive: false,
+          });
+        }
+      }
+      return result;
+    }),
+  );
+}
+
+export function inferRouteKind(url: string): RouteKind {
+  try {
+    const host = new URL(normalizeBaseUrl(url)).hostname;
+    if (/^10\./.test(host)) return 'easytier';
+    if (/^(192\.168\.|172\.(1[6-9]|2\d|3[01])\.|127\.)/.test(host)) return 'lan';
+    if (/\.trycloudflare\.com$/i.test(host)) return 'tunnel';
+    return 'relay';
+  } catch {
+    return 'lan';
+  }
+}
+
+export function getProfileRoutes(profile: HostProfile): HostRoutes {
+  const routes: HostRoutes = { ...(profile.routes || {}) };
+  if (profile.baseUrl) {
+    const kind = inferRouteKind(profile.baseUrl);
+    if (!routes[kind]) routes[kind] = profile.baseUrl;
+  }
+  return routes;
+}
+
+const ROUTE_PRIORITY: Record<RouteKind, number> = { lan: 0, easytier: 1, relay: 2, tunnel: 3 };
+
+/** Legacy helper kept for compatibility; prefer `pickBestEndpoint`. */
+export function pickBestRoute(
+  results: RouteProbeResult[],
+  mode: RouteMode | RouteKind = 'auto',
+): RouteProbeResult | null {
+  if (mode !== 'auto' && mode !== 'manual') {
+    const pinned = results.find(r => r.kind === mode && r.ok);
+    if (pinned) return pinned;
+  }
+  const okList = results.filter(r => r.ok);
+  if (okList.length === 0) return null;
+  if (mode === 'manual') return okList[0];
+  return [...okList].sort((a, b) => {
+    const scoreA = a.latencyMs + ROUTE_PRIORITY[a.kind] * 35;
+    const scoreB = b.latencyMs + ROUTE_PRIORITY[b.kind] * 35;
+    return scoreA - scoreB;
+  })[0];
+}
+
+export async function probeAllRoutes(
+  profile: HostProfile,
+  token: string,
+  timeoutMs = 3000,
+): Promise<RouteProbeResult[]> {
+  const routes = getProfileRoutes(profile);
+  const entries = (['lan', 'easytier', 'relay', 'tunnel'] as RouteKind[])
+    .map(kind => ({ kind, url: routes[kind] }))
+    .filter((e): e is { kind: RouteKind; url: string } => Boolean(e.url && e.url.trim()));
+
+  return Promise.all(
+    entries.map(async ({ kind, url }) => {
+      const client = new DshBridgeClient({
+        baseUrl: url,
+        routePrefix: profile.routePrefix,
+        deviceToken: token,
+      });
+      const res = await client.ping(timeoutMs);
+      return {
+        kind,
+        url,
+        ok: res.ok,
+        latencyMs: res.latencyMs,
+        ...(res.error ? { error: res.error } : {}),
+      };
+    }),
+  );
+}
+
+export interface NetworkResultEvent {
+  baseUrl: string;
+  ok: boolean;
+  latencyMs: number;
+  isWrite: boolean;
+  error?: string;
+}
+
 export class DshBridgeClient {
   private readonly baseUrl: string;
   private readonly routePrefix: string;
   private readonly token: string;
   private readonly fetchImpl: typeof fetch;
+  private readonly hasCustomFetch: boolean;
+  private readonly onNetworkResult?: (event: NetworkResultEvent) => void;
+  private readonly getBudgets?: (url: string) => { requestMs: number; writeGraceMs: number; sseConnectMs: number; sseSilentMs: number };
 
   constructor(options: {
     baseUrl: string;
     routePrefix?: string;
     deviceToken?: string;
     fetchImpl?: typeof fetch;
+    onNetworkResult?: (event: NetworkResultEvent) => void;
+    getBudgets?: (url: string) => { requestMs: number; writeGraceMs: number; sseConnectMs: number; sseSilentMs: number };
   }) {
     this.baseUrl = normalizeBaseUrl(options.baseUrl);
     this.routePrefix = options.routePrefix || DEFAULT_ROUTE_PREFIX;
     this.token = options.deviceToken || '';
+    this.hasCustomFetch = Boolean(options.fetchImpl);
     this.fetchImpl = options.fetchImpl ?? fetch;
+    this.onNetworkResult = options.onNetworkResult;
+    this.getBudgets = options.getBudgets;
   }
 
-  static fromProfile(profile: HostProfile, deviceToken: string, fetchImpl?: typeof fetch): DshBridgeClient {
+  static fromProfile(
+    profile: HostProfile,
+    deviceToken: string,
+    fetchImpl?: typeof fetch,
+    hooks?: {
+      onNetworkResult?: (event: NetworkResultEvent) => void;
+      getBudgets?: (url: string) => { requestMs: number; writeGraceMs: number; sseConnectMs: number; sseSilentMs: number };
+    },
+  ): DshBridgeClient {
     return new DshBridgeClient({
       baseUrl: profile.baseUrl,
       routePrefix: profile.routePrefix,
       deviceToken,
       fetchImpl,
+      onNetworkResult: hooks?.onNetworkResult,
+      getBudgets: hooks?.getBudgets,
     });
   }
 
@@ -75,12 +586,14 @@ export class DshBridgeClient {
       body,
       authenticated = true,
       signal,
+      timeoutMs,
     }: {
       method?: 'GET' | 'POST';
       query?: Record<string, string | number | undefined>;
       body?: Record<string, unknown>;
       authenticated?: boolean;
       signal?: AbortSignal;
+      timeoutMs?: number;
     } = {},
   ): Promise<T> {
     const params = new URLSearchParams();
@@ -95,12 +608,56 @@ export class DshBridgeClient {
     if (authenticated && this.token) headers.authorization = `Bearer ${this.token}`;
     if (body !== undefined) headers['content-type'] = 'application/json';
 
-    const response = await this.fetchImpl(url, {
-      method,
-      headers,
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      ...(signal ? { signal } : {}),
-    });
+    const isWrite = method === 'POST' && suffix !== 'pair';
+    const budgets = this.getBudgets?.(this.baseUrl);
+    const effectiveTimeoutMs = timeoutMs ?? (isWrite ? (budgets?.writeGraceMs ?? 30_000) : (budgets?.requestMs ?? 15_000));
+
+    const ctrl = new AbortController();
+    let timedOut = false;
+    const onExternalAbort = () => ctrl.abort();
+    if (signal) {
+      if (signal.aborted) ctrl.abort();
+      else signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+    const timer = effectiveTimeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          ctrl.abort();
+        }, effectiveTimeoutMs)
+      : null;
+
+    const startedAt = Date.now();
+    let response: Response;
+    try {
+      response = await this.fetchImpl(url, {
+        method,
+        headers,
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        signal: ctrl.signal,
+      });
+    } catch (err) {
+      const latencyMs = Date.now() - startedAt;
+      if (timedOut) {
+        this.onNetworkResult?.({ baseUrl: this.baseUrl, ok: false, latencyMs, isWrite, error: '连接超时' });
+        throw new BridgeApiError(0, 'timeout', '请求超时，请检查网络连接');
+      }
+      if (!signal?.aborted) {
+        const message = err instanceof Error ? err.message : '网络请求失败';
+        this.onNetworkResult?.({ baseUrl: this.baseUrl, ok: false, latencyMs, isWrite, error: message });
+      }
+      throw err;
+    } finally {
+      if (timer) clearTimeout(timer);
+      signal?.removeEventListener('abort', onExternalAbort);
+    }
+
+    const latencyMs = Date.now() - startedAt;
+    if (response.status >= 500) {
+      this.onNetworkResult?.({ baseUrl: this.baseUrl, ok: false, latencyMs, isWrite, error: `HTTP ${response.status}` });
+    } else if (response.ok) {
+      this.onNetworkResult?.({ baseUrl: this.baseUrl, ok: true, latencyMs, isWrite });
+    }
+
     const text = await response.text();
     let json: Record<string, unknown> = {};
     if (text) {
@@ -146,33 +703,254 @@ export class DshBridgeClient {
       instanceId: string;
       protocolVersion: string;
       pairedDevices: Array<{ deviceId: string; name: string; createdAt: number }>;
+      routes?: HostRoutes;
     }>('instance', { signal });
   }
 
+  async ping(timeoutMs = 6000): Promise<{ ok: boolean; latencyMs: number; error?: string }> {
+    const start = Date.now();
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      await this.instance(ctrl.signal);
+      return { ok: true, latencyMs: Date.now() - start };
+    } catch (err) {
+      const isAbort = err instanceof Error && err.name === 'AbortError';
+      const error = isAbort
+        ? '连接超时'
+        : err instanceof BridgeApiError && err.status === 401
+          ? '需重新配对'
+          : err instanceof Error
+            ? err.message
+            : '无法连接宿主';
+      return {
+        ok: false,
+        latencyMs: Date.now() - start,
+        error,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   rotatePairingCode(signal?: AbortSignal) {
-    return this.request<{ ok: true; instanceId: string; pairingCode: string; expiresAt: number }>(
-      'pairing-code/rotate',
-      { method: 'POST', body: {}, signal },
-    );
+    return this.request<{
+      ok: true;
+      instanceId: string;
+      pairingCode: string;
+      expiresAt: number;
+      certificatePin?: string | null;
+      hostUrl?: string;
+      pairUri?: string;
+    }>('pairing-code/rotate', { method: 'POST', body: {}, signal });
   }
 
   revokeDevice(deviceId: string, signal?: AbortSignal) {
     return this.request<{ ok: true }>('devices/revoke', { method: 'POST', body: { deviceId }, signal });
   }
 
-  sessions(signal?: AbortSignal) {
-    return this.request<{ ok: true; instanceId: string; items: SessionSummary[] }>('sessions', { signal });
+  sessions(signal?: AbortSignal, rev?: string) {
+    return this.request<{ ok: true; instanceId: string; items?: SessionSummary[]; unchanged?: boolean; revision?: string }>(
+      'sessions',
+      { query: rev ? { rev } : undefined, signal },
+    );
   }
 
-  createSession(params: { sessionId?: string; cwd?: string; agentPreset?: string } = {}, signal?: AbortSignal) {
+  workspaces(signal?: AbortSignal, rev?: string) {
+    return this.request<WorkspacesResponse & { unchanged?: boolean; revision?: string }>('workspaces', {
+      query: rev ? { rev } : undefined,
+      signal,
+    });
+  }
+
+  createWorkspace(params: { path: string; title?: string }, signal?: AbortSignal) {
+    return this.request<{ ok: true; instanceId: string; workspace: WorkspaceView; created: boolean }>(
+      'workspace/create',
+      { method: 'POST', body: params, signal },
+    );
+  }
+
+  renameWorkspace(params: { workspaceId: string; title: string }, signal?: AbortSignal) {
+    return this.request<{ ok: true; instanceId: string; workspace: WorkspaceView }>(
+      'workspace/rename',
+      { method: 'POST', body: params, signal },
+    );
+  }
+
+  deleteWorkspace(workspaceId: string, signal?: AbortSignal) {
+    return this.request<{ ok: true; instanceId: string; deleted: true }>(
+      'workspace/delete',
+      { method: 'POST', body: { workspaceId }, signal },
+    );
+  }
+
+  archiveSession(sessionId: string, stopActivity = false, signal?: AbortSignal) {
+    return this.request<{ ok: true; instanceId: string; archivedSessionIds: string[] }>(
+      'workspace/archive-session',
+      { method: 'POST', body: { sessionId, ...(stopActivity ? { stopActivity: true } : {}) }, signal },
+    );
+  }
+
+  unarchiveSession(sessionId: string, signal?: AbortSignal) {
+    return this.request<{ ok: true; instanceId: string; archivedSessionIds: string[] }>(
+      'workspace/unarchive-session',
+      { method: 'POST', body: { sessionId }, signal },
+    );
+  }
+
+  pinSession(sessionId: string, signal?: AbortSignal) {
+    return this.request<{ ok: true; instanceId: string; pinnedSessionIds: string[] }>(
+      'workspace/pin-session',
+      { method: 'POST', body: { sessionId }, signal },
+    );
+  }
+
+  unpinSession(sessionId: string, signal?: AbortSignal) {
+    return this.request<{ ok: true; instanceId: string; pinnedSessionIds: string[] }>(
+      'workspace/unpin-session',
+      { method: 'POST', body: { sessionId }, signal },
+    );
+  }
+
+  directories(params: { path?: string; hidden?: boolean } = {}, signal?: AbortSignal) {
+    return this.request<DirectoryListing>('directories', {
+      query: {
+        ...(params.path ? { path: params.path } : {}),
+        ...(params.hidden ? { hidden: '1' } : {}),
+      },
+      signal,
+    });
+  }
+
+  createDirectory(params: { path: string; name: string }, signal?: AbortSignal) {
+    return this.request<{ ok: true; instanceId: string; path: string }>('directory/create', {
+      method: 'POST',
+      body: params,
+      signal,
+    });
+  }
+
+  agentPresets(signal?: AbortSignal) {
+    return this.request<AgentPresetsResponse>('agent-presets', { signal });
+  }
+
+  models(signal?: AbortSignal) {
+    return this.request<ModelsResponse>('models', { signal });
+  }
+
+  filesList(params: { cwd: string; subpath?: string; hidden?: boolean }, signal?: AbortSignal) {
+    return this.request<WorkspaceFilesListResponse>('files/list', {
+      query: {
+        cwd: params.cwd,
+        ...(params.subpath ? { subpath: params.subpath } : {}),
+        ...(params.hidden ? { hidden: '1' } : {}),
+      },
+      signal,
+    });
+  }
+
+  fileRead(params: { cwd: string; path: string }, signal?: AbortSignal) {
+    return this.request<WorkspaceFileReadResponse>('files/read', {
+      query: { cwd: params.cwd, path: params.path },
+      signal,
+    });
+  }
+
+  gitOverview(cwd: string, signal?: AbortSignal) {
+    return this.request<GitOverviewResponse>('git/overview', { query: { cwd }, signal });
+  }
+
+  gitDiff(params: { cwd: string; path?: string; staged?: boolean }, signal?: AbortSignal) {
+    return this.request<{ ok: true; instanceId: string; diff: string; truncated: boolean }>('git/diff', {
+      query: {
+        cwd: params.cwd,
+        ...(params.path ? { path: params.path } : {}),
+        ...(params.staged ? { staged: '1' } : {}),
+      },
+      signal,
+    });
+  }
+
+  gitLog(params: { cwd: string; limit?: number }, signal?: AbortSignal) {
+    return this.request<{ ok: true; instanceId: string; commits: GitCommitInfo[] }>('git/log', {
+      query: { cwd: params.cwd, limit: params.limit ?? 30 },
+      signal,
+    });
+  }
+
+  gitBranches(cwd: string, signal?: AbortSignal) {
+    return this.request<{ ok: true; instanceId: string; current: string; branches: GitBranchInfo[] }>('git/branches', {
+      query: { cwd },
+      signal,
+    });
+  }
+
+  gitStage(params: { cwd: string; paths?: string[]; all?: boolean }, signal?: AbortSignal) {
+    return this.request<{ ok: true }>('git/stage', { method: 'POST', body: params, signal });
+  }
+
+  gitUnstage(params: { cwd: string; paths?: string[]; all?: boolean }, signal?: AbortSignal) {
+    return this.request<{ ok: true }>('git/unstage', { method: 'POST', body: params, signal });
+  }
+
+  gitCommit(params: { cwd: string; message: string }, signal?: AbortSignal) {
+    return this.request<{ ok: true; output: string }>('git/commit', { method: 'POST', body: params, signal });
+  }
+
+  gitCheckout(params: { cwd: string; branch: string; create?: boolean }, signal?: AbortSignal) {
+    return this.request<{ ok: true; branch: string }>('git/checkout', { method: 'POST', body: params, signal });
+  }
+
+  createSession(
+    params: { sessionId?: string; cwd?: string; workspaceId?: string; agentPreset?: string } = {},
+    signal?: AbortSignal,
+  ) {
+    // DSH session.create accepts workspaceId OR cwd, never both.
+    const body: Record<string, unknown> = {
+      ...(params.sessionId ? { sessionId: params.sessionId } : {}),
+      ...(params.workspaceId
+        ? { workspaceId: params.workspaceId }
+        : params.cwd
+          ? { cwd: params.cwd }
+          : {}),
+      ...(params.agentPreset ? { agentPreset: params.agentPreset } : {}),
+    };
     return this.request<{ ok: true; instanceId: string; sessionId: string; cwd?: string; agentPreset?: string }>(
       'session/new',
       {
         method: 'POST',
+        body,
+        signal,
+      },
+    );
+  }
+
+  renameSession(params: { sessionId: string; title: string }, signal?: AbortSignal) {
+    return this.request<{ ok: true; instanceId: string; sessionId: string; title: string }>('session/rename', {
+      method: 'POST',
+      body: params,
+      signal,
+    });
+  }
+
+  forkSession(params: { sessionId: string; atSeq?: number }, signal?: AbortSignal) {
+    return this.request<{ ok: true; instanceId: string; sessionId: string }>('session/fork', {
+      method: 'POST',
+      body: params,
+      signal,
+    });
+  }
+
+  selectModel(params: { sessionId: string } & ModelSelection, signal?: AbortSignal) {
+    return this.request<{ ok: true; instanceId: string; sessionId: string; selected: ModelSelection }>(
+      'session/select-model',
+      {
+        method: 'POST',
         body: {
-          ...(params.sessionId ? { sessionId: params.sessionId } : {}),
-          ...(params.cwd ? { cwd: params.cwd } : {}),
-          ...(params.agentPreset ? { agentPreset: params.agentPreset } : {}),
+          sessionId: params.sessionId,
+          provider: params.provider,
+          model: params.model,
+          ...(params.reasoningEffort ? { reasoningEffort: params.reasoningEffort } : {}),
         },
         signal,
       },
@@ -180,8 +958,28 @@ export class DshBridgeClient {
   }
 
   commands(sessionId: string, signal?: AbortSignal) {
-    return this.request<{ ok: true; instanceId: string; sessionId: string; items: CommandEntry[] }>('commands', {
+    return this.request<{
+      ok: true;
+      instanceId: string;
+      sessionId: string;
+      items: CommandEntry[];
+      skills?: SkillEntry[];
+    }>('commands', {
       query: { sessionId },
+      signal,
+    });
+  }
+
+  uploadFile(params: { cwd: string; name: string; dataBase64: string }, signal?: AbortSignal) {
+    return this.request<{
+      ok: true;
+      instanceId: string;
+      path: string;
+      relativePath: string;
+      size: number;
+    }>('files/upload', {
+      method: 'POST',
+      body: params,
       signal,
     });
   }
@@ -189,11 +987,31 @@ export class DshBridgeClient {
   sendMessage(params: {
     sessionId: string;
     text: string;
+    images?: Array<{
+      mediaType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
+      data: string;
+      name?: string;
+    }>;
     mode?: 'queue' | 'steer';
     requestId?: string;
     clientTimeZone?: string;
+    modelSelection?: ModelSelection | null;
     signal?: AbortSignal;
   }) {
+    const content: Array<Record<string, unknown>> = [];
+    if (params.text.trim()) {
+      content.push({ type: 'text', text: params.text });
+    }
+    if (params.images && params.images.length > 0) {
+      for (const img of params.images) {
+        content.push({
+          type: 'image',
+          mediaType: img.mediaType,
+          data: img.data,
+          ...(img.name ? { name: img.name } : {}),
+        });
+      }
+    }
     return this.request<{
       ok: true;
       instanceId: string;
@@ -205,10 +1023,11 @@ export class DshBridgeClient {
       method: 'POST',
       body: {
         sessionId: params.sessionId,
-        content: [{ type: 'text', text: params.text }],
+        content,
         ...(params.mode ? { mode: params.mode } : {}),
         ...(params.requestId ? { requestId: params.requestId } : {}),
         ...(params.clientTimeZone ? { clientTimeZone: params.clientTimeZone } : {}),
+        ...(params.modelSelection ? { modelSelection: params.modelSelection } : {}),
       },
       signal: params.signal,
     });
@@ -295,6 +1114,48 @@ export class DshBridgeClient {
     });
   }
 
+  private async openSse(
+    url: string,
+    signal: AbortSignal,
+    onMessage: (event: string, data: string) => void,
+    errorCode: string,
+    errorLabel: string,
+  ): Promise<void> {
+    const headers: Record<string, string> = {
+      authorization: `Bearer ${this.token}`,
+      accept: 'text/event-stream',
+      'accept-encoding': 'identity',
+      'cache-control': 'no-cache',
+    };
+    // On React Native Hermes, fetch().body is not a streaming ReadableStream;
+    // prefer XHR incremental delivery unless caller injected a mock fetchImpl.
+    if (!this.hasCustomFetch && typeof XMLHttpRequest === 'function') {
+      const budgets = this.getBudgets?.(this.baseUrl);
+      await consumeSseWithXhr(
+        url,
+        headers,
+        msg => onMessage(msg.event, msg.data),
+        signal,
+        status => new BridgeApiError(status, errorCode, `${errorLabel} (${status})`),
+        budgets?.sseSilentMs ?? 35_000,
+        budgets?.sseConnectMs ?? 5_000,
+      );
+      return;
+    }
+    const response = await this.fetchImpl(url, { method: 'GET', headers, signal });
+    if (!response.ok) {
+      throw new BridgeApiError(response.status, errorCode, `${errorLabel} (${response.status})`);
+    }
+    if (!response.body || typeof response.body.getReader !== 'function') {
+      throw new BridgeApiError(0, 'stream-unsupported', `${errorLabel}：当前环境不支持流式响应`);
+    }
+    await consumeSseStream(
+      response.body,
+      msg => onMessage(msg.event, msg.data),
+      signal,
+    );
+  }
+
   async followSession(
     params: { sessionId: string; maxMessages?: number; signal: AbortSignal },
     onFrame: (frame: SessionFollowFrame) => void,
@@ -304,28 +1165,19 @@ export class DshBridgeClient {
       maxMessages: String(params.maxMessages ?? 50),
     });
     const url = `${buildEndpoint(this.baseUrl, this.routePrefix, 'session/follow')}?${qs}`;
-    const response = await this.fetchImpl(url, {
-      method: 'GET',
-      headers: {
-        authorization: `Bearer ${this.token}`,
-        accept: 'text/event-stream',
-      },
-      signal: params.signal,
-    });
-    if (!response.ok) {
-      throw new BridgeApiError(response.status, 'follow-failed', `实时流连接失败 (${response.status})`);
-    }
-    await consumeSseStream(
-      response.body,
-      msg => {
+    await this.openSse(
+      url,
+      params.signal,
+      (event, data) => {
         try {
-          const parsed = JSON.parse(msg.data) as SessionFollowFrame;
-          onFrame({ ...parsed, type: parsed.type || msg.event });
+          const parsed = JSON.parse(data) as SessionFollowFrame;
+          onFrame({ ...parsed, type: parsed.type || event });
         } catch {
           // Ignore malformed frame lines to keep the stream alive.
         }
       },
-      params.signal,
+      'follow-failed',
+      '实时流连接失败',
     );
   }
 
@@ -421,28 +1273,19 @@ export class DshBridgeClient {
   ): Promise<void> {
     const qs = new URLSearchParams({ sessionId: params.sessionId, terminalId: params.terminalId });
     const url = `${buildEndpoint(this.baseUrl, this.routePrefix, 'terminal/follow')}?${qs}`;
-    const response = await this.fetchImpl(url, {
-      method: 'GET',
-      headers: {
-        authorization: `Bearer ${this.token}`,
-        accept: 'text/event-stream',
-      },
-      signal: params.signal,
-    });
-    if (!response.ok) {
-      throw new BridgeApiError(response.status, 'terminal-follow-failed', `终端流连接失败 (${response.status})`);
-    }
-    await consumeSseStream(
-      response.body,
-      msg => {
+    await this.openSse(
+      url,
+      params.signal,
+      (event, data) => {
         try {
-          const parsed = JSON.parse(msg.data) as Record<string, unknown>;
-          onFrame({ ...parsed, type: msg.event } as TerminalFrame);
+          const parsed = JSON.parse(data) as Record<string, unknown>;
+          onFrame({ ...parsed, type: event } as TerminalFrame);
         } catch {
           // Ignore malformed frame.
         }
       },
-      params.signal,
+      'terminal-follow-failed',
+      '终端流连接失败',
     );
   }
 }

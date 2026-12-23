@@ -101,3 +101,25 @@
   - `scripts/run-test-dsh.sh`
   - `.devlog/STATE.md`
   - `.devlog/DEVLOG.md`
+
+## [2026-12-23] 补齐设备/笔记/统计/浏览器页面
+
+- **背景**: 参照 AI-HUB 逆向结果，补齐与同类 App 的功能差距。
+- **核心操作**:
+  1. 新增 `DevicesScreen`（逐台测速/切换/备注/撤销/复制地址）、`NotesScreen`（本机笔记 CRUD）、`StatsScreen`（会话/活跃窗口/工作区分布/7 日柱状）、`BrowserScreen`（WebView 浏览器）。
+  2. 新增 `core/sessionStats.ts` 纯函数与 `NoteItem` 类型、笔记存储（`dsh.notes.v1`）。
+  3. `App.tsx` 增加 `devices/notes/stats/browser` 路由；`SettingsScreen` 增加「工具」分组入口。
+  4. `test/core.test.ts` 增加 `computeSessionStats` 测试。
+- **影响**: `tsc --noEmit` 通过，`npm test` 7/7。逆向补全文档见 `reverse-apk/report/07..10`。
+- **关联文件**: `app/src/screens/{Devices,Notes,Stats,Browser}Screen.tsx`, `app/src/core/sessionStats.ts`, `app/App.tsx`, `app/src/screens/SettingsScreen.tsx`, `app/test/core.test.ts`。
+
+## [2026-12-23] 优化模型选择与推理等级交互
+
+- **背景**: 模型选择页缺少厂商辨识元素，推理等级滑杆只有拖动路径，档位点击反馈与能量流动不够明显。
+- **核心操作**:
+  1. 参考 `reverse-apk/report/17-effort-slider-reference-and-recording.md` 与其中记录的 Codex/DSH 开源实现，保留 22 颗确定性星点、按能量调速、分离星云层与星点层，并把星点横向流动扩展到完整轨道裁剪区。
+  2. 为滑杆加入 Tap 与 Pan 的 Race 手势、标签 Pressable 命中区、磁性吸附、旋钮光晕、轨道阴影和透明-白色-透明的斜向扫光，点击标签或轨道位置都会切换档位。
+  3. 新增 `ProviderIcon`，为 DeepSeek、OpenAI、Google Vertex、Cloudflare、NVIDIA、Cohere、Upstage、TypeSafe、Voyage、Venice、Xiaomi、Z.ai 等厂商提供本地矢量/字标，未识别时使用模型首字母回退。
+  4. 在模型行与提供方分组标题前放置图标，保留搜索、选中态、默认模型和推理参数行为。
+- **影响/结果**: `tsc --noEmit` 通过，Android Metro bundle 导出成功，Temurin 17 环境下 `assembleRelease` 成功，产出 `app/android/app/build/outputs/apk/release/app-release.apk`（约 101 MB）；已通过无线 ADB 覆盖安装并启动 `com.frog755.dshnative`，进程日志未出现崩溃，现有 9 项核心测试全部通过。
+- **关联文件**: `app/src/components/ReasoningEffortSlider.tsx`, `app/src/components/ModelPickerModal.tsx`, `app/src/components/ProviderIcon.tsx`。

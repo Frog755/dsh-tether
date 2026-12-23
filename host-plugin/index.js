@@ -1,10 +1,16 @@
 import { createServer } from 'node:http'
 import { createServer as createSecureServer } from 'node:https'
-import { randomUUID, X509Certificate } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
-import { isDeepStrictEqual } from 'node:util'
-import { networkInterfaces } from 'node:os'
+import { createHash, randomUUID, X509Certificate } from 'node:crypto'
+import { execFile as execFileCb } from 'node:child_process'
+import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { isDeepStrictEqual, promisify } from 'node:util'
+import { homedir, networkInterfaces } from 'node:os'
 import { isIP } from 'node:net'
+import { dirname, isAbsolute, join, relative, resolve as resolvePath, sep } from 'node:path'
+
+const execFile = promisify(execFileCb)
+const MAX_FILE_READ_BYTES = 512 * 1024
+const MAX_GIT_DIFF_CHARS = 200_000
 import z from '@deepseek-ai/schemastery'
 import {
   DEFAULT_ROUTE_PREFIX,
@@ -28,7 +34,7 @@ import {
 
 const RECORD_KEY_SCOPE = ['dsh', 'native', 'bridge'].join('-')
 const RECORD_KEY_ID = 'pairing'
-const MAX_BODY_BYTES = 2 * 1024 * 1024
+const MAX_BODY_BYTES = 12 * 1024 * 1024
 const MAX_STREAM_FRAME_BYTES = 2 * 1024 * 1024
 const MAX_TERMINAL_INPUT_BYTES = 64 * 1024
 const DEFAULT_SSE_DRAIN_TIMEOUT_MS = 5000
@@ -38,9 +44,13 @@ export const inject = ['commands', 'credentials', 'sessionController', 'userQues
 export const Config = z.object({
   instanceId: z.string().default('').description('Stable, per-profile identifier. Empty creates one on first start.'),
   listenHost: z.string().default('127.0.0.1').description('One exact local IPv4/IPv6 address; use the EasyTier virtual IP for the phone-facing bridge.'),
+  extraListenHosts: z.array(z.string()).default([]).description('Optional additional private/overlay host IPs (e.g. EasyTier virtual IP) to bind on the same port.'),
   listenPort: z.number().default(39841).description('Dedicated mobile bridge port; configure a different port in every DSH profile.'),
   tlsCertFile: z.string().default('').description('PEM certificate chain file required when listenHost is not loopback.'),
   tlsKeyFile: z.string().default('').description('PEM private key file required when listenHost is not loopback; the key is never sent to the app.'),
+  tunnelUrlFile: z.string().default('').description('Optional file path containing a live public HTTPS tunnel URL (e.g. Cloudflare Quick Tunnel).'),
+  relayUrl: z.string().default('').description('Optional static HTTPS URL for a self-hosted reverse relay (e.g. GCE nginx relay).'),
+  relayUrlFile: z.string().default('').description('Optional file path containing a live self-hosted HTTPS relay URL.'),
   pairingCode: z.string().default('').description('Optional eight-digit initial code. Empty generates a code retrievable on loopback.'),
   pairingPepperRef: z.string().default('DSH_NATIVE_BRIDGE_PAIRING_PEPPER').description('CredentialRef that must resolve a 32-byte hex secret from the process environment; not stored with pairing records.'),
   routePrefix: z.string().default(DEFAULT_ROUTE_PREFIX).description('HTTP API prefix; also used for the loopback code route on the DSH web server.'),
@@ -108,6 +118,124 @@ function getTerminalController(ctx, res) {
     return null
   }
   return controller
+}
+
+function getOptionalService(ctx, name) {
+  return typeof ctx.get === 'function' ? ctx.get(name) : ctx[name]
+}
+
+function projectWorkspace(workspace) {
+  return {
+    workspaceId: workspace.id,
+    path: workspace.path,
+    title: workspace.title,
+    sessionIds: Array.isArray(workspace.sessionIds) ? [...workspace.sessionIds] : [],
+    createdAt: workspace.createdAt,
+    updatedAt: workspace.updatedAt,
+  }
+}
+
+function formatHostUrl(host, port, tls) {
+  const scheme = tls ? 'https' : 'http'
+  const formattedHost = host.includes(':') ? `[${host}]` : host
+  return `${scheme}://${formattedHost}:${port}`
+}
+
+function buildPairUri({ hostUrl, pairingCode, instanceId, certificatePin }) {
+  const params = new URLSearchParams({ v: '1', url: hostUrl, code: pairingCode })
+  if (instanceId) params.set('id', instanceId)
+  if (certificatePin) params.set('pin', certificatePin)
+  return `dshnative://pair?${params.toString()}`
+}
+
+function safeDirPath(value) {
+  return typeof value === 'string' && value.length > 0 && value.length <= 4096 && !value.includes('\0') && isAbsolute(value)
+    ? value
+    : ''
+}
+
+function resolveInsideRoot(rootDir, subPath = '') {
+  const root = resolvePath(rootDir)
+  const target = subPath ? resolvePath(root, subPath) : root
+  if (target !== root && !target.startsWith(root + sep)) return null
+  return { root, target }
+}
+
+async function runGit(cwd, args, signal) {
+  try {
+    const { stdout, stderr } = await execFile('git', args, {
+      cwd,
+      maxBuffer: 4 * 1024 * 1024,
+      timeout: 15_000,
+      ...(signal ? { signal } : {}),
+    })
+    return { ok: true, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') }
+  } catch (error) {
+    const stderr = typeof error?.stderr === 'string' ? error.stderr.trim() : ''
+    const message = stderr || error?.message || 'git command failed'
+    return { ok: false, stdout: String(error?.stdout ?? ''), stderr, message, code: error?.code }
+  }
+}
+
+function parseGitStatusPorcelain(stdout) {
+  const lines = stdout.split(/\r?\n/).filter(Boolean)
+  let branch = ''
+  let upstream = ''
+  let ahead = 0
+  let behind = 0
+  const staged = []
+  const unstaged = []
+  const untracked = []
+
+  for (const line of lines) {
+    if (line.startsWith('## ')) {
+      const header = line.slice(3)
+      const [branchPart, trackPart] = header.split(' [')
+      const [localBranch, remoteBranch] = branchPart.split('...')
+      branch = (localBranch || '').replace(/^No commits yet on /, '').trim()
+      upstream = (remoteBranch || '').trim()
+      if (trackPart) {
+        const aheadMatch = /ahead (\d+)/.exec(trackPart)
+        const behindMatch = /behind (\d+)/.exec(trackPart)
+        if (aheadMatch) ahead = Number(aheadMatch[1])
+        if (behindMatch) behind = Number(behindMatch[1])
+      }
+      continue
+    }
+    if (line.length < 4) continue
+    const x = line[0]
+    const y = line[1]
+    const rawPath = line.slice(3)
+    const filePath = rawPath.includes(' -> ') ? rawPath.split(' -> ').pop() : rawPath
+    if (x === '?' && y === '?') {
+      untracked.push({ path: filePath, status: '?' })
+    } else {
+      if (x !== ' ' && x !== '?') staged.push({ path: filePath, status: x })
+      if (y !== ' ' && y !== '?') unstaged.push({ path: filePath, status: y })
+    }
+  }
+  return { branch, upstream, ahead, behind, staged, unstaged, untracked }
+}
+
+function normalizeSessionRow(item) {
+  if (!item || typeof item !== 'object') return item
+  const projTitle = item.projections?.values?.title
+  const title = typeof item.title === 'string' && item.title.trim()
+    ? item.title
+    : typeof projTitle === 'string' && projTitle.trim()
+      ? projTitle
+      : undefined
+  const projCwd = item.projections?.values?.workingDirectory
+  const cwd = typeof item.cwd === 'string' && item.cwd.trim()
+    ? item.cwd
+    : typeof projCwd === 'string' && projCwd.trim()
+      ? projCwd
+      : undefined
+  return {
+    ...item,
+    ...(title ? { title } : {}),
+    ...(cwd ? { cwd } : {}),
+  }
 }
 
 function attachTerminalReceiver(ctx, controller, invocation) {
@@ -374,6 +502,43 @@ export async function apply(ctx, rawConfig) {
   const prefix = rawConfig.routePrefix.replace(/\/$/, '') || DEFAULT_ROUTE_PREFIX
   const route = suffix => routeFor(prefix, suffix)
   let certificatePin = null
+  const hostUrl = () => {
+    const addr = listener.address()
+    const port = addr && typeof addr === 'object' ? addr.port : rawConfig.listenPort
+    return formatHostUrl(rawConfig.listenHost, port, Boolean(cert))
+  }
+  const boundHosts = [rawConfig.listenHost]
+  const readHttpsUrlFile = async filePath => {
+    if (!filePath) return undefined
+    try {
+      const text = (await readFile(filePath, 'utf8')).trim()
+      if (/^https:\/\/[a-zA-Z0-9.-]+(?::\d+)?$/.test(text)) return text
+    } catch {
+      // Optional URL file / not started yet.
+    }
+    return undefined
+  }
+  const readRelayUrl = async () => {
+    const direct = String(rawConfig.relayUrl || '').trim().replace(/\/+$/, '')
+    if (/^https:\/\/[a-zA-Z0-9.-]+(?::\d+)?$/.test(direct)) return direct
+    return readHttpsUrlFile(rawConfig.relayUrlFile)
+  }
+  const currentRoutes = async () => {
+    const addr = listener.address()
+    const port = addr && typeof addr === 'object' ? addr.port : rawConfig.listenPort
+    const out = {}
+    for (const host of boundHosts) {
+      const url = formatHostUrl(host, port, Boolean(cert))
+      if (/^10\./.test(host)) out.easytier = url
+      else if (/^(192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host)) out.lan = url
+      else if (!out.lan) out.lan = url
+    }
+    const relay = await readRelayUrl()
+    if (relay) out.relay = relay
+    const tunnel = await readHttpsUrlFile(rawConfig.tunnelUrlFile)
+    if (tunnel) out.tunnel = tunnel
+    return out
+  }
   const routeDisposers = []
   const pairingCodeHandler = async (req, res) => {
     if (req.method !== 'GET') return sendError(res, 405, 'method-not-allowed', 'GET is required')
@@ -390,12 +555,24 @@ export async function apply(ctx, rawConfig) {
             throw error
           }
         }
+        const url = hostUrl()
+        const liveRoutes = await currentRoutes()
+        const baseUri = buildPairUri({ hostUrl: url, pairingCode, instanceId: registry.instanceId, certificatePin })
+        const extraParams = []
+        if (liveRoutes.lan) extraParams.push(`lan=${encodeURIComponent(liveRoutes.lan)}`)
+        if (liveRoutes.easytier) extraParams.push(`et=${encodeURIComponent(liveRoutes.easytier)}`)
+        if (liveRoutes.relay) extraParams.push(`relay=${encodeURIComponent(liveRoutes.relay)}`)
+        if (liveRoutes.tunnel) extraParams.push(`cf=${encodeURIComponent(liveRoutes.tunnel)}`)
+        const pairUri = extraParams.length > 0 ? `${baseUri}&${extraParams.join('&')}` : baseUri
         return sendJson(res, 200, {
           ok: true,
           instanceId: registry.instanceId,
           pairingCode,
           expiresAt: pairingCodeExpiresAt,
           certificatePin,
+          hostUrl: url,
+          routes: liveRoutes,
+          pairUri,
         })
       })
     } catch (error) {
@@ -507,7 +684,15 @@ export async function apply(ctx, rawConfig) {
         throw error
       }
     })
-    return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, ...result })
+    const url = hostUrl()
+    return sendJson(res, 200, {
+      ok: true,
+      instanceId: registry.instanceId,
+      ...result,
+      certificatePin,
+      hostUrl: url,
+      pairUri: buildPairUri({ hostUrl: url, pairingCode: result.pairingCode, instanceId: registry.instanceId, certificatePin }),
+    })
   })
 
   register('pair', async (req, res, _device, signal) => {
@@ -555,7 +740,8 @@ export async function apply(ctx, rawConfig) {
 
   register('instance', async (req, res) => {
     if (!allowMethod(req, res, 'GET')) return
-    return sendJson(res, 200, { ok: true, ...registry.publicInfo() })
+    const liveRoutes = await currentRoutes()
+    return sendJson(res, 200, { ok: true, ...registry.publicInfo(), routes: liveRoutes })
   })
   register('devices/revoke', async (req, res, device, signal, ownController) => {
     if (!allowMethod(req, res, 'POST')) return
@@ -588,16 +774,625 @@ export async function apply(ctx, rawConfig) {
     }
     return sendJson(res, 200, { ok: true })
   })
+  function stableRevision(parts) {
+    return createHash('sha1').update(JSON.stringify(parts)).digest('hex').slice(0, 16)
+  }
+
   register('sessions', async (req, res, _device, signal) => {
     if (!allowMethod(req, res, 'GET')) return
+    const url = new URL(req.url || '/', 'http://dsh-native-bridge.invalid')
+    const clientRev = url.searchParams.get('rev') || ''
     const value = await ctx.sessionController.list({}, signal)
-    return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, items: value.items })
+    const items = (Array.isArray(value.items) ? value.items : [])
+      .filter(s => s && s.origin !== 'subagent' && !s.parentSessionId && !s.blank)
+      .map(normalizeSessionRow)
+    const revision = stableRevision(items.map(s => [s.sessionId, s.title || '', s.updatedAt || 0, Boolean(s.running), s.cwd || '']))
+    if (clientRev && clientRev === revision) {
+      return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, unchanged: true, revision })
+    }
+    return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, items, revision })
+  })
+  register('workspaces', async (req, res) => {
+    if (!allowMethod(req, res, 'GET')) return
+    const url = new URL(req.url || '/', 'http://dsh-native-bridge.invalid')
+    const clientRev = url.searchParams.get('rev') || ''
+    const wsRegistry = getOptionalService(ctx, 'workspaceRegistry')
+    if (!wsRegistry) {
+      return sendJson(res, 200, {
+        ok: true,
+        instanceId: registry.instanceId,
+        available: false,
+        items: [],
+        archivedSessionIds: [],
+        pinnedSessionIds: [],
+      })
+    }
+    const items = wsRegistry.list().map(projectWorkspace)
+    const archivedSessionIds = [...(wsRegistry.archivedSessionIds || [])]
+    const pinnedSessionIds = [...(wsRegistry.pinnedSessionIds || [])]
+    const revision = stableRevision([items.map(w => [w.workspaceId, w.title, w.path, w.sessionIds]), archivedSessionIds, pinnedSessionIds])
+    if (clientRev && clientRev === revision) {
+      return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, available: true, unchanged: true, revision })
+    }
+    return sendJson(res, 200, {
+      ok: true,
+      instanceId: registry.instanceId,
+      available: true,
+      items,
+      archivedSessionIds,
+      pinnedSessionIds,
+      revision,
+    })
+  })
+  register('workspace/create', async (req, res) => {
+    if (!allowMethod(req, res, 'POST')) return
+    const wsRegistry = getOptionalService(ctx, 'workspaceRegistry')
+    if (!wsRegistry) return sendError(res, 503, 'workspace-unavailable', 'workspace service is unavailable')
+    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const dir = safeDirPath(body.path)
+    if (!dir) return sendError(res, 400, 'bad-request', 'an absolute directory path is required')
+    const title = typeof body.title === 'string' && body.title.trim() ? body.title.trim() : undefined
+    const existing = typeof wsRegistry.resolveByPath === 'function' ? await wsRegistry.resolveByPath(dir) : undefined
+    if (existing) {
+      return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, workspace: projectWorkspace(existing), created: false })
+    }
+    const created = await wsRegistry.create(dir, title)
+    return sendJson(res, 201, { ok: true, instanceId: registry.instanceId, workspace: projectWorkspace(created), created: true })
+  })
+  register('workspace/rename', async (req, res) => {
+    if (!allowMethod(req, res, 'POST')) return
+    const wsRegistry = getOptionalService(ctx, 'workspaceRegistry')
+    if (!wsRegistry) return sendError(res, 503, 'workspace-unavailable', 'workspace service is unavailable')
+    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const workspaceId = typeof body.workspaceId === 'string' ? body.workspaceId : ''
+    const title = typeof body.title === 'string' ? body.title.trim() : ''
+    if (!workspaceId || !title || title.length > 120) {
+      return sendError(res, 400, 'bad-request', 'workspaceId and a non-empty title are required')
+    }
+    const workspace = wsRegistry.get(workspaceId)
+    if (!workspace) return sendError(res, 404, 'workspace-not-found', 'workspace was not found')
+    if (title !== workspace.title && wsRegistry.list().some(row => row.id !== workspace.id && row.title === title)) {
+      return sendError(res, 409, 'workspace-name-conflict', `workspace name '${title}' is already in use`)
+    }
+    if (title !== workspace.title) await workspace.setTitle(title)
+    return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, workspace: projectWorkspace(workspace) })
+  })
+  register('workspace/delete', async (req, res) => {
+    if (!allowMethod(req, res, 'POST')) return
+    const wsRegistry = getOptionalService(ctx, 'workspaceRegistry')
+    if (!wsRegistry) return sendError(res, 503, 'workspace-unavailable', 'workspace service is unavailable')
+    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const workspaceId = typeof body.workspaceId === 'string' ? body.workspaceId : ''
+    if (!workspaceId) return sendError(res, 400, 'bad-request', 'workspaceId is required')
+    const deleted = await wsRegistry.delete(workspaceId)
+    if (!deleted) return sendError(res, 404, 'workspace-not-found', 'workspace was not found')
+    return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, deleted: true })
+  })
+  register('workspace/archive-session', async (req, res) => {
+    if (!allowMethod(req, res, 'POST')) return
+    const wsRegistry = getOptionalService(ctx, 'workspaceRegistry')
+    if (!wsRegistry) return sendError(res, 503, 'workspace-unavailable', 'workspace service is unavailable')
+    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const sessionId = safeSessionId(body.sessionId)
+    if (!sessionId) return sendError(res, 400, 'session-required', 'sessionId is required')
+    try {
+      await wsRegistry.archiveSession(sessionId, body.stopActivity === true ? { stopActivity: true } : undefined)
+    } catch (error) {
+      if (error?.name === 'WorkspaceActiveSessionError') {
+        return sendError(res, 409, 'workspace/session-active', error.message)
+      }
+      throw error
+    }
+    return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, archivedSessionIds: [...wsRegistry.archivedSessionIds] })
+  })
+  register('workspace/unarchive-session', async (req, res) => {
+    if (!allowMethod(req, res, 'POST')) return
+    const wsRegistry = getOptionalService(ctx, 'workspaceRegistry')
+    if (!wsRegistry) return sendError(res, 503, 'workspace-unavailable', 'workspace service is unavailable')
+    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const sessionId = safeSessionId(body.sessionId)
+    if (!sessionId) return sendError(res, 400, 'session-required', 'sessionId is required')
+    await wsRegistry.unarchiveSession(sessionId)
+    return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, archivedSessionIds: [...wsRegistry.archivedSessionIds] })
+  })
+  register('workspace/pin-session', async (req, res) => {
+    if (!allowMethod(req, res, 'POST')) return
+    const wsRegistry = getOptionalService(ctx, 'workspaceRegistry')
+    if (!wsRegistry) return sendError(res, 503, 'workspace-unavailable', 'workspace service is unavailable')
+    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const sessionId = safeSessionId(body.sessionId)
+    if (!sessionId) return sendError(res, 400, 'session-required', 'sessionId is required')
+    await wsRegistry.pinSession(sessionId)
+    return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, pinnedSessionIds: [...wsRegistry.pinnedSessionIds] })
+  })
+  register('workspace/unpin-session', async (req, res) => {
+    if (!allowMethod(req, res, 'POST')) return
+    const wsRegistry = getOptionalService(ctx, 'workspaceRegistry')
+    if (!wsRegistry) return sendError(res, 503, 'workspace-unavailable', 'workspace service is unavailable')
+    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const sessionId = safeSessionId(body.sessionId)
+    if (!sessionId) return sendError(res, 400, 'session-required', 'sessionId is required')
+    await wsRegistry.unpinSession(sessionId)
+    return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, pinnedSessionIds: [...wsRegistry.pinnedSessionIds] })
+  })
+  register('directories', async (req, res, _device, signal) => {
+    if (!allowMethod(req, res, 'GET')) return
+    const url = new URL(req.url || '/', 'http://dsh-native-bridge.invalid')
+    const rawPath = url.searchParams.get('path')
+    const showHidden = url.searchParams.get('hidden') === '1'
+    const home = homedir()
+    const wsRegistry = getOptionalService(ctx, 'workspaceRegistry')
+    const workspaceRoots = wsRegistry
+      ? wsRegistry.list().map(w => ({ label: w.title, path: w.path, kind: 'workspace' }))
+      : []
+    const roots = [
+      { label: '主目录 (~)', path: home, kind: 'home' },
+      ...workspaceRoots,
+    ]
+    const target = rawPath && rawPath.trim() ? safeDirPath(rawPath.trim()) : home
+    if (!target) return sendError(res, 400, 'bad-request', 'path must be an absolute directory path')
+    const picker = getOptionalService(ctx, 'directoryPicker')
+    const capability = picker && typeof picker.capability === 'function' ? picker.capability() : null
+    if (capability?.kind === 'browse' && typeof capability.list === 'function') {
+      const listing = await capability.list(target, signal)
+      const entries = (listing.entries || [])
+        .filter(e => showHidden || !String(e.name || '').startsWith('.'))
+        .map(e => ({ name: e.name, path: e.path }))
+      const currentPath = listing.path || target
+      const parent = dirname(currentPath)
+      return sendJson(res, 200, {
+        ok: true,
+        instanceId: registry.instanceId,
+        currentPath,
+        parentPath: parent !== currentPath ? parent : null,
+        roots,
+        entries,
+      })
+    }
+    const resolved = resolvePath(target)
+    let info
+    try {
+      info = await stat(resolved)
+    } catch {
+      return sendError(res, 404, 'directory-not-found', 'directory does not exist or is unreadable')
+    }
+    if (!info.isDirectory()) return sendError(res, 400, 'not-a-directory', 'path is not a directory')
+    const dirents = await readdir(resolved, { withFileTypes: true })
+    const entries = dirents
+      .filter(entry => entry.isDirectory() && (showHidden || !entry.name.startsWith('.')))
+      .map(entry => ({ name: entry.name, path: join(resolved, entry.name) }))
+      .sort((a, b) => a.name.localeCompare(b.name))
+    const parent = dirname(resolved)
+    return sendJson(res, 200, {
+      ok: true,
+      instanceId: registry.instanceId,
+      currentPath: resolved,
+      parentPath: parent !== resolved ? parent : null,
+      roots,
+      entries,
+    })
+  })
+  register('directory/create', async (req, res) => {
+    if (!allowMethod(req, res, 'POST')) return
+    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const parent = safeDirPath(body.path)
+    const name = typeof body.name === 'string' ? body.name.trim() : ''
+    if (!parent || !name || name === '.' || name === '..' || /[/\\\0]/.test(name) || name.length > 200) {
+      return sendError(res, 400, 'bad-request', 'a valid parent directory path and single-segment name are required')
+    }
+    const picker = getOptionalService(ctx, 'directoryPicker')
+    const capability = picker && typeof picker.capability === 'function' ? picker.capability() : null
+    if (capability?.kind === 'browse' && typeof capability.createDirectory === 'function') {
+      const createdPath = await capability.createDirectory(parent, name)
+      return sendJson(res, 201, { ok: true, instanceId: registry.instanceId, path: createdPath })
+    }
+    const createdPath = join(resolvePath(parent), name)
+    await mkdir(createdPath, { recursive: false })
+    return sendJson(res, 201, { ok: true, instanceId: registry.instanceId, path: createdPath })
+  })
+  register('agent-presets', async (req, res) => {
+    if (!allowMethod(req, res, 'GET')) return
+    const presets = getOptionalService(ctx, 'agentPresets')
+    if (!presets || typeof presets.list !== 'function') {
+      return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, available: false, defaultId: null, items: [] })
+    }
+    const defaultId = typeof presets.defaultId === 'string' ? presets.defaultId : null
+    const raw = await presets.list()
+    const items = (Array.isArray(raw) ? raw : []).map(row => ({
+      id: row.id,
+      ...(row.name ? { name: row.name } : {}),
+      ...(row.description ? { description: row.description } : {}),
+      ...(row.order !== undefined ? { order: row.order } : {}),
+      ...(row.broken ? { broken: row.broken } : {}),
+      isDefault: row.id === defaultId,
+    }))
+    return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, available: true, defaultId, items })
+  })
+  let cachedModelsPayload = null
+  let cachedModelsAt = 0
+  const MODELS_CACHE_TTL_MS = 20_000
+
+  function extractReasoningEfforts(model) {
+    if (!model || typeof model !== 'object') return undefined
+    if (model.reasoning && typeof model.reasoning === 'object' && Array.isArray(model.reasoning.efforts)) {
+      const ids = model.reasoning.efforts
+        .map(e => (typeof e === 'string' ? e : e && typeof e.id === 'string' ? e.id : ''))
+        .filter(Boolean)
+      if (ids.length > 0) return ids
+    }
+    if (Array.isArray(model.reasoningEfforts)) {
+      const ids = model.reasoningEfforts.filter(v => typeof v === 'string' && v.trim())
+      if (ids.length > 0) return ids
+    }
+    if (model.reasoningEfforts && typeof model.reasoningEfforts === 'object') {
+      const ids = Object.keys(model.reasoningEfforts).filter(k => model.reasoningEfforts[k] !== undefined && model.reasoningEfforts[k] !== false)
+      if (ids.length > 0) return ids
+    }
+    return undefined
+  }
+
+  register('models', async (req, res, _device, signal) => {
+    if (!allowMethod(req, res, 'GET')) return
+    const url = new URL(req.url || '/', 'http://dsh-native-bridge.invalid')
+    const fresh = url.searchParams.get('fresh') === '1'
+    if (!fresh && cachedModelsPayload && Date.now() - cachedModelsAt < MODELS_CACHE_TTL_MS) {
+      return sendJson(res, 200, cachedModelsPayload)
+    }
+
+    // Prefer DSH 0.3.0+ typertGateway models/catalog which includes exact per-model reasoning.efforts.
+    const gateway = getOptionalService(ctx, 'typertGateway')
+    if (gateway && typeof gateway.invoke === 'function') {
+      try {
+        const connection = getOptionalService(ctx, 'connection')
+        const peer = connection && connection.browserPeer && typeof connection.browserPeer === 'object'
+          ? connection.browserPeer
+          : undefined
+        const catalog = await gateway.invoke({
+          namespace: 'models',
+          method: 'catalog',
+          args: {},
+          ...(signal ? { signal } : {}),
+          ...(peer ? { peer } : {}),
+        })
+        if (catalog && typeof catalog === 'object' && Array.isArray(catalog.groups)) {
+          const defaultSelection = catalog.default && typeof catalog.default === 'object'
+            ? {
+                provider: catalog.default.provider,
+                model: catalog.default.model,
+                ...(typeof catalog.default.reasoningEffort === 'string' && catalog.default.reasoningEffort
+                  ? { reasoningEffort: catalog.default.reasoningEffort }
+                  : {}),
+              }
+            : null
+          const providers = catalog.groups
+            .filter(g => g && typeof g.id === 'string' && Array.isArray(g.models))
+            .map(g => ({
+              provider: g.id,
+              displayName: g.name || g.id,
+              models: g.models
+                .filter(m => m && typeof m.id === 'string')
+                .map(m => {
+                  const reasoningEfforts = extractReasoningEfforts(m)
+                  const defaultReasoningEffort = typeof m?.reasoning?.defaultEffort === 'string' ? m.reasoning.defaultEffort : undefined
+                  return {
+                    provider: g.id,
+                    id: m.id,
+                    name: m.name || m.id,
+                    ...(typeof m.description === 'string' && m.description ? { description: m.description.slice(0, 200) } : {}),
+                    ...(Array.isArray(m.inputModalities) ? { inputModalities: m.inputModalities } : {}),
+                    ...(reasoningEfforts ? { reasoningEfforts } : {}),
+                    ...(defaultReasoningEffort ? { defaultReasoningEffort } : {}),
+                  }
+                }),
+            }))
+          cachedModelsPayload = { ok: true, instanceId: registry.instanceId, available: true, defaultSelection, providers }
+          cachedModelsAt = Date.now()
+          return sendJson(res, 200, cachedModelsPayload)
+        }
+      } catch {
+        // Fall back to llm service below.
+      }
+    }
+
+    const llm = getOptionalService(ctx, 'llm')
+    const defaultModelSvc = getOptionalService(ctx, 'agentDefaultModel')
+    let defaultSelection = null
+    try {
+      if (defaultModelSvc && typeof defaultModelSvc.currentSelection === 'function') {
+        defaultSelection = defaultModelSvc.currentSelection()
+      }
+    } catch {
+      defaultSelection = null
+    }
+    if (!llm || typeof llm.listProviders !== 'function') {
+      return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, available: false, defaultSelection, providers: [] })
+    }
+    const rawProviders = llm.listProviders()
+    const providers = await Promise.all((Array.isArray(rawProviders) ? rawProviders : []).map(async info => {
+      const id = info.provider || info.id
+      let models = []
+      try {
+        models = await llm.listModels(id)
+      } catch {
+        models = []
+      }
+      return {
+        provider: id,
+        displayName: info.displayName || info.name || id,
+        models: (Array.isArray(models) ? models : []).map(m => {
+          const reasoningEfforts = extractReasoningEfforts(m)
+          const defaultReasoningEffort = typeof m?.reasoning?.defaultEffort === 'string' ? m.reasoning.defaultEffort : undefined
+          return {
+            provider: m.provider || id,
+            id: m.id,
+            name: m.name || m.id,
+            ...(m.description ? { description: m.description } : {}),
+            ...(Array.isArray(m.inputModalities) ? { inputModalities: m.inputModalities } : {}),
+            ...(reasoningEfforts ? { reasoningEfforts } : {}),
+            ...(defaultReasoningEffort ? { defaultReasoningEffort } : {}),
+          }
+        }),
+      }
+    }))
+    cachedModelsPayload = { ok: true, instanceId: registry.instanceId, available: true, defaultSelection, providers }
+    cachedModelsAt = Date.now()
+    return sendJson(res, 200, cachedModelsPayload)
+  })
+  register('session/rename', async (req, res) => {
+    if (!allowMethod(req, res, 'POST')) return
+    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const sessionId = safeSessionId(body.sessionId)
+    const title = typeof body.title === 'string' ? body.title.trim() : ''
+    if (!sessionId || !title || title.length > 200) {
+      return sendError(res, 400, 'bad-request', 'sessionId and a non-empty title (<=200 chars) are required')
+    }
+    const result = await ctx.sessionController.rename({ sessionId, title })
+    return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, sessionId, ...result })
+  })
+  register('session/fork', async (req, res) => {
+    if (!allowMethod(req, res, 'POST')) return
+    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const sessionId = safeSessionId(body.sessionId)
+    if (!sessionId) return sendError(res, 400, 'session-required', 'sessionId is required')
+    const reqBody = { sessionId }
+    if (body.atSeq !== undefined) {
+      if (!Number.isSafeInteger(body.atSeq) || body.atSeq < 0) {
+        return sendError(res, 400, 'bad-request', 'atSeq must be a non-negative integer')
+      }
+      reqBody.atSeq = body.atSeq
+    }
+    const result = await ctx.sessionController.fork(reqBody)
+    return sendJson(res, 201, { ok: true, instanceId: registry.instanceId, ...result })
+  })
+  register('session/select-model', async (req, res) => {
+    if (!allowMethod(req, res, 'POST')) return
+    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const sessionId = safeSessionId(body.sessionId)
+    const provider = typeof body.provider === 'string' ? body.provider.trim() : ''
+    const model = typeof body.model === 'string' ? body.model.trim() : ''
+    if (!sessionId || !provider || !model) {
+      return sendError(res, 400, 'bad-request', 'sessionId, provider and model are required')
+    }
+    const request = { sessionId, provider, model }
+    if (typeof body.reasoningEffort === 'string' && body.reasoningEffort.trim()) {
+      request.reasoningEffort = body.reasoningEffort.trim()
+    }
+    const result = await ctx.sessionController.selectModel(request)
+    return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, sessionId, ...result })
+  })
+  register('session/state', async (req, res, _device, signal) => {
+    if (!allowMethod(req, res, 'GET')) return
+    const url = new URL(req.url || '/', 'http://dsh-native-bridge.invalid')
+    const sessionId = safeSessionId(url.searchParams.get('sessionId'))
+    if (!sessionId) return sendError(res, 400, 'session-required', 'sessionId is required')
+    if (typeof ctx.sessionController.state !== 'function') {
+      return sendError(res, 503, 'state-unavailable', 'session state service is unavailable')
+    }
+    const state = await ctx.sessionController.state({ sessionId }, signal)
+    return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, sessionId, state })
+  })
+  register('files/list', async (req, res) => {
+    if (!allowMethod(req, res, 'GET')) return
+    const url = new URL(req.url || '/', 'http://dsh-native-bridge.invalid')
+    const cwd = safeDirPath(url.searchParams.get('cwd') || '')
+    const sub = url.searchParams.get('subpath') || ''
+    const showHidden = url.searchParams.get('hidden') === '1'
+    if (!cwd) return sendError(res, 400, 'bad-request', 'an absolute cwd is required')
+    const resolved = resolveInsideRoot(cwd, sub)
+    if (!resolved) return sendError(res, 403, 'path-outside-root', 'path escapes workspace root')
+    let dirents
+    try {
+      dirents = await readdir(resolved.target, { withFileTypes: true })
+    } catch {
+      return sendError(res, 404, 'directory-not-found', 'directory does not exist or is unreadable')
+    }
+    const filtered = dirents.filter(entry => {
+      if (entry.name === '.git' || entry.name === 'node_modules') return showHidden
+      return showHidden || !entry.name.startsWith('.')
+    })
+    const entries = await Promise.all(filtered.map(async entry => {
+      const fullPath = join(resolved.target, entry.name)
+      const isDir = entry.isDirectory()
+      let size = 0
+      if (!isDir) {
+        try { size = (await stat(fullPath)).size } catch { size = 0 }
+      }
+      return {
+        name: entry.name,
+        path: fullPath,
+        relativePath: relative(resolved.root, fullPath),
+        kind: isDir ? 'dir' : 'file',
+        size,
+      }
+    }))
+    entries.sort((a, b) => {
+      if (a.kind !== b.kind) return a.kind === 'dir' ? -1 : 1
+      return a.name.localeCompare(b.name)
+    })
+    const rel = relative(resolved.root, resolved.target)
+    return sendJson(res, 200, {
+      ok: true,
+      instanceId: registry.instanceId,
+      root: resolved.root,
+      currentPath: resolved.target,
+      relativePath: rel,
+      parentRelativePath: rel ? (dirname(rel) === '.' ? '' : dirname(rel)) : null,
+      entries,
+    })
+  })
+  register('files/read', async (req, res) => {
+    if (!allowMethod(req, res, 'GET')) return
+    const url = new URL(req.url || '/', 'http://dsh-native-bridge.invalid')
+    const cwd = safeDirPath(url.searchParams.get('cwd') || '')
+    const filePath = url.searchParams.get('path') || ''
+    if (!cwd || !filePath) return sendError(res, 400, 'bad-request', 'cwd and path are required')
+    const resolved = resolveInsideRoot(cwd, filePath)
+    if (!resolved) return sendError(res, 403, 'path-outside-root', 'file escapes workspace root')
+    let info
+    try {
+      info = await stat(resolved.target)
+    } catch {
+      return sendError(res, 404, 'file-not-found', 'file does not exist')
+    }
+    if (!info.isFile()) return sendError(res, 400, 'not-a-file', 'path is not a regular file')
+    if (info.size > MAX_FILE_READ_BYTES) {
+      return sendError(res, 413, 'file-too-large', `file exceeds ${MAX_FILE_READ_BYTES} bytes preview limit`)
+    }
+    const buf = await readFile(resolved.target)
+    if (buf.includes(0)) return sendError(res, 415, 'binary-file', 'binary file preview is not supported')
+    return sendJson(res, 200, {
+      ok: true,
+      instanceId: registry.instanceId,
+      path: resolved.target,
+      relativePath: relative(resolved.root, resolved.target),
+      size: info.size,
+      content: buf.toString('utf8'),
+    })
+  })
+  register('git/overview', async (req, res, _device, signal) => {
+    if (!allowMethod(req, res, 'GET')) return
+    const url = new URL(req.url || '/', 'http://dsh-native-bridge.invalid')
+    const cwd = safeDirPath(url.searchParams.get('cwd') || '')
+    if (!cwd) return sendError(res, 400, 'bad-request', 'an absolute cwd is required')
+    const top = await runGit(cwd, ['rev-parse', '--show-toplevel'], signal)
+    if (!top.ok) {
+      return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, isRepo: false })
+    }
+    const status = await runGit(cwd, ['status', '--porcelain=v1', '-b'], signal)
+    if (!status.ok) return sendError(res, 500, 'git-error', status.message)
+    const parsed = parseGitStatusPorcelain(status.stdout)
+    return sendJson(res, 200, {
+      ok: true,
+      instanceId: registry.instanceId,
+      isRepo: true,
+      repoRoot: top.stdout.trim(),
+      ...parsed,
+    })
+  })
+  register('git/diff', async (req, res, _device, signal) => {
+    if (!allowMethod(req, res, 'GET')) return
+    const url = new URL(req.url || '/', 'http://dsh-native-bridge.invalid')
+    const cwd = safeDirPath(url.searchParams.get('cwd') || '')
+    const filePath = url.searchParams.get('path') || ''
+    const staged = url.searchParams.get('staged') === '1'
+    if (!cwd) return sendError(res, 400, 'bad-request', 'an absolute cwd is required')
+    const args = ['diff', ...(staged ? ['--cached'] : []), ...(filePath ? ['--', filePath] : [])]
+    const out = await runGit(cwd, args, signal)
+    if (!out.ok) return sendError(res, 400, 'git-error', out.message)
+    const truncated = out.stdout.length > MAX_GIT_DIFF_CHARS
+    return sendJson(res, 200, {
+      ok: true,
+      instanceId: registry.instanceId,
+      diff: truncated ? out.stdout.slice(0, MAX_GIT_DIFF_CHARS) : out.stdout,
+      truncated,
+    })
+  })
+  register('git/log', async (req, res, _device, signal) => {
+    if (!allowMethod(req, res, 'GET')) return
+    const url = new URL(req.url || '/', 'http://dsh-native-bridge.invalid')
+    const cwd = safeDirPath(url.searchParams.get('cwd') || '')
+    const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit') || 30) || 30))
+    if (!cwd) return sendError(res, 400, 'bad-request', 'an absolute cwd is required')
+    const out = await runGit(cwd, ['log', `-n${limit}`, '--pretty=format:%H%x1f%h%x1f%s%x1f%an%x1f%cr'], signal)
+    if (!out.ok) {
+      return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, commits: [] })
+    }
+    const commits = out.stdout.split(/\r?\n/).filter(Boolean).map(line => {
+      const [hash, shortHash, subject, author, relativeDate] = line.split('\x1f')
+      return { hash, shortHash, subject, author, relativeDate }
+    })
+    return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, commits })
+  })
+  register('git/branches', async (req, res, _device, signal) => {
+    if (!allowMethod(req, res, 'GET')) return
+    const url = new URL(req.url || '/', 'http://dsh-native-bridge.invalid')
+    const cwd = safeDirPath(url.searchParams.get('cwd') || '')
+    if (!cwd) return sendError(res, 400, 'bad-request', 'an absolute cwd is required')
+    const out = await runGit(cwd, ['branch', '--format=%(HEAD)%x1f%(refname:short)%x1f%(upstream:short)'], signal)
+    if (!out.ok) return sendError(res, 400, 'git-error', out.message)
+    let current = ''
+    const branches = out.stdout.split(/\r?\n/).filter(Boolean).map(line => {
+      const [head, name, upstream] = line.split('\x1f')
+      const isCurrent = head === '*'
+      if (isCurrent) current = name
+      return { name, current: isCurrent, upstream: upstream || undefined }
+    })
+    return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, current, branches })
+  })
+  register('git/stage', async (req, res, _device, signal) => {
+    if (!allowMethod(req, res, 'POST')) return
+    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const cwd = safeDirPath(body.cwd || '')
+    if (!cwd) return sendError(res, 400, 'bad-request', 'an absolute cwd is required')
+    const paths = Array.isArray(body.paths) ? body.paths.filter(p => typeof p === 'string' && p.length > 0 && !p.includes('\0')) : []
+    const args = body.all === true ? ['add', '-A'] : paths.length > 0 ? ['add', '--', ...paths] : null
+    if (!args) return sendError(res, 400, 'bad-request', 'paths or all:true is required')
+    const out = await runGit(cwd, args, signal)
+    if (!out.ok) return sendError(res, 400, 'git-error', out.message)
+    return sendJson(res, 200, { ok: true, instanceId: registry.instanceId })
+  })
+  register('git/unstage', async (req, res, _device, signal) => {
+    if (!allowMethod(req, res, 'POST')) return
+    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const cwd = safeDirPath(body.cwd || '')
+    if (!cwd) return sendError(res, 400, 'bad-request', 'an absolute cwd is required')
+    const paths = Array.isArray(body.paths) ? body.paths.filter(p => typeof p === 'string' && p.length > 0 && !p.includes('\0')) : []
+    const args = body.all === true ? ['reset', 'HEAD'] : paths.length > 0 ? ['reset', 'HEAD', '--', ...paths] : null
+    if (!args) return sendError(res, 400, 'bad-request', 'paths or all:true is required')
+    const out = await runGit(cwd, args, signal)
+    if (!out.ok) return sendError(res, 400, 'git-error', out.message)
+    return sendJson(res, 200, { ok: true, instanceId: registry.instanceId })
+  })
+  register('git/commit', async (req, res, _device, signal) => {
+    if (!allowMethod(req, res, 'POST')) return
+    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const cwd = safeDirPath(body.cwd || '')
+    const message = typeof body.message === 'string' ? body.message.trim() : ''
+    if (!cwd || !message || message.length > 4000) {
+      return sendError(res, 400, 'bad-request', 'cwd and a non-empty commit message are required')
+    }
+    const out = await runGit(cwd, ['commit', '-m', message], signal)
+    if (!out.ok) return sendError(res, 400, 'git-error', out.message)
+    return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, output: out.stdout.trim() })
+  })
+  register('git/checkout', async (req, res, _device, signal) => {
+    if (!allowMethod(req, res, 'POST')) return
+    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const cwd = safeDirPath(body.cwd || '')
+    const branch = typeof body.branch === 'string' ? body.branch.trim() : ''
+    if (!cwd || !branch || branch.startsWith('-') || /[\s\0~^:?*[\]\\]/.test(branch)) {
+      return sendError(res, 400, 'bad-request', 'cwd and a valid branch name are required')
+    }
+    const args = body.create === true ? ['checkout', '-b', branch] : ['checkout', branch]
+    const out = await runGit(cwd, args, signal)
+    if (!out.ok) return sendError(res, 400, 'git-error', out.message)
+    return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, branch })
   })
   register('session/new', async (req, res, _device, signal) => {
     if (!allowMethod(req, res, 'POST')) return
     const body = await readJsonBody(req, MAX_BODY_BYTES)
-    if (Object.keys(body).some(key => !['sessionId', 'cwd', 'agentPreset'].includes(key))) {
-      return sendError(res, 400, 'bad-request', 'only sessionId, cwd and agentPreset are accepted')
+    if (Object.keys(body).some(key => !['sessionId', 'cwd', 'agentPreset', 'workspaceId'].includes(key))) {
+      return sendError(res, 400, 'bad-request', 'only sessionId, cwd, workspaceId and agentPreset are accepted')
     }
     signal.throwIfAborted()
     const request = {}
@@ -605,6 +1400,12 @@ export async function apply(ctx, rawConfig) {
       const sessionId = safeSessionId(body.sessionId)
       if (!sessionId) return sendError(res, 400, 'bad-request', 'sessionId is invalid')
       request.sessionId = sessionId
+    }
+    if (body.workspaceId !== undefined) {
+      if (typeof body.workspaceId !== 'string' || body.workspaceId.trim().length === 0 || body.workspaceId.length > 256) {
+        return sendError(res, 400, 'bad-request', 'workspaceId is invalid')
+      }
+      request.workspaceId = body.workspaceId.trim()
     }
     if (body.cwd !== undefined) {
       if (typeof body.cwd !== 'string' || body.cwd.length === 0 || body.cwd.length > 4096 || body.cwd.includes('\0')) return sendError(res, 400, 'bad-request', 'cwd must be a non-empty string of at most 4096 characters without NUL')
@@ -614,43 +1415,223 @@ export async function apply(ctx, rawConfig) {
       if (typeof body.agentPreset !== 'string' || body.agentPreset.length > 256 || body.agentPreset.includes('\0')) return sendError(res, 400, 'bad-request', 'agentPreset must be a string of at most 256 characters without NUL')
       request.agentPreset = body.agentPreset
     }
+    // Resolve workspaceId from cwd if not explicitly supplied so the new session attaches to the desktop workspace.
+    const wsRegistry = getOptionalService(ctx, 'workspaceRegistry')
+    if (!request.workspaceId && request.cwd && wsRegistry) {
+      try {
+        const matched = typeof wsRegistry.resolveByPath === 'function'
+          ? await wsRegistry.resolveByPath(request.cwd)
+          : (typeof wsRegistry.list === 'function' ? wsRegistry.list().find(w => w.path === request.cwd) : null)
+        if (matched && matched.id) {
+          request.workspaceId = matched.id
+        }
+      } catch {
+        // Proceed with cwd if workspace resolution fails.
+      }
+    }
+    // DSH sessionController.create accepts workspaceId OR cwd, never both.
+    if (request.workspaceId !== undefined && request.cwd !== undefined) {
+      delete request.cwd
+    }
     const created = await ctx.sessionController.create(request)
+    if (request.workspaceId && created?.sessionId && wsRegistry) {
+      try {
+        if (typeof wsRegistry.attachSession === 'function') {
+          await wsRegistry.attachSession(request.workspaceId, created.sessionId)
+        } else if (typeof wsRegistry.addSession === 'function') {
+          await wsRegistry.addSession(request.workspaceId, created.sessionId)
+        }
+      } catch {
+        // Ignore if sessionController.create already attached it.
+      }
+    }
     return sendJson(res, 201, { ok: true, instanceId: registry.instanceId, ...created })
   })
-  register('commands', async (req, res) => {
+  let lastKnownCommands = []
+  async function activateSessionForCatalog(sessionId) {
+    if (typeof ctx.sessionController?.follow !== 'function') return false
+    const ctrl = new AbortController()
+    const timer = setTimeout(() => ctrl.abort(), 2500)
+    timer.unref?.()
+    try {
+      const stream = ctx.sessionController.follow({
+        address: sessionAddress(sessionId),
+        maxMessages: 1,
+        assistantStream: false,
+        activate: true,
+      }, ctrl.signal)
+      for await (const frame of stream) {
+        if (frame) break
+      }
+      return true
+    } catch {
+      return false
+    } finally {
+      clearTimeout(timer)
+      ctrl.abort()
+    }
+  }
+  async function listSessionSkills(sessionId, signal) {
+    try {
+      const catalog = getOptionalService(ctx, 'sessionSkillCatalog')
+      if (catalog && typeof catalog.list === 'function') {
+        const res = await catalog.list({ sessionId }, signal)
+        if (Array.isArray(res?.skills)) return res.skills
+      }
+    } catch {
+      // Fall through to gateway.
+    }
+    try {
+      const gateway = getOptionalService(ctx, 'typertGateway')
+      if (gateway && typeof gateway.invoke === 'function') {
+        const connection = getOptionalService(ctx, 'connection')
+        const peer = connection && connection.browserPeer && typeof connection.browserPeer === 'object'
+          ? connection.browserPeer
+          : undefined
+        const res = await gateway.invoke({
+          namespace: 'skills',
+          method: 'list',
+          args: { sessionId },
+          ...(signal ? { signal } : {}),
+          ...(peer ? { peer } : {}),
+        })
+        if (Array.isArray(res?.skills)) return res.skills
+      }
+    } catch {
+      // Ignore if skill catalog is not mounted.
+    }
+    return []
+  }
+  register('commands', async (req, res, _device, signal) => {
     if (!allowMethod(req, res, 'GET')) return
     const url = new URL(req.url || '/', 'http://dsh-native-bridge.invalid')
     const sessionId = safeSessionId(url.searchParams.get('sessionId'))
     if (!sessionId) return sendError(res, 400, 'session-required', 'sessionId is required')
     const agent = await agentFor(ctx.sessionController, sessionId)
-    const items = ctx.commands.list(agent).map(command => ({
+    let rawCommands = ctx.commands.list(agent)
+    if (!Array.isArray(rawCommands) || rawCommands.length === 0) {
+      if (await activateSessionForCatalog(sessionId)) {
+        try {
+          const activeAgent = await agentFor(ctx.sessionController, sessionId)
+          rawCommands = ctx.commands.list(activeAgent)
+        } catch {
+          // Keep empty fallback.
+        }
+      }
+    }
+    const mapped = (Array.isArray(rawCommands) ? rawCommands : []).map(command => ({
       ...(command.definitionId === undefined ? {} : { definitionId: command.definitionId }),
       name: command.name,
       description: command.description,
       ...(command.input ? { input: command.input } : {}),
     }))
-    return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, sessionId, items })
+    if (mapped.length > 0) {
+      lastKnownCommands = mapped
+    }
+    const items = mapped.length > 0 ? mapped : lastKnownCommands
+    const rawSkills = await listSessionSkills(sessionId, signal)
+    const skills = (Array.isArray(rawSkills) ? rawSkills : [])
+      .filter(s => s && typeof s.name === 'string' && s.name)
+      .map(s => ({
+        name: s.name,
+        ...(typeof s.description === 'string' ? { description: s.description } : {}),
+        ...(typeof s.whenToUse === 'string' ? { whenToUse: s.whenToUse } : {}),
+        ...(typeof s.path === 'string' ? { path: s.path } : {}),
+        ...(typeof s.modelInvocable === 'boolean' ? { modelInvocable: s.modelInvocable } : {}),
+      }))
+    return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, sessionId, items, skills })
   })
+  register('files/upload', async (req, res) => {
+    if (!allowMethod(req, res, 'POST')) return
+    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const cwd = safeDirPath(body.cwd || '')
+    const rawName = typeof body.name === 'string' ? body.name.trim() : ''
+    const dataBase64 = typeof body.dataBase64 === 'string' ? body.dataBase64 : ''
+    if (!cwd || !rawName || !dataBase64) {
+      return sendError(res, 400, 'bad-request', 'cwd, name and dataBase64 are required')
+    }
+    const safeName = rawName.replace(/[^A-Za-z0-9._\u4e00-\u9fff-]/g, '_').slice(0, 140) || `upload-${Date.now()}`
+    const buf = Buffer.from(dataBase64, 'base64')
+    if (buf.length === 0 || buf.length > 8 * 1024 * 1024) {
+      return sendError(res, 413, 'file-too-large', 'file must be between 1 byte and 8MB')
+    }
+    const uploadDir = resolveInsideRoot(cwd, '.dsh-uploads')
+    if (!uploadDir) return sendError(res, 403, 'path-outside-root', 'upload path escapes workspace root')
+    await mkdir(uploadDir.target, { recursive: true })
+    const targetFile = join(uploadDir.target, `${Date.now()}-${safeName}`)
+    await writeFile(targetFile, buf)
+    return sendJson(res, 201, {
+      ok: true,
+      instanceId: registry.instanceId,
+      path: targetFile,
+      relativePath: relative(uploadDir.root, targetFile),
+      size: buf.length,
+    })
+  })
+  const ALLOWED_IMAGE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
   register('session/send', async (req, res, device, signal) => {
     if (!allowMethod(req, res, 'POST')) return
     const body = await readJsonBody(req, MAX_BODY_BYTES)
     const sessionId = safeSessionId(body.sessionId)
     const content = Array.isArray(body.content) ? body.content : []
+    if (!sessionId || content.length === 0) {
+      return sendError(res, 400, 'bad-request', 'sessionId and non-empty content are required')
+    }
+    for (const block of content) {
+      if (!block || typeof block !== 'object') {
+        return sendError(res, 400, 'bad-request', 'invalid content block')
+      }
+      if (block.type === 'text') {
+        if (typeof block.text !== 'string' || !block.text.trim()) {
+          return sendError(res, 400, 'bad-request', 'text block must be non-empty')
+        }
+      } else if (block.type === 'image') {
+        if (!ALLOWED_IMAGE_MEDIA_TYPES.has(block.mediaType) || typeof block.data !== 'string' || !block.data) {
+          return sendError(res, 400, 'bad-request', 'image block requires valid mediaType and base64 data')
+        }
+      } else {
+        return sendError(res, 400, 'bad-request', `unsupported content block type: ${String(block.type)}`)
+      }
+    }
     const text = singleTextOf(content)
-    if (!sessionId || text === null) return sendError(res, 400, 'bad-request', 'sessionId and one text block are required')
     if (body.requestId !== undefined && (typeof body.requestId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(body.requestId))) {
       return sendError(res, 400, 'bad-request', 'requestId must be a UUID')
     }
-    if (isSlashCommand(text)) {
+    if (text !== null && isSlashCommand(text)) {
       const execution = await ctx.commands.execute(await agentFor(ctx.sessionController, sessionId), text, [], signal)
-      if (!execution) return sendError(res, 404, 'command-not-found', 'unknown slash command')
-      return sendJson(res, 200, {
-        ok: true,
-        instanceId: registry.instanceId,
-        kind: 'command',
-        commandId: execution.commandId,
-        result: execution.result,
-      })
+      if (execution) {
+        return sendJson(res, 200, {
+          ok: true,
+          instanceId: registry.instanceId,
+          kind: 'command',
+          commandId: execution.commandId,
+          result: execution.result,
+        })
+      }
+      // If not a registered slash command, check if it matches a user-invocable skill and forward as prompt.
+      const cmdToken = text.trim().slice(1).split(/\s+/)[0].toLowerCase()
+      const skills = await listSessionSkills(sessionId, signal)
+      const isSkill = skills.some(s => typeof s?.name === 'string' && s.name.toLowerCase() === cmdToken)
+      if (!isSkill) {
+        return sendError(res, 404, 'command-not-found', 'unknown slash command')
+      }
+    }
+    if (body.modelSelection && typeof body.modelSelection === 'object') {
+      const sel = body.modelSelection
+      if (typeof sel.provider === 'string' && sel.provider.trim() && typeof sel.model === 'string' && sel.model.trim()) {
+        try {
+          await ctx.sessionController.selectModel({
+            sessionId,
+            provider: sel.provider.trim(),
+            model: sel.model.trim(),
+            ...(typeof sel.reasoningEffort === 'string' && sel.reasoningEffort.trim()
+              ? { reasoningEffort: sel.reasoningEffort.trim() }
+              : {}),
+          })
+        } catch {
+          // Proceed with existing session model if selectModel is unsupported.
+        }
+      }
     }
     const requestId = nativeRequestId(device.deviceId, body.requestId)
     const result = await ctx.sessionController.prompt({
@@ -672,14 +1653,34 @@ export async function apply(ctx, rawConfig) {
       return sendError(res, 400, 'bad-page-size', 'maxMessages must be a positive integer')
     }
     mobileSessions.set(sessionId, (mobileSessions.get(sessionId) || 0) + 1)
+    let keepaliveTimer = null
+    const HEARTBEAT_MS = 15_000
     try {
+      req.socket?.setNoDelay?.(true)
+      req.socket?.setTimeout?.(0)
+      req.socket?.setKeepAlive?.(true, HEARTBEAT_MS)
       res.writeHead(200, {
         'content-type': 'text/event-stream; charset=utf-8',
         'cache-control': 'no-cache, no-transform',
         connection: 'keep-alive',
         'x-accel-buffering': 'no',
+        'x-dsh-heartbeat-ms': String(HEARTBEAT_MS),
       })
       res.flushHeaders?.()
+      // Send an immediate frame so HTTP/2 proxies (Cloudflare/Nginx) and Android OkHttp flush the stream right away.
+      res.write(': connected\n\n')
+      res.write(`event: session/heartbeat\ndata: ${JSON.stringify({ type: 'session/heartbeat', sessionId, at: Date.now() })}\n\n`)
+      keepaliveTimer = setInterval(() => {
+        if (res.destroyed || res.writableEnded) return
+        try {
+          res.write(': keepalive\n\n')
+          res.write(`event: session/heartbeat\ndata: ${JSON.stringify({ type: 'session/heartbeat', sessionId, at: Date.now() })}\n\n`)
+        } catch {
+          clearInterval(keepaliveTimer)
+          if (!res.destroyed) res.destroy()
+        }
+      }, HEARTBEAT_MS)
+      keepaliveTimer.unref?.()
       const stream = ctx.sessionController.follow({
         address: sessionAddress(sessionId),
         maxMessages: Math.min(200, requestedMax),
@@ -698,6 +1699,7 @@ export async function apply(ctx, rawConfig) {
       }
       if (!res.destroyed && !res.writableEnded) res.end()
     } finally {
+      if (keepaliveTimer) clearInterval(keepaliveTimer)
       leaveMobileSession(sessionId)
     }
   })
@@ -891,14 +1893,31 @@ export async function apply(ctx, rawConfig) {
     const attachment = { deviceId: device.deviceId, sessionId, terminalId, queue, sequence: 0 }
     terminalAttachments.set(attachmentId, attachment)
     const invocation = { signal, uplink: () => queue }
+    let keepaliveTimer = null
+    const HEARTBEAT_MS = 15_000
     try {
+      req.socket?.setNoDelay?.(true)
+      req.socket?.setTimeout?.(0)
+      req.socket?.setKeepAlive?.(true, HEARTBEAT_MS)
       res.writeHead(200, {
         'content-type': 'text/event-stream; charset=utf-8',
         'cache-control': 'no-cache, no-transform',
         connection: 'keep-alive',
         'x-accel-buffering': 'no',
+        'x-dsh-heartbeat-ms': String(HEARTBEAT_MS),
       })
       res.flushHeaders?.()
+      res.write(': connected\n\n')
+      keepaliveTimer = setInterval(() => {
+        if (res.destroyed || res.writableEnded) return
+        try {
+          res.write(': keepalive\n\n')
+        } catch {
+          clearInterval(keepaliveTimer)
+          if (!res.destroyed) res.destroy()
+        }
+      }, HEARTBEAT_MS)
+      keepaliveTimer.unref?.()
       await writeSseEvent(res, {
         event: 'attached',
         data: { attachmentId, sessionId, terminalId },
@@ -920,6 +1939,7 @@ export async function apply(ctx, rawConfig) {
       }
       if (!res.destroyed && !res.writableEnded) res.end()
     } finally {
+      if (keepaliveTimer) clearInterval(keepaliveTimer)
       queue.close()
       terminalAttachments.delete(attachmentId)
     }
@@ -1014,21 +2034,30 @@ export async function apply(ctx, rawConfig) {
   const listener = cert && key
     ? createSecureServer({ cert, key, minVersion: 'TLSv1.2' }, dispatcher)
     : createServer(dispatcher)
+  const extraListeners = []
   let closed = false
-  const closeServer = () => new Promise(resolve => {
-    if (closed) return resolve()
-    closed = true
-    if (listener.listening) listener.close(() => resolve())
+  const closeServer = () => Promise.all([listener, ...extraListeners].map(srv => new Promise(resolve => {
+    if (srv.listening) srv.close(() => resolve())
     else resolve()
+  }))).then(() => {
+    closed = true
     for (const socket of sockets) socket.destroy()
   })
   const sockets = new Set()
-  listener.on('connection', socket => {
-    sockets.add(socket)
-    socket.once('close', () => sockets.delete(socket))
-  })
+  const attachServerEvents = srv => {
+    // Keep upstream relay connections warm past Nginx keepalive_timeout (600s) so idle
+    // pauses do not trigger repeated SSH CHANNEL_OPEN + TLS handshakes across WAN.
+    srv.keepAliveTimeout = 610_000
+    srv.headersTimeout = 620_000
+    srv.on('connection', socket => {
+      socket.setNoDelay?.(true)
+      sockets.add(socket)
+      socket.once('close', () => sockets.delete(socket))
+    })
+    srv.on('error', onListenerError)
+  }
   const onListenerError = error => ctx.logger?.warn?.(`dsh-native-bridge listener error: ${error?.name || 'Error'}`)
-  listener.on('error', onListenerError)
+  attachServerEvents(listener)
   const disposeRoutes = () => {
     for (const dispose of routeDisposers.splice(0)) {
       try { dispose() } catch (error) {
@@ -1075,6 +2104,34 @@ export async function apply(ctx, rawConfig) {
       listener.once('listening', onListening)
       listener.listen(rawConfig.listenPort, rawConfig.listenHost)
     })
+
+    // Bind optional extra private/overlay interfaces (e.g. EasyTier 10.91.91.91) on the same port.
+    const extras = Array.isArray(rawConfig.extraListenHosts) ? rawConfig.extraListenHosts : []
+    for (const extraHost of extras) {
+      if (!extraHost || extraHost === rawConfig.listenHost) continue
+      if (!isIP(extraHost) || !isPrivateRemoteAddress(extraHost) || !isHostInterface(extraHost)) {
+        ctx.logger?.warn?.(`[dsh-native-bridge] skipping unavailable extraListenHost=${extraHost}`)
+        continue
+      }
+      const extraSrv = cert && key
+        ? createSecureServer({ cert, key, minVersion: 'TLSv1.2' }, dispatcher)
+        : createServer(dispatcher)
+      attachServerEvents(extraSrv)
+      try {
+        await new Promise((resolve, reject) => {
+          const onError = err => { extraSrv.off('listening', onListening); reject(err) }
+          const onListening = () => { extraSrv.off('error', onError); resolve() }
+          extraSrv.once('error', onError)
+          extraSrv.once('listening', onListening)
+          extraSrv.listen(rawConfig.listenPort, extraHost)
+        })
+        extraListeners.push(extraSrv)
+        boundHosts.push(extraHost)
+        ctx.logger?.info?.(`[dsh-native-bridge] instance=${registry.instanceId} extra_listening=${extraHost}:${rawConfig.listenPort}`)
+      } catch (err) {
+        ctx.logger?.warn?.(`[dsh-native-bridge] failed to bind extraListenHost=${extraHost}: ${err?.message || err}`)
+      }
+    }
   } catch (error) {
     await cleanup()
     throw error

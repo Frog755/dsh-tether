@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  ActivityIndicator,
   ScrollView,
   StyleSheet,
   Switch,
@@ -7,13 +8,22 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
-import type { DshBridgeClient } from '../core/client.ts';
-import type { HostProfile, NotificationSettings, ThemeMode } from '../core/types.ts';
+import * as Clipboard from 'expo-clipboard';
+import { DshBridgeClient } from '../core/client.ts';
+import type {
+  AppPreferences,
+  FontScalePreset,
+  HostProfile,
+  NotificationSettings,
+  ThemeMode,
+} from '../core/types.ts';
 import type { AppTheme } from '../theme.ts';
 import {
   configureAndroidNotificationChannels,
   getNotificationPermissionGranted,
 } from '../services/notifications.ts';
+import { DshIcon } from '../components/DshIcon.tsx';
+import type { DshIconName } from '../components/dshIconsData.ts';
 
 interface Props {
   theme: AppTheme;
@@ -21,10 +31,19 @@ interface Props {
   activeProfile: HostProfile;
   client: DshBridgeClient;
   notificationSettings: NotificationSettings;
+  preferences: AppPreferences;
+  bookmarkCount: number;
   onUpdateNotifications: (next: NotificationSettings) => void;
   onUpdateTheme: (mode: ThemeMode) => void;
+  onUpdatePreferences: (next: AppPreferences) => void;
+  onOpenBookmarks: () => void;
+  onOpenDevices: () => void;
+  onOpenNotes: () => void;
+  onOpenStats: () => void;
+  onOpenBrowser: () => void;
   onAddHost: () => void;
   onSelectHost: (instanceId: string) => void;
+  onRenameHost: (instanceId: string, label: string) => void;
   onRevokeHost: (profile: HostProfile) => void;
   onBack: () => void;
 }
@@ -35,15 +54,23 @@ export function SettingsScreen({
   activeProfile,
   client,
   notificationSettings,
+  preferences,
+  bookmarkCount,
   onUpdateNotifications,
   onUpdateTheme,
+  onUpdatePreferences,
+  onOpenBookmarks,
+  onOpenDevices,
+  onOpenNotes,
+  onOpenStats,
+  onOpenBrowser,
   onAddHost,
-  onSelectHost,
-  onRevokeHost,
   onBack,
 }: Props) {
   const [permissionOk, setPermissionOk] = useState<boolean | null>(null);
-  const [rotatedCode, setRotatedCode] = useState('');
+  const [rotatedInfo, setRotatedInfo] = useState<{ code: string; expiresAt: number; pairUri?: string } | null>(null);
+  const [pingResult, setPingResult] = useState<{ ok: boolean; latencyMs: number; error?: string } | null>(null);
+  const [pinging, setPinging] = useState(false);
   const [message, setMessage] = useState('');
 
   useEffect(() => {
@@ -55,117 +82,337 @@ export function SettingsScreen({
     setPermissionOk(granted);
   };
 
+  const handleTestConnection = async () => {
+    setPinging(true);
+    setMessage('');
+    const res = await client.ping(5000);
+    setPingResult(res);
+    setPinging(false);
+  };
+
   const handleRotateCode = async () => {
     setMessage('');
     try {
       const res = await client.rotatePairingCode();
-      setRotatedCode(`${res.pairingCode} (有效期至 ${new Date(res.expiresAt).toLocaleTimeString()})`);
+      setRotatedInfo({ code: res.pairingCode, expiresAt: res.expiresAt, pairUri: res.pairUri });
     } catch (err) {
       setMessage(err instanceof Error ? err.message : '换发配对码失败');
     }
   };
 
+  const renderNavRow = (
+    icon: DshIconName,
+    title: string,
+    summary: string,
+    onPress: () => void,
+    isLast = false,
+    accentTitle = false,
+  ) => (
+    <TouchableOpacity
+      style={[
+        styles.row,
+        !isLast && { borderBottomColor: theme.menuHairline, borderBottomWidth: StyleSheet.hairlineWidth },
+      ]}
+      onPress={onPress}
+      activeOpacity={0.65}
+    >
+      <View style={[styles.iconBox, { backgroundColor: theme.surfaceAlt }]}>
+        <DshIcon name={icon} size={17} color={accentTitle ? theme.accent : theme.textSecondary} />
+      </View>
+      <View style={styles.rowTextWrap}>
+        <Text style={[styles.rowTitle, { color: accentTitle ? theme.accent : theme.text }]}>{title}</Text>
+        {summary ? (
+          <Text style={[styles.rowSub, { color: theme.textMuted }]} numberOfLines={1}>
+            {summary}
+          </Text>
+        ) : null}
+      </View>
+      <DshIcon name="ChevronRight" size={16} color={theme.textMuted} />
+    </TouchableOpacity>
+  );
+
+  const renderSwitchRow = (
+    title: string,
+    subtitle: string | undefined,
+    value: boolean,
+    onValueChange: (val: boolean) => void,
+    isLast = false,
+  ) => (
+    <View
+      style={[
+        styles.row,
+        !isLast && { borderBottomColor: theme.menuHairline, borderBottomWidth: StyleSheet.hairlineWidth },
+      ]}
+    >
+      <View style={styles.rowTextWrap}>
+        <Text style={[styles.rowTitle, { color: theme.text }]}>{title}</Text>
+        {subtitle ? (
+          <Text style={[styles.rowSub, { color: theme.textMuted }]} numberOfLines={2}>
+            {subtitle}
+          </Text>
+        ) : null}
+      </View>
+      <Switch
+        value={value}
+        onValueChange={onValueChange}
+        trackColor={{ false: theme.surfaceAlt, true: theme.accent }}
+        thumbColor="#FFFFFF"
+      />
+    </View>
+  );
+
   return (
     <View style={[styles.container, { backgroundColor: theme.bg }]}>
-      <View style={[styles.header, { backgroundColor: theme.surface, borderBottomColor: theme.border }]}>
-        <TouchableOpacity onPress={onBack} style={{ paddingRight: 12 }}>
-          <Text style={{ color: theme.accent, fontSize: 15 }}>‹ 返回</Text>
+      <View style={[styles.header, { backgroundColor: theme.bg, borderBottomColor: theme.divider }]}>
+        <TouchableOpacity
+          accessibilityLabel="返回"
+          style={styles.backHit}
+          onPress={onBack}
+          activeOpacity={0.65}
+        >
+          <DshIcon name="ArrowLeft" size={21} color={theme.text} />
         </TouchableOpacity>
         <Text style={[styles.headerTitle, { color: theme.text }]}>设置</Text>
+        <View style={styles.backHit} />
       </View>
 
-      <ScrollView contentContainerStyle={styles.content}>
-        <Text style={[styles.section, { color: theme.textMuted }]}>已配对 Host 实例</Text>
+      <ScrollView contentContainerStyle={styles.content} showsVerticalScrollIndicator={false}>
+        {/* 1. 设备与连接 */}
+        <Text style={[styles.section, { color: theme.textMuted }]}>设备与连接</Text>
         <View style={[styles.card, { backgroundColor: theme.surface, borderColor: theme.border }]}>
-          {profiles.map(p => (
-            <View key={p.instanceId} style={[styles.hostRow, { borderBottomColor: theme.border }]}>
-              <TouchableOpacity style={{ flex: 1 }} onPress={() => onSelectHost(p.instanceId)}>
-                <Text style={{ color: theme.text, fontWeight: p.instanceId === activeProfile.instanceId ? '700' : '500' }}>
-                  {p.label} {p.instanceId === activeProfile.instanceId ? '（当前）' : ''}
-                </Text>
-                <Text style={{ color: theme.textMuted, fontSize: 12 }}>{p.baseUrl}</Text>
-                {p.certificatePin ? (
-                  <Text style={{ color: theme.textMuted, fontSize: 10 }} numberOfLines={1}>
-                    TLS pin: {p.certificatePin.slice(0, 20)}...
-                  </Text>
-                ) : null}
-              </TouchableOpacity>
-              <TouchableOpacity onPress={() => onRevokeHost(p)} style={{ padding: 6 }}>
-                <Text style={{ color: theme.danger, fontSize: 12 }}>撤销</Text>
-              </TouchableOpacity>
+          {renderNavRow(
+            'GlobeRealTimeSearch',
+            '设备与网络线路',
+            `当前：${activeProfile.label} · 共 ${profiles.length} 台已配对`,
+            onOpenDevices,
+          )}
+          <TouchableOpacity
+            style={[styles.row, { borderBottomColor: theme.menuHairline, borderBottomWidth: StyleSheet.hairlineWidth }]}
+            onPress={() => void handleTestConnection()}
+            activeOpacity={0.65}
+          >
+            <View style={[styles.iconBox, { backgroundColor: theme.surfaceAlt }]}>
+              <DshIcon name="Reload" size={17} color={theme.textSecondary} />
             </View>
-          ))}
-          <TouchableOpacity style={styles.actionRow} onPress={onAddHost}>
-            <Text style={{ color: theme.accent, fontWeight: '600' }}>+ 添加新的 DSH Host</Text>
+            <View style={styles.rowTextWrap}>
+              <Text style={[styles.rowTitle, { color: theme.text }]}>检测当前宿主连通性</Text>
+              <Text style={[styles.rowSub, { color: theme.textMuted }]} numberOfLines={1}>
+                {activeProfile.baseUrl}
+              </Text>
+            </View>
+            {pinging ? (
+              <ActivityIndicator size="small" color={theme.accent} />
+            ) : pingResult ? (
+              <Text style={{ color: pingResult.ok ? theme.success : theme.danger, fontSize: 12.5, fontWeight: '700' }}>
+                {pingResult.ok ? `${pingResult.latencyMs}ms` : '失败'}
+              </Text>
+            ) : (
+              <Text style={{ color: theme.accent, fontSize: 13, fontWeight: '600' }}>测速</Text>
+            )}
           </TouchableOpacity>
-          <TouchableOpacity style={styles.actionRow} onPress={() => void handleRotateCode()}>
-            <Text style={{ color: theme.accent }}>为另一台手机换发当前 Host 配对码</Text>
-          </TouchableOpacity>
-          {rotatedCode ? (
-            <Text style={{ color: theme.success, fontSize: 12, paddingHorizontal: 14, paddingBottom: 10 }}>
-              新配对码：{rotatedCode}
-            </Text>
+          {renderNavRow('PlusCircle', '添加新的 DSH 宿主', '扫码或粘贴配对链接接入新设备', onAddHost, false, true)}
+          {renderNavRow('Sparkles', '为另一台手机生成配对码', '换发一次性 8 位配对码', () => void handleRotateCode(), !rotatedInfo)}
+
+          {rotatedInfo ? (
+            <View style={[styles.rotatedBox, { backgroundColor: theme.bg, borderTopColor: theme.menuHairline }]}>
+              <Text style={{ color: theme.success, fontSize: 13.5, fontWeight: '700' }}>
+                新配对码：{rotatedInfo.code}
+              </Text>
+              <Text style={{ color: theme.textMuted, fontSize: 11.5, marginTop: 2 }}>
+                有效期至 {new Date(rotatedInfo.expiresAt).toLocaleTimeString()}
+              </Text>
+              <View style={styles.copyRow}>
+                <TouchableOpacity
+                  style={[styles.miniBtn, { backgroundColor: theme.accentSoft }]}
+                  onPress={() => void Clipboard.setStringAsync(rotatedInfo.code)}
+                >
+                  <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>复制配对码</Text>
+                </TouchableOpacity>
+                {rotatedInfo.pairUri ? (
+                  <TouchableOpacity
+                    style={[styles.miniBtn, { backgroundColor: theme.accent }]}
+                    onPress={() => void Clipboard.setStringAsync(rotatedInfo.pairUri!)}
+                  >
+                    <Text style={{ color: theme.accentText, fontSize: 12, fontWeight: '600' }}>复制配对链接</Text>
+                  </TouchableOpacity>
+                ) : null}
+              </View>
+            </View>
           ) : null}
         </View>
 
-        <Text style={[styles.section, { color: theme.textMuted }]}>通知</Text>
+        {/* 2. 外观与显示 */}
+        <Text style={[styles.section, { color: theme.textMuted }]}>外观与显示</Text>
         <View style={[styles.card, { backgroundColor: theme.surface, borderColor: theme.border }]}>
-          <View style={styles.switchRow}>
-            <Text style={{ color: theme.text }}>通知权限状态</Text>
-            <TouchableOpacity onPress={() => void handleRequestPermission()}>
-              <Text style={{ color: permissionOk ? theme.success : theme.warning, fontWeight: '600' }}>
-                {permissionOk ? '已开启' : '未授权（点此开启）'}
+          {renderSwitchRow(
+            '深色模式',
+            theme.mode === 'dark' ? '当前为深色主题' : '当前为浅色主题',
+            theme.mode === 'dark',
+            val => onUpdateTheme(val ? 'dark' : 'light'),
+          )}
+          <View style={styles.row}>
+            <View style={styles.rowTextWrap}>
+              <Text style={[styles.rowTitle, { color: theme.text }]}>回答字号</Text>
+            </View>
+            <View style={styles.segGroup}>
+              {(
+                [
+                  { k: 'small', label: '小' },
+                  { k: 'standard', label: '标准' },
+                  { k: 'large', label: '大' },
+                  { k: 'xlarge', label: '特大' },
+                ] as Array<{ k: FontScalePreset; label: string }>
+              ).map(opt => {
+                const active = preferences.fontScale === opt.k;
+                return (
+                  <TouchableOpacity
+                    key={opt.k}
+                    style={[
+                      styles.segChip,
+                      {
+                        backgroundColor: active ? theme.accentSoft : theme.surfaceAlt,
+                        borderColor: active ? theme.accent : 'transparent',
+                      },
+                    ]}
+                    onPress={() => onUpdatePreferences({ ...preferences, fontScale: opt.k })}
+                  >
+                    <Text
+                      style={{
+                        color: active ? theme.accent : theme.textSecondary,
+                        fontSize: 12,
+                        fontWeight: active ? '700' : '500',
+                      }}
+                    >
+                      {opt.label}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+          </View>
+        </View>
+
+        {/* 3. 对话行为 */}
+        <Text style={[styles.section, { color: theme.textMuted }]}>对话行为</Text>
+        <View style={[styles.card, { backgroundColor: theme.surface, borderColor: theme.border }]}>
+          <View style={[styles.row, { borderBottomColor: theme.menuHairline, borderBottomWidth: StyleSheet.hairlineWidth }]}>
+            <View style={[styles.rowTextWrap, { paddingRight: 10 }]}>
+              <Text style={[styles.rowTitle, { color: theme.text }]}>默认发送方式</Text>
+              <Text style={[styles.rowSub, { color: theme.textMuted }]}>
+                AI 回复中发新消息：排队等待或立即引导
               </Text>
-            </TouchableOpacity>
+            </View>
+            <View style={styles.segGroup}>
+              {(
+                [
+                  { k: 'queue', label: '排队' },
+                  { k: 'steer', label: '引导' },
+                ] as Array<{ k: 'queue' | 'steer'; label: string }>
+              ).map(opt => {
+                const active = preferences.defaultSendMode === opt.k;
+                return (
+                  <TouchableOpacity
+                    key={opt.k}
+                    style={[
+                      styles.segChip,
+                      {
+                        paddingHorizontal: 11,
+                        backgroundColor: active ? theme.accentSoft : theme.surfaceAlt,
+                        borderColor: active ? theme.accent : 'transparent',
+                      },
+                    ]}
+                    onPress={() => onUpdatePreferences({ ...preferences, defaultSendMode: opt.k })}
+                  >
+                    <Text
+                      style={{
+                        color: active ? theme.accent : theme.textSecondary,
+                        fontSize: 12.5,
+                        fontWeight: active ? '700' : '500',
+                      }}
+                    >
+                      {opt.label}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
           </View>
-          <View style={styles.switchRow}>
-            <Text style={{ color: theme.text }}>任务完成 / 出错 / 目标完成</Text>
-            <Switch
-              value={notificationSettings.turnEnd}
-              onValueChange={val => onUpdateNotifications({ ...notificationSettings, turnEnd: val })}
-            />
-          </View>
-          <View style={styles.switchRow}>
-            <Text style={{ color: theme.text }}>审批请求提醒</Text>
-            <Switch
-              value={notificationSettings.approval}
-              onValueChange={val => onUpdateNotifications({ ...notificationSettings, approval: val })}
-            />
-          </View>
-          <View style={styles.switchRow}>
-            <Text style={{ color: theme.text }}>DSH 提问提醒</Text>
-            <Switch
-              value={notificationSettings.question}
-              onValueChange={val => onUpdateNotifications({ ...notificationSettings, question: val })}
-            />
-          </View>
-          <View style={styles.switchRow}>
-            <Text style={{ color: theme.text }}>后台持续监听（Best Effort）</Text>
-            <Switch
-              value={notificationSettings.backgroundMonitor}
-              onValueChange={val => onUpdateNotifications({ ...notificationSettings, backgroundMonitor: val })}
-            />
-          </View>
-          <Text style={{ color: theme.textMuted, fontSize: 11, padding: 12, lineHeight: 17 }}>
-            说明：Android 首版使用本地通知 + 会话流监听，不依赖第三方推送服务器。受 Android Doze 与厂商后台策略影响，强杀/长时间锁屏后的送达属于尽力而为（best effort），重连后会自动拉取未决事件。
-          </Text>
+          {renderSwitchRow(
+            '恢复上次的对话',
+            '启动应用时直接回到上次打开的会话',
+            preferences.restoreLastChat,
+            val => onUpdatePreferences({ ...preferences, restoreLastChat: val }),
+          )}
+          {renderSwitchRow(
+            '跟随 AI 回复',
+            '流式输出时保持视野停留在最新内容',
+            preferences.followReplies,
+            val => onUpdatePreferences({ ...preferences, followReplies: val }),
+            true,
+          )}
         </View>
 
-        <Text style={[styles.section, { color: theme.textMuted }]}>外观</Text>
+        {/* 4. 通知与权限 */}
+        <Text style={[styles.section, { color: theme.textMuted }]}>通知与权限</Text>
         <View style={[styles.card, { backgroundColor: theme.surface, borderColor: theme.border }]}>
-          <View style={styles.switchRow}>
-            <Text style={{ color: theme.text }}>深色模式</Text>
-            <Switch
-              value={theme.mode === 'dark'}
-              onValueChange={val => onUpdateTheme(val ? 'dark' : 'light')}
-            />
-          </View>
+          <TouchableOpacity
+            style={[styles.row, { borderBottomColor: theme.menuHairline, borderBottomWidth: StyleSheet.hairlineWidth }]}
+            onPress={() => void handleRequestPermission()}
+            activeOpacity={0.65}
+          >
+            <View style={styles.rowTextWrap}>
+              <Text style={[styles.rowTitle, { color: theme.text }]}>允许通知</Text>
+              <Text style={[styles.rowSub, { color: theme.textMuted }]}>用于接收任务完成与审批提醒</Text>
+            </View>
+            <View
+              style={[
+                styles.statusBadge,
+                { backgroundColor: permissionOk ? theme.successSoft : theme.warningSoft },
+              ]}
+            >
+              <Text style={{ color: permissionOk ? theme.success : theme.warning, fontSize: 12, fontWeight: '700' }}>
+                {permissionOk ? '已开启' : '去开启'}
+              </Text>
+            </View>
+          </TouchableOpacity>
+          {renderSwitchRow(
+            '任务完成 / 失败提醒',
+            undefined,
+            notificationSettings.turnEnd,
+            val => onUpdateNotifications({ ...notificationSettings, turnEnd: val }),
+          )}
+          {renderSwitchRow(
+            '需要审批提醒',
+            undefined,
+            notificationSettings.approval,
+            val => onUpdateNotifications({ ...notificationSettings, approval: val }),
+          )}
+          {renderSwitchRow(
+            'DSH 提问提醒',
+            undefined,
+            notificationSettings.question,
+            val => onUpdateNotifications({ ...notificationSettings, question: val }),
+          )}
+          {renderSwitchRow(
+            '后台持续监听',
+            '在系统允许范围内保持事件通道活跃',
+            notificationSettings.backgroundMonitor,
+            val => onUpdateNotifications({ ...notificationSettings, backgroundMonitor: val }),
+            true,
+          )}
         </View>
 
-        {message ? <Text style={{ color: theme.danger, marginTop: 10 }}>{message}</Text> : null}
+        {/* 5. 效率工具 */}
+        <Text style={[styles.section, { color: theme.textMuted }]}>效率工具</Text>
+        <View style={[styles.card, { backgroundColor: theme.surface, borderColor: theme.border }]}>
+          {renderNavRow('Clock', '会话统计', '工作区与会话数量概览', onOpenStats)}
+          {renderNavRow('GlobeRealTimeSearch', '内置浏览器', '快速打开宿主 Web 面板或任意网址', onOpenBrowser, true)}
+        </View>
 
-        <Text style={{ color: theme.textMuted, fontSize: 12, textAlign: 'center', marginTop: 24 }}>
-          DSH Native Client v0.1.0 · com.frog755.dshnative
+        {message ? <Text style={{ color: theme.danger, marginTop: 12, fontSize: 13 }}>{message}</Text> : null}
+
+        <Text style={{ color: theme.textMuted, fontSize: 12, textAlign: 'center', marginTop: 28 }}>
+          DSH Native Client · com.frog755.dshnative
         </Text>
       </ScrollView>
     </View>
@@ -174,12 +421,79 @@ export function SettingsScreen({
 
 const styles = StyleSheet.create({
   container: { flex: 1 },
-  header: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 14, paddingVertical: 12, borderBottomWidth: 1 },
-  headerTitle: { fontSize: 18, fontWeight: '700' },
-  content: { padding: 14, paddingBottom: 40 },
-  section: { fontSize: 12, fontWeight: '600', marginTop: 16, marginBottom: 6, marginLeft: 4 },
-  card: { borderWidth: 1, borderRadius: 12, overflow: 'hidden' },
-  hostRow: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 14, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth },
-  actionRow: { paddingHorizontal: 14, paddingVertical: 12 },
-  switchRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 14, paddingVertical: 10 },
+  header: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 10,
+    minHeight: 50,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  backHit: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  headerTitle: { fontSize: 17.5, fontWeight: '700' },
+  content: { paddingHorizontal: 16, paddingTop: 6, paddingBottom: 42 },
+  section: {
+    fontSize: 12,
+    fontWeight: '600',
+    marginTop: 18,
+    marginBottom: 8,
+    marginLeft: 6,
+  },
+  card: {
+    borderWidth: 1,
+    borderRadius: 16,
+    overflow: 'hidden',
+  },
+  row: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 14,
+    paddingVertical: 13,
+    gap: 12,
+  },
+  iconBox: {
+    width: 32,
+    height: 32,
+    borderRadius: 9,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  rowTextWrap: {
+    flex: 1,
+  },
+  rowTitle: {
+    fontSize: 15,
+    fontWeight: '600',
+  },
+  rowSub: {
+    fontSize: 12,
+    marginTop: 2,
+  },
+  segGroup: {
+    flexDirection: 'row',
+    gap: 5,
+  },
+  segChip: {
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: 9,
+    borderWidth: 1,
+  },
+  statusBadge: {
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 10,
+  },
+  rotatedBox: {
+    padding: 14,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  copyRow: { flexDirection: 'row', gap: 8, marginTop: 10 },
+  miniBtn: { borderRadius: 9, paddingHorizontal: 12, paddingVertical: 7 },
 });

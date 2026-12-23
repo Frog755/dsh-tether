@@ -948,3 +948,46 @@ test('terminal routes enforce availability, ownership, lifecycle, input ordering
   assert.equal(closed.res.status, 200)
   assert.deepEqual(host.calls.terminalCloses, ['term-1'])
 })
+
+test('discovery routes (workspaces, directories, agent-presets, models) and pairUri work safely', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-bridge-dir-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const host = await mount(t, { listenHost: LOOPBACK, listenPort: 0, pairingCode: '00998877' })
+  const code = await host.callLocalPairingCode()
+  assert.equal(code.res.status, 200)
+  assert.equal(typeof code.value.hostUrl, 'string')
+  assert.ok(String(code.value.pairUri).startsWith('dshnative://pair?'))
+
+  const paired = await host.call('pair', { method: 'POST', body: { pairingCode: '00998877', pairingNonce: PAIRING_NONCE, deviceName: 'phone' } })
+  assert.equal(paired.res.status, 201)
+  const token = paired.value.deviceToken
+
+  // Graceful empty responses when optional DSH services aren't mounted
+  const ws = await host.call('workspaces', { token })
+  assert.equal(ws.res.status, 200)
+  assert.equal(ws.value.available, false)
+  assert.deepEqual(ws.value.items, [])
+
+  const presets = await host.call('agent-presets', { token })
+  assert.equal(presets.res.status, 200)
+  assert.equal(presets.value.available, false)
+  assert.deepEqual(presets.value.items, [])
+
+  const models = await host.call('models', { token })
+  assert.equal(models.res.status, 200)
+  assert.equal(models.value.available, false)
+  assert.deepEqual(models.value.providers, [])
+
+  // Directory create + browse fallback via node:fs
+  const created = await host.call('directory/create', { method: 'POST', token, body: { path: dir, name: 'my-proj' } })
+  assert.equal(created.res.status, 201)
+  assert.ok(created.value.path.endsWith('/my-proj'))
+
+  const badCreate = await host.call('directory/create', { method: 'POST', token, body: { path: dir, name: '../escape' } })
+  assert.equal(badCreate.res.status, 400)
+
+  const listed = await host.call(`directories?path=${encodeURIComponent(dir)}`, { token })
+  assert.equal(listed.res.status, 200)
+  assert.equal(listed.value.entries.length, 1)
+  assert.equal(listed.value.entries[0].name, 'my-proj')
+})

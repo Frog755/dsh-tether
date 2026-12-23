@@ -9,7 +9,23 @@ import {
   ingestFollowFrame,
 } from '../src/core/sync.ts';
 import { DEFAULT_NOTIFICATION_SETTINGS, NotificationDeduplicator } from '../src/core/notifications.ts';
-import { BridgeApiError, DshBridgeClient } from '../src/core/client.ts';
+import {
+  BridgeApiError,
+  DshBridgeClient,
+  endpointsFromHostRoutes,
+  mergeDiscoveredEndpoints,
+  moveEndpoint,
+  parsePairingInvite,
+  pickBestEndpoint,
+  pickBestRoute,
+} from '../src/core/client.ts';
+import {
+  ChannelHealthLedger,
+  computeTimebase,
+  getChannelBudgets,
+  shouldRerankChannels,
+} from '../src/core/channelHealth.ts';
+import { computeSessionStats } from '../src/core/sessionStats.ts';
 
 test('SseParser handles chunk splits, CRLF, comments, and multiline data', () => {
   const parser = new SseParser();
@@ -165,11 +181,220 @@ test('DshBridgeClient sends auth header and surfaces structured BridgeApiError',
   });
 
   const sessions = await client.sessions();
-  assert.equal(sessions.items[0].sessionId, 's1');
+  assert.equal(sessions.items?.[0].sessionId, 's1');
   assert.equal((calls[0].init?.headers as Record<string, string>).authorization, 'Bearer tok-123');
 
   await assert.rejects(
     client.sendMessage({ sessionId: 's1', text: '/nope' }),
     error => error instanceof BridgeApiError && error.status === 404 && error.code === 'command-not-found',
   );
+});
+
+test('computeSessionStats aggregates totals, windows, workspaces and 7-day histogram', () => {
+  const now = Date.UTC(2026, 5, 10, 12, 0, 0);
+  const sessions = [
+    { sessionId: 'a', updatedAt: now - 3600_000, running: true },
+    { sessionId: 'b', updatedAt: now - 2 * 86_400_000 },
+    { sessionId: 'c', updatedAt: now - 20 * 86_400_000 },
+    { sessionId: 'd' },
+  ];
+  const workspaces = [
+    { workspaceId: 'w1', path: '/x', title: 'X', sessionIds: ['a', 'b'] },
+    { workspaceId: 'w2', path: '/y', title: '', sessionIds: [] },
+  ];
+  const stats = computeSessionStats(sessions, workspaces, ['c'], now);
+  assert.equal(stats.total, 4);
+  assert.equal(stats.active24h, 1);
+  assert.equal(stats.active7d, 2);
+  assert.equal(stats.running, 1);
+  assert.equal(stats.archived, 1);
+  assert.equal(stats.withWorkspace, 2);
+  assert.equal(stats.perWorkspace[0].workspaceId, 'w1');
+  assert.equal(stats.perWorkspace[0].count, 2);
+  assert.equal(stats.perWorkspace[1].title, '/y');
+  assert.equal(stats.byDay.length, 7);
+  assert.equal(stats.byDay.reduce((sum, d) => sum + d.count, 0), 2);
+});
+
+test('buildDisplayMessages skips plugin-injected context user/message records', () => {
+  const state = createSessionSyncState('dsh-9292', 's-ctx');
+  ingestFollowFrame(state, {
+    type: 'snapshot',
+    cursor: 3,
+    records: [
+      { type: 'event', event: { type: 'user/message', seq: 1, data: { source: { kind: 'plugin', plugin: 'memory' }, text: '<context>injected</context>' } } },
+      { type: 'event', event: { type: 'user/message', seq: 2, data: { source: { kind: 'user' }, text: 'hello' } } },
+      { type: 'event', event: { type: 'user/message', seq: 3, data: { source: { kind: 'plugin', plugin: 'compact' }, text: 'summary' } } },
+    ],
+  });
+  const display = buildDisplayMessages(state);
+  assert.equal(display.length, 2);
+  assert.equal(display[0].role, 'user');
+  assert.equal(display[0].text, 'hello');
+  assert.equal(display[1].role, 'system');
+  assert.equal(display[1].text, '已压缩上下文');
+});
+
+test('parsePairingInvite extracts LAN, EasyTier, GCE relay, and Cloudflare routes and pickBestRoute races properly', () => {
+  const invite = parsePairingInvite(
+    'dshnative://pair?v=1&url=https%3A%2F%2F192.168.110.75%3A39841&code=12345678&id=dsh-9292&lan=https%3A%2F%2F192.168.110.75%3A39841&et=https%3A%2F%2F10.91.91.91%3A39841&relay=https%3A%2F%2Fbridge-9292.frog755.cc.cd&cf=https%3A%2F%2Fdemo.trycloudflare.com',
+  );
+  assert.equal(invite?.routes?.lan, 'https://192.168.110.75:39841');
+  assert.equal(invite?.routes?.easytier, 'https://10.91.91.91:39841');
+  assert.equal(invite?.routes?.relay, 'https://bridge-9292.frog755.cc.cd');
+  assert.equal(invite?.routes?.tunnel, 'https://demo.trycloudflare.com');
+
+  const results = [
+    { kind: 'lan' as const, url: 'https://192.168.110.75:39841', ok: false, latencyMs: 3000 },
+    { kind: 'easytier' as const, url: 'https://10.91.91.91:39841', ok: true, latencyMs: 42 },
+    { kind: 'relay' as const, url: 'https://bridge-9292.frog755.cc.cd', ok: true, latencyMs: 70 },
+    { kind: 'tunnel' as const, url: 'https://demo.trycloudflare.com', ok: true, latencyMs: 120 },
+  ];
+  assert.equal(pickBestRoute(results, 'auto')?.kind, 'easytier');
+  assert.equal(pickBestRoute(results, 'relay')?.kind, 'relay');
+  assert.equal(pickBestRoute(results, 'tunnel')?.kind, 'tunnel');
+});
+
+test('dynamic endpoints support custom priority failover, lowest-latency auto mode, and merge', () => {
+  const initial = endpointsFromHostRoutes({
+    lan: 'https://192.168.110.75:39841',
+    easytier: 'https://10.91.91.91:39841',
+    relay: 'https://bridge-9292.frog755.cc.cd',
+  });
+  assert.equal(initial.length, 3);
+
+  const custom = [
+    { ...initial[0], enabled: false, source: 'manual' as const },
+    { ...initial[1], label: '公司组网', source: 'manual' as const },
+    { ...initial[2], label: 'GCE 美国节点', source: 'manual' as const },
+    { id: 'ep-tokyo', label: '东京备用', url: 'https://tokyo.example.com', enabled: true, source: 'manual' as const },
+  ];
+
+  const reordered = moveEndpoint(custom, 3, 'top');
+  assert.equal(reordered[0].id, 'ep-tokyo');
+
+  const results = [
+    { endpointId: custom[0].id, url: custom[0].url, ok: true, latencyMs: 5 },
+    { endpointId: custom[1].id, url: custom[1].url, ok: true, latencyMs: 40 },
+    { endpointId: custom[2].id, url: custom[2].url, ok: true, latencyMs: 180 },
+    { endpointId: 'ep-tokyo', url: 'https://tokyo.example.com', ok: false, latencyMs: 3000 },
+  ];
+
+  // Manual mode skips unreachable #1 (Tokyo) and disabled LAN, picks #2 (公司组网)
+  assert.equal(pickBestEndpoint(reordered, results, 'manual')?.url, 'https://10.91.91.91:39841');
+
+  // Auto mode skips disabled LAN and picks lowest latency enabled reachable endpoint
+  assert.equal(pickBestEndpoint(reordered, results, 'auto')?.url, 'https://10.91.91.91:39841');
+
+  // If GCE is faster by >15ms, auto switches to GCE while manual stays on higher priority
+  const fasterGce = [
+    { endpointId: custom[1].id, url: custom[1].url, ok: true, latencyMs: 120 },
+    { endpointId: custom[2].id, url: custom[2].url, ok: true, latencyMs: 70 },
+  ];
+  assert.equal(pickBestEndpoint(reordered, fasterGce, 'auto', custom[1].url)?.url, 'https://bridge-9292.frog755.cc.cd');
+  assert.equal(pickBestEndpoint(reordered, fasterGce, 'manual', custom[1].url)?.url, 'https://10.91.91.91:39841');
+
+  // Hysteresis keeps current endpoint when latency delta <= 15ms
+  const closeLatency = [
+    { endpointId: custom[1].id, url: custom[1].url, ok: true, latencyMs: 80 },
+    { endpointId: custom[2].id, url: custom[2].url, ok: true, latencyMs: 70 },
+  ];
+  assert.equal(pickBestEndpoint(reordered, closeLatency, 'auto', custom[1].url)?.url, 'https://10.91.91.91:39841');
+
+  // Merging discovered routes preserves custom labels, order, and enabled state
+  const merged = mergeDiscoveredEndpoints(reordered, [
+    { id: 'new-1', label: '服务器中转', url: 'https://bridge-9292.frog755.cc.cd', enabled: true, source: 'auto' },
+    { id: 'new-2', label: '公网隧道', url: 'https://abc.trycloudflare.com', enabled: true, source: 'auto' },
+  ]);
+  assert.equal(merged.changed, true);
+  assert.equal(merged.endpoints.find(e => e.url === 'https://bridge-9292.frog755.cc.cd')?.label, 'GCE 美国节点');
+  assert.equal(merged.endpoints.find(e => e.url === 'https://192.168.110.75:39841')?.enabled, false);
+
+  // Legacy auto labels (without source: 'manual') are cleanly normalized to category names
+  const upgraded = mergeDiscoveredEndpoints(
+    [
+      { id: 'old-et', label: 'EasyTier', url: 'https://10.91.91.91:39841', enabled: true, source: 'auto' },
+      { id: 'old-gce', label: 'GCE 中转', url: 'https://bridge-9292.frog755.cc.cd', enabled: true, source: 'auto' },
+    ],
+    [
+      { id: 'auto-et', label: '虚拟组网', url: 'https://10.91.91.91:39841', enabled: true, source: 'auto' },
+      { id: 'auto-gce', label: '服务器中转', url: 'https://bridge-9292.frog755.cc.cd', enabled: true, source: 'auto' },
+    ],
+  );
+  assert.equal(upgraded.endpoints.find(e => e.id === 'old-et')?.label, '虚拟组网');
+  assert.equal(upgraded.endpoints.find(e => e.id === 'old-gce')?.label, '服务器中转');
+
+  // Rotating auto quick tunnel replaces previous auto quick tunnel in place
+  const rotated = mergeDiscoveredEndpoints(merged.endpoints, [
+    { id: 'new-3', label: '公网隧道', url: 'https://xyz.trycloudflare.com', enabled: true, source: 'auto' },
+  ]);
+  assert.equal(rotated.changed, true);
+  assert.equal(rotated.endpoints.filter(e => e.url.includes('trycloudflare.com')).length, 1);
+  assert.equal(rotated.endpoints.find(e => e.url.includes('trycloudflare.com'))?.url, 'https://xyz.trycloudflare.com');
+});
+
+test('ChannelHealthLedger enforces backoff thresholds, resume grace, adaptive timebase budgets, and rerank intervals', () => {
+  assert.equal(computeTimebase([]), 80);
+  assert.equal(computeTimebase([40, 60, 50, 1000]), 55);
+  assert.equal(computeTimebase([1, 1]), 2);
+  assert.equal(computeTimebase([9000, 8000]), 3000);
+
+  const budgets = getChannelBudgets(100, 100, 'good');
+  assert.equal(budgets.probeMs, 2500);
+  assert.equal(budgets.requestMs, 10_000);
+  assert.equal(budgets.writeGraceMs, 19_000);
+  assert.equal(budgets.sseSilentMs, 35_000);
+
+  const ledger = new ChannelHealthLedger();
+  const t0 = 1_000_000;
+
+  // Tunnel suspends on 1st failure; relay suspends on 2nd failure
+  const tunFail = ledger.noteFailure('https://demo.trycloudflare.com', { kind: 'tunnel', isActive: false, now: t0 });
+  assert.equal(tunFail.suspended, true);
+  assert.equal(ledger.isSuspended('https://demo.trycloudflare.com', t0 + 1000), true);
+
+  const relayFail1 = ledger.noteFailure('https://bridge.example.com', { kind: 'relay', isActive: true, now: t0 });
+  assert.equal(relayFail1.suspended, false);
+  assert.equal(relayFail1.shouldRerace, false);
+  const relayFail2 = ledger.noteFailure('https://bridge.example.com', { kind: 'relay', isActive: true, now: t0 + 1000 });
+  assert.equal(relayFail2.suspended, true);
+  assert.equal(relayFail2.shouldRerace, true);
+
+  // Success clears failures & arms 8s resume grace so a single blip does not re-suspend immediately
+  ledger.noteSuccess('https://bridge.example.com', 90, true, t0 + 2000);
+  assert.equal(ledger.isSuspended('https://bridge.example.com', t0 + 2000), false);
+  const blip = ledger.noteFailure('https://bridge.example.com', { kind: 'tunnel', isActive: false, now: t0 + 3000 });
+  assert.equal(blip.suspended, false);
+
+  // Rerank interval respects LAN (180s) vs WAN (20s) and stress multipliers (1/3/9)
+  assert.equal(shouldRerankChannels({ endpointCount: 2, onLan: false, stress: 'good', lastRankAt: t0, now: t0 + 19_000 }), false);
+  assert.equal(shouldRerankChannels({ endpointCount: 2, onLan: false, stress: 'good', lastRankAt: t0, now: t0 + 21_000 }), true);
+  assert.equal(shouldRerankChannels({ endpointCount: 2, onLan: false, stress: 'shaky', lastRankAt: t0, now: t0 + 50_000 }), false);
+  assert.equal(shouldRerankChannels({ endpointCount: 2, onLan: true, stress: 'good', lastRankAt: t0, now: t0 + 120_000 }), false);
+  assert.equal(shouldRerankChannels({ endpointCount: 2, onLan: true, stress: 'good', lastRankAt: t0, now: t0 + 185_000 }), true);
+});
+
+test('buildDisplayMessages collapses consecutive thinking, tool calls, and results into one trace pill', () => {
+  const state = createSessionSyncState('dsh-9292', 's-trace');
+  ingestFollowFrame(state, {
+    type: 'snapshot',
+    cursor: 5,
+    records: [
+      { type: 'event', event: { type: 'user/message', seq: 1, data: { source: { kind: 'user' }, text: '查一下日志' } } },
+      { type: 'event', event: { type: 'assistant/message', seq: 2, data: { thinking: '先看看文件', content: [{ type: 'tool-call', id: 'c1', name: 'bash' }] } } },
+      { type: 'event', event: { type: 'tool/call', seq: 3, data: { callId: 'c1', name: 'bash', arguments: { cmd: 'ls' } } } },
+      { type: 'event', event: { type: 'tool/result', seq: 4, data: { callId: 'c1', name: 'bash', text: 'ok' } } },
+      { type: 'event', event: { type: 'assistant/message', seq: 5, data: { text: '已经查完，一切正常。' } } },
+    ],
+  });
+  const display = buildDisplayMessages(state);
+  assert.equal(display.length, 3);
+  assert.equal(display[0].role, 'user');
+  assert.equal(display[1].role, 'trace');
+  assert.equal(display[1].traceToolCount, 1);
+  assert.equal(display[1].traceHasThinking, true);
+  assert.ok(display[1].text.includes('已思考'));
+  assert.ok(display[1].text.includes('调用 1 次工具'));
+  assert.equal(display[2].role, 'assistant');
+  assert.equal(display[2].text, '已经查完，一切正常。');
 });

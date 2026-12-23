@@ -1,173 +1,889 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ActivityIndicator,
+  Animated,
+  AppState,
+  BackHandler,
+  Easing,
   FlatList,
+  Image,
+  InteractionManager,
   KeyboardAvoidingView,
+  PanResponder,
   Platform,
+  Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import * as Clipboard from 'expo-clipboard';
+import * as ImagePicker from 'expo-image-picker';
+import * as DocumentPicker from 'expo-document-picker';
+import { DshIcon } from '../components/DshIcon.tsx';
 import type { DshBridgeClient } from '../core/client.ts';
 import {
   backfillFromCut,
   buildDisplayMessages,
   createSessionSyncState,
   filterSlashCommands,
+  getSessionPreset,
+  getSessionTitle,
   ingestFollowFrame,
+  pathBasename,
+  prependOlderPage,
 } from '../core/sync.ts';
 import { NotificationDeduplicator } from '../core/notifications.ts';
+import { FONT_SCALE_PX } from '../core/storage.ts';
 import type {
+  AgentPresetInfo,
+  AppPreferences,
   ChatDisplayMessage,
   CommandEntry,
   HostProfile,
+  ImageAttachment,
+  ModelSelection,
   NotificationSettings,
   PendingInteraction,
+  ProviderModels,
   QuestionAnswerEntry,
   SessionSummary,
+  SkillEntry,
 } from '../core/types.ts';
 import type { AppTheme } from '../theme.ts';
-import { generateUuid } from '../services/secureStore.ts';
+import { generateUuid, loadDrafts, saveDraft } from '../services/secureStore.ts';
 import { presentLocalNotification } from '../services/notifications.ts';
+import { MessageRow } from '../components/MessageRow.tsx';
+import { CommandPanel } from '../components/CommandPanel.tsx';
+import { ModelPickerModal, formatEffortLabel, getEffortColor } from '../components/ModelPickerModal.tsx';
+import { ActionSheetModal, TextPromptModal, type SheetAction } from '../components/ActionSheet.tsx';
+import { AnchoredMenu, type OverlayHandle } from '../components/AnchoredMenu.tsx';
+import { DRAWER_WIDTH, DrawerModal, type DrawerCacheData } from '../components/DrawerModal.tsx';
+
+// Module-level in-memory message cache for 0ms instant session switching.
+const SESSION_MESSAGES_CACHE = new Map<string, ChatDisplayMessage[]>();
 
 interface Props {
   theme: AppTheme;
   profile: HostProfile;
   session: SessionSummary;
+  initialModel?: ModelSelection;
   client: DshBridgeClient;
   notificationSettings: NotificationSettings;
+  preferences: AppPreferences;
+  bookmarkCount: number;
+  drawerCache: DrawerCacheData;
+  profiles?: HostProfile[];
+  drawerCaches?: Record<string, DrawerCacheData>;
+  cachedProviders: ProviderModels[];
+  cachedDefaultModel: ModelSelection | null;
+  onRefreshDrawer: () => Promise<void>;
+  onRefreshHostDrawer?: (instanceId: string) => Promise<void>;
+  onOpenHostSession?: (instanceId: string, session: SessionSummary) => void;
+  onQuickNewChatOnHost?: (instanceId: string, cwd?: string, workspaceId?: string) => Promise<void>;
+  onQuickNewChat: (cwd?: string, workspaceId?: string) => Promise<void>;
+  onMaterializeDraft?: (created: SessionSummary) => void;
+  onToggleTheme: () => void;
   onBack: () => void;
   onOpenTerminal: () => void;
+  onOpenGit: () => void;
+  onOpenFiles: () => void;
+  onOpenBookmarks: () => void;
+  onOpenSettings: () => void;
+  onBookmarkMessage: (sessionTitle: string, text: string) => void;
+  onOpenSession?: (session: SessionSummary) => void;
 }
 
 export function ChatScreen({
   theme,
   profile,
-  session,
+  session: initialSession,
+  initialModel,
   client,
   notificationSettings,
+  preferences,
+  bookmarkCount,
+  drawerCache,
+  profiles,
+  drawerCaches,
+  cachedProviders,
+  cachedDefaultModel,
+  onRefreshDrawer,
+  onRefreshHostDrawer,
+  onOpenHostSession,
+  onQuickNewChatOnHost,
+  onQuickNewChat,
+  onMaterializeDraft,
+  onToggleTheme,
   onBack,
   onOpenTerminal,
+  onOpenGit,
+  onOpenFiles,
+  onOpenBookmarks,
+  onOpenSettings,
+  onBookmarkMessage,
+  onOpenSession,
 }: Props) {
-  const [messages, setMessages] = useState<ChatDisplayMessage[]>([]);
+  const insets = useSafeAreaInsets();
+  const [session, setSession] = useState<SessionSummary>(initialSession);
+  const initialDraftKey = `${profile.instanceId}:${initialSession.sessionId}`;
+  const [messages, setMessages] = useState<ChatDisplayMessage[]>(
+    () => SESSION_MESSAGES_CACHE.get(initialDraftKey) ?? [],
+  );
+  const [hasMoreHistory, setHasMoreHistory] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
   const [commands, setCommands] = useState<CommandEntry[]>([]);
+  const [skills, setSkills] = useState<SkillEntry[]>([]);
+  const [agentPresets, setAgentPresets] = useState<AgentPresetInfo[]>([]);
+  const [selectedPresetId, setSelectedPresetId] = useState<string | undefined>(initialSession.agentPreset);
+  const [originalImage, setOriginalImage] = useState(false);
+  const [attachments, setAttachments] = useState<ImageAttachment[]>([]);
+  const [uploadingFile, setUploadingFile] = useState(false);
   const [interactions, setInteractions] = useState<PendingInteraction[]>([]);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
-  const [statusText, setStatusText] = useState('连接中...');
+  const [connState, setConnState] = useState<'connecting' | 'live' | 'reconnecting'>('connecting');
+  const [statusNote, setStatusNote] = useState('连接中...');
   const [error, setError] = useState('');
+  const [toast, setToast] = useState('');
   const [expandedThinking, setExpandedThinking] = useState<Record<string, boolean>>({});
+  const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
+  const [selectedAnswers, setSelectedAnswers] = useState<Record<string, Record<string, string[]>>>({});
   const [customAnswers, setCustomAnswers] = useState<Record<string, string>>({});
+  const [reconnectTick, setReconnectTick] = useState(0);
 
-  const syncRef = useRef(createSessionSyncState(profile.instanceId, session.sessionId));
+  const [providers, setProviders] = useState<ProviderModels[]>(cachedProviders);
+  const [defaultModel, setDefaultModel] = useState<ModelSelection | null>(cachedDefaultModel);
+  const [activeModel, setActiveModel] = useState<ModelSelection | null>(initialModel ?? null);
+  const modelRef = useRef<OverlayHandle>(null);
+  const menuRef = useRef<OverlayHandle>(null);
+  const cmdRef = useRef<OverlayHandle>(null);
+  const modelOpenRef = useRef(false);
+  const menuOpenRef = useRef(false);
+  const cmdOpenRef = useRef(false);
+
+  const onModelVisibilityChange = useCallback((open: boolean) => {
+    modelOpenRef.current = open;
+  }, []);
+  const onMenuVisibilityChange = useCallback((open: boolean) => {
+    menuOpenRef.current = open;
+  }, []);
+  const onCmdVisibilityChange = useCallback((open: boolean) => {
+    cmdOpenRef.current = open;
+  }, []);
+
+  const openModelPicker = useCallback(() => {
+    menuRef.current?.close();
+    cmdRef.current?.close();
+    modelRef.current?.open();
+  }, []);
+  const toggleMenu = useCallback(() => {
+    cmdRef.current?.close();
+    modelRef.current?.close();
+    menuRef.current?.toggle();
+  }, []);
+  const toggleCommandPanel = useCallback(() => {
+    menuRef.current?.close();
+    modelRef.current?.close();
+    cmdRef.current?.toggle();
+  }, []);
+  const [showRename, setShowRename] = useState(false);
+  const [showDrawer, setShowDrawer] = useState(false);
+  const drawerProgress = useRef(new Animated.Value(0)).current;
+  const animateDrawer = useCallback(
+    (target: 0 | 1, velocity?: number) => {
+      if (target === 1) {
+        setShowDrawer(true);
+        void onRefreshDrawer();
+      }
+      Animated.spring(drawerProgress, {
+        toValue: target,
+        tension: 74,
+        friction: 13,
+        ...(velocity !== undefined ? { velocity } : {}),
+        useNativeDriver: true,
+      }).start(({ finished }) => {
+        if (finished && target === 0) setShowDrawer(false);
+      });
+    },
+    [drawerProgress, onRefreshDrawer],
+  );
+  const openDrawer = useCallback(() => animateDrawer(1), [animateDrawer]);
+  const closeDrawer = useCallback(() => animateDrawer(0), [animateDrawer]);
+
+  const [showSearch, setShowSearch] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [bubbleMenuText, setBubbleMenuText] = useState<string | null>(null);
+
+  // Android hardware back in ChatScreen opens the session list drawer when no modal/drawer is open.
+  useEffect(() => {
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (
+        showDrawer ||
+        menuOpenRef.current ||
+        modelOpenRef.current ||
+        cmdOpenRef.current ||
+        showRename ||
+        Boolean(bubbleMenuText)
+      ) {
+        return false;
+      }
+      openDrawer();
+      return true;
+    });
+    return () => sub.remove();
+  }, [bubbleMenuText, openDrawer, showDrawer, showRename]);
+
+  // Full-screen left-to-right swipe opens the Drawer smoothly (without interfering with vertical FlatList scroll).
+  const fullSwipeResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onMoveShouldSetPanResponder: (_evt, g) =>
+          !showDrawer &&
+          !menuOpenRef.current &&
+          !modelOpenRef.current &&
+          !cmdOpenRef.current &&
+          g.dx > 18 &&
+          Math.abs(g.dx) > Math.abs(g.dy) * 1.8,
+        onPanResponderGrant: () => {
+          setShowDrawer(true);
+          void onRefreshDrawer();
+        },
+        onPanResponderMove: (_evt, g) => {
+          const next = Math.max(0, Math.min(1, g.dx / DRAWER_WIDTH));
+          drawerProgress.setValue(next);
+        },
+        onPanResponderRelease: (_evt, g) => {
+          if (g.dx > DRAWER_WIDTH * 0.22 || g.vx > 0.35) {
+            animateDrawer(1, g.vx);
+          } else {
+            animateDrawer(0, g.vx);
+          }
+        },
+        onPanResponderTerminate: () => animateDrawer(0),
+      }),
+    [animateDrawer, drawerProgress, onRefreshDrawer, showDrawer],
+  );
+  const fontSize = FONT_SCALE_PX[preferences.fontScale] ?? 15;
+  const draftKey = `${profile.instanceId}:${session.sessionId}`;
+
+  useEffect(() => {
+    let active = true;
+    void loadDrafts().then(drafts => {
+      if (active) setInput(drafts[draftKey] || '');
+    });
+    return () => {
+      active = false;
+    };
+  }, [draftKey]);
+
+  const handleInputChange = useCallback(
+    (val: string) => {
+      setInput(val);
+      void saveDraft(draftKey, val).catch(() => {});
+    },
+    [draftKey],
+  );
+
+  const syncRef = useRef(createSessionSyncState(profile.instanceId, initialSession.sessionId));
   const dedupRef = useRef(new NotificationDeduplicator(5_000));
   const listRef = useRef<FlatList<ChatDisplayMessage>>(null);
+  const lastFrameAtRef = useRef<number>(Date.now());
+  // Keep newly sent optimistic user messages sticky across SSE flushes until the real user/message arrives.
+  const pendingOptimisticRef = useRef<Array<{ id: string; text: string; timestamp: number }>>([]);
+
+  // Foreground resume: immediately verify/reconnect SSE if app was backgrounded or idle >12s.
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', nextState => {
+      if (nextState === 'active') {
+        void onRefreshDrawer();
+        if (Date.now() - lastFrameAtRef.current > 12_000) {
+          setReconnectTick(t => t + 1);
+        }
+      }
+    });
+    return () => sub.remove();
+  }, [onRefreshDrawer]);
+
+  useEffect(() => {
+    setSession(initialSession);
+    if (initialSession.isDraft) {
+      setSelectedPresetId(initialSession.agentPreset);
+    }
+  }, [initialSession]);
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast(prev => (prev === msg ? '' : prev)), 2000);
+  }, []);
+
+  const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const flushUi = useCallback(() => {
-    setMessages(buildDisplayMessages(syncRef.current));
-  }, []);
+    if (flushTimerRef.current) {
+      clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = null;
+    }
+    const base = buildDisplayMessages(syncRef.current);
+    // Drop any pending optimistic messages once the real user/message with matching text arrives.
+    if (pendingOptimisticRef.current.length > 0) {
+      const recentUserTexts = new Set(
+        base
+          .slice(-12)
+          .filter(m => m.role === 'user')
+          .map(m => m.text.trim()),
+      );
+      pendingOptimisticRef.current = pendingOptimisticRef.current.filter(
+        opt => !recentUserTexts.has(opt.text.trim()),
+      );
+    }
+    const merged: ChatDisplayMessage[] =
+      pendingOptimisticRef.current.length > 0
+        ? [
+            ...base,
+            ...pendingOptimisticRef.current.map(opt => ({
+              id: opt.id,
+              role: 'user' as const,
+              text: opt.text,
+              timestamp: opt.timestamp,
+            })),
+          ]
+        : base;
+    if (!session.isDraft) {
+      SESSION_MESSAGES_CACHE.set(draftKey, merged);
+    }
+    setMessages(merged);
+    setHasMoreHistory(syncRef.current.hasMoreHistory);
+  }, [draftKey, session.isDraft]);
+
+  const scheduleFlushUi = useCallback(() => {
+    if (flushTimerRef.current) return;
+    flushTimerRef.current = setTimeout(() => {
+      flushTimerRef.current = null;
+      flushUi();
+    }, 50);
+  }, [flushUi]);
 
   useEffect(() => {
     syncRef.current = createSessionSyncState(profile.instanceId, session.sessionId);
+    if (session.isDraft) {
+      pendingOptimisticRef.current = [];
+      setMessages([]);
+      setHasMoreHistory(false);
+      setInteractions([]);
+      setConnState('live');
+      setStatusNote('新对话草稿');
+      let cancelled = false;
+      void client
+        .agentPresets()
+        .then(res => {
+          if (cancelled) return;
+          const items = (res.items || []).filter(p => !p.broken);
+          setAgentPresets(items);
+          setSelectedPresetId(prev => prev ?? res.defaultId ?? items.find(p => p.isDefault)?.id ?? items[0]?.id);
+        })
+        .catch(() => {});
+      void client
+        .models()
+        .then(res => {
+          if (!cancelled) {
+            setProviders(res.providers || []);
+            setDefaultModel(res.defaultSelection || null);
+          }
+        })
+        .catch(() => {});
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const cached = SESSION_MESSAGES_CACHE.get(draftKey) ?? [];
+    if (pendingOptimisticRef.current.length > 0 && cached.length === 0) {
+      setMessages(
+        pendingOptimisticRef.current.map(opt => ({
+          id: opt.id,
+          role: 'user' as const,
+          text: opt.text,
+          timestamp: opt.timestamp,
+        })),
+      );
+    } else {
+      pendingOptimisticRef.current = [];
+      setMessages(cached);
+    }
+    setHasMoreHistory(false);
     let cancelled = false;
     let attempt = 0;
+    let sseLive = false;
     let activeAbort: AbortController | null = null;
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
+    let fallbackPollTimer: ReturnType<typeof setInterval> | null = null;
+    let fallbackInFlight = false;
 
-    const loadCommands = async () => {
+    // Fast HTTP history/reply sync: loads old sessions immediately AND acts as a seamless
+    // fallback whenever SSE is buffering or reconnecting on cellular/VPN/HTTP2 proxies.
+    const syncViaHttp = async () => {
+      if (cancelled || fallbackInFlight) return;
+      fallbackInFlight = true;
       try {
-        const res = await client.commands(session.sessionId);
-        if (!cancelled) setCommands(res.items || []);
-      } catch {
-        // Commands catalog is helpful but non-fatal on initial open.
-      }
-    };
-    void loadCommands();
-
-    const pollInteractions = async () => {
-      try {
-        const res = await client.interactions(session.sessionId);
-        if (!cancelled) setInteractions(res.items || []);
-      } catch {
-        // Keep current cards until next successful poll.
-      }
-    };
-    const pollTimer = setInterval(() => void pollInteractions(), 2000);
-    void pollInteractions();
-
-    const runFollow = async () => {
-      while (!cancelled) {
-        activeAbort = new AbortController();
-        setStatusText(attempt === 0 ? '连接中...' : `重连中 (#${attempt})...`);
-        try {
-          await client.followSession(
-            { sessionId: session.sessionId, maxMessages: 50, signal: activeAbort.signal },
-            frame => {
-              const info = ingestFollowFrame(syncRef.current, frame);
-              if (info.needsBackfill) {
-                void backfillFromCut(
-                  syncRef.current,
-                  params => client.messages({ sessionId: session.sessionId, ...params }),
-                  { throughSeq: info.throughSeq, afterSeq: info.afterSeq },
-                )
-                  .then(() => {
-                    if (!cancelled) flushUi();
-                  })
-                  .catch(() => {});
-              } else {
-                flushUi();
-                if (frame.type === 'event' && frame.event) {
-                  const note = dedupRef.current.evaluate(
-                    profile.instanceId,
-                    session.sessionId,
-                    { type: 'event', event: frame.event },
-                    notificationSettings,
-                  );
-                  if (note) void presentLocalNotification(note).catch(() => {});
-                }
-              }
-              setStatusText('已同步');
-            },
-          );
-          attempt = 0;
-        } catch {
-          if (cancelled) break;
-          attempt++;
-          setStatusText('已断开，等待重连...');
-          const delayMs = Math.min(15_000, 1000 * 2 ** Math.min(attempt, 4));
-          await new Promise(resolve => setTimeout(resolve, delayMs));
+        const page = await client.messages({ sessionId: session.sessionId, maxMessages: 50 });
+        if (cancelled || !Array.isArray(page.records)) return;
+        let insertedAny = false;
+        for (const rec of page.records) {
+          const info = ingestFollowFrame(syncRef.current, { type: 'event', event: rec.event });
+          if (info.inserted) insertedAny = true;
         }
+        if (typeof page.hasMore === 'boolean') syncRef.current.hasMoreHistory = page.hasMore;
+        if (insertedAny) {
+          flushUi();
+        }
+        // Only mark live if SSE isn't already running; if SSE is down, HTTP sync keeps chat usable.
+        if (!cancelled && page.records.length > 0 && !sseLive) {
+          setError('');
+          setStatusNote('同步中...');
+        }
+      } catch {
+        // Keep current messages; SSE or next fallback poll will retry.
+      } finally {
+        fallbackInFlight = false;
       }
     };
-    void runFollow();
+    void syncViaHttp();
+    fallbackPollTimer = setInterval(() => {
+      if (!sseLive) void syncViaHttp();
+    }, 2_500);
+
+    const interactionHandle = InteractionManager.runAfterInteractions(() => {
+      if (cancelled) return;
+
+      void client
+        .commands(session.sessionId)
+        .then(res => {
+          if (!cancelled) {
+            setCommands(res.items || []);
+            if (Array.isArray(res.skills)) setSkills(res.skills);
+          }
+        })
+        .catch(() => {});
+
+      void client
+        .models()
+        .then(res => {
+          if (!cancelled) {
+            setProviders(res.providers || []);
+            setDefaultModel(res.defaultSelection || null);
+          }
+        })
+        .catch(() => {});
+
+      const pollInteractions = async () => {
+        try {
+          const res = await client.interactions(session.sessionId);
+          if (!cancelled) setInteractions(res.items || []);
+        } catch {
+          // Keep current cards until next poll.
+        }
+      };
+      pollTimer = setInterval(() => void pollInteractions(), 2000);
+      void pollInteractions();
+
+      const runFollow = async () => {
+        while (!cancelled) {
+          activeAbort = new AbortController();
+          setConnState(attempt === 0 ? 'connecting' : 'reconnecting');
+          setStatusNote(attempt === 0 ? '连接中...' : `重连中 (#${attempt})`);
+          try {
+            await client.followSession(
+              { sessionId: session.sessionId, maxMessages: 50, signal: activeAbort.signal },
+              frame => {
+                lastFrameAtRef.current = Date.now();
+                if ((frame as { type?: string }).type === 'session/heartbeat') {
+                  sseLive = true;
+                  setConnState('live');
+                  setStatusNote('实时同步');
+                  setError('');
+                  attempt = 0;
+                  return;
+                }
+                const info = ingestFollowFrame(syncRef.current, frame);
+                if (info.needsBackfill) {
+                  void backfillFromCut(
+                    syncRef.current,
+                    params => client.messages({ sessionId: session.sessionId, ...params }),
+                    { throughSeq: info.throughSeq, afterSeq: info.afterSeq },
+                  )
+                    .then(() => {
+                      if (!cancelled) flushUi();
+                    })
+                    .catch(() => {});
+                } else {
+                  if (frame.type === 'assistant-stream') {
+                    scheduleFlushUi();
+                  } else {
+                    flushUi();
+                  }
+                  if (frame.type === 'event' && frame.event) {
+                    const note = dedupRef.current.evaluate(
+                      profile.instanceId,
+                      session.sessionId,
+                      { type: 'event', event: frame.event },
+                      notificationSettings,
+                      Date.now(),
+                      getSessionTitle(session),
+                    );
+                    if (note) void presentLocalNotification(note).catch(() => {});
+                  }
+                }
+                sseLive = true;
+                setConnState('live');
+                setStatusNote('实时同步');
+                setError('');
+                attempt = 0;
+              },
+            );
+            if (!cancelled) {
+              sseLive = false;
+              attempt++;
+              setConnState('reconnecting');
+              setStatusNote('流已断开，重连中...');
+              await new Promise(resolve => setTimeout(resolve, Math.min(8_000, 800 * attempt)));
+            }
+          } catch (err) {
+            if (cancelled) break;
+            sseLive = false;
+            attempt++;
+            setConnState('reconnecting');
+            const msg = err instanceof Error ? err.message : '连接断开';
+            setStatusNote(attempt <= 2 ? '重连中...' : `已断开 · 点此重连`);
+            if (attempt >= 3) setError(msg);
+            const delayMs = Math.min(15_000, 1000 * 2 ** Math.min(attempt, 4));
+            await new Promise(resolve => setTimeout(resolve, delayMs));
+          }
+        }
+      };
+      void runFollow();
+    });
 
     return () => {
       cancelled = true;
-      clearInterval(pollTimer);
+      interactionHandle.cancel();
+      if (pollTimer) clearInterval(pollTimer);
+      if (fallbackPollTimer) clearInterval(fallbackPollTimer);
       activeAbort?.abort();
     };
-  }, [client, flushUi, notificationSettings, profile.instanceId, session.sessionId]);
+  }, [client, draftKey, flushUi, notificationSettings, profile.instanceId, reconnectTick, scheduleFlushUi, session.isDraft, session.sessionId]);
 
-  const slashSuggestions = useMemo(() => filterSlashCommands(commands, input), [commands, input]);
-
-  const handleSend = async (overrideMode?: 'queue' | 'steer') => {
-    const text = input.trim();
-    if (!text || sending) return;
-    setSending(true);
-    setError('');
+  const handleLoadOlder = async () => {
+    if (loadingOlder || !hasMoreHistory) return;
+    setLoadingOlder(true);
     try {
-      const res = await client.sendMessage({
-        sessionId: session.sessionId,
-        text,
-        mode: overrideMode ?? 'queue',
-        requestId: generateUuid(),
-        clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      await prependOlderPage(
+        syncRef.current,
+        params => client.messages({ sessionId: session.sessionId, ...params }),
+        40,
+      );
+      flushUi();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '加载历史失败');
+    } finally {
+      setLoadingOlder(false);
+    }
+  };
+
+  const allSlashEntries = useMemo(() => {
+    const cmdEntries: Array<CommandEntry & { kind: 'command' | 'skill' }> = commands.map(c => ({
+      ...c,
+      kind: 'command',
+    }));
+    const seen = new Set(cmdEntries.map(c => c.name.toLowerCase()));
+    for (const s of skills) {
+      if (seen.has(s.name.toLowerCase())) continue;
+      seen.add(s.name.toLowerCase());
+      cmdEntries.push({
+        definitionId: `skill:${s.name}`,
+        name: s.name,
+        description: s.description || s.whenToUse,
+        kind: 'skill',
       });
-      setInput('');
-      if (res.kind === 'command') {
-        setStatusText(`命令已执行 (${res.commandId || 'ok'})`);
+    }
+    return cmdEntries;
+  }, [commands, skills]);
+
+  const slashSuggestions = useMemo(
+    () => filterSlashCommands(allSlashEntries, input) as Array<CommandEntry & { kind?: 'command' | 'skill' }>,
+    [allSlashEntries, input],
+  );
+
+  const activeModelLabel = useMemo(() => {
+    const target = activeModel ?? defaultModel;
+    if (!target) return '模型';
+    for (const p of providers) {
+      const m = p.models.find(item => item.provider === target.provider && item.id === target.model);
+      if (m) return m.name;
+    }
+    return target.model;
+  }, [activeModel, defaultModel, providers]);
+
+  const handleSelectModel = async (next: ModelSelection | null) => {
+    const target = next ?? defaultModel;
+    if (!target) {
+      setActiveModel(null);
+      showToast('已恢复默认模型');
+      return;
+    }
+    try {
+      const res = await client.selectModel({ sessionId: session.sessionId, ...target });
+      const merged: ModelSelection = {
+        ...res.selected,
+        ...(target.reasoningEffort ? { reasoningEffort: target.reasoningEffort } : {}),
+      };
+      setActiveModel(merged);
+      const eff = formatEffortLabel(merged.reasoningEffort);
+      showToast(`已切换：${merged.model}${eff ? ` · ${eff}` : ''}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '切换模型失败');
+    }
+  };
+
+  const handleRename = async (title: string) => {
+    setShowRename(false);
+    try {
+      await client.renameSession({ sessionId: session.sessionId, title });
+      setSession(prev => ({ ...prev, title }));
+      showToast('已重命名');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '重命名失败');
+    }
+  };
+
+  const handleFork = useCallback(async () => {
+    try {
+      const forked = await client.forkSession({ sessionId: session.sessionId });
+      showToast('已创建分支');
+      if (onOpenSession) {
+        onOpenSession({ sessionId: forked.sessionId, cwd: session.cwd, running: false });
       }
     } catch (err) {
+      setError(err instanceof Error ? err.message : '创建分支失败');
+    }
+  }, [client, onOpenSession, session.cwd, session.sessionId, showToast]);
+
+  const handleCopyText = useCallback(
+    (text: string, label: string) => {
+      void Clipboard.setStringAsync(text);
+      showToast(label);
+    },
+    [showToast],
+  );
+
+  const handleBookmarkText = useCallback(
+    (text: string) => {
+      onBookmarkMessage(getSessionTitle(session), text);
+      showToast('已收藏');
+    },
+    [onBookmarkMessage, session, showToast],
+  );
+
+  const handleToggleThinking = useCallback((id: string) => {
+    setExpandedThinking(prev => ({ ...prev, [id]: !prev[id] }));
+  }, []);
+
+  const handleToggleTool = useCallback((id: string) => {
+    setExpandedTools(prev => ({ ...prev, [id]: !prev[id] }));
+  }, []);
+
+  const handleSelectSlash = useCallback(
+    (name: string) => {
+      setInput(`/${name} `);
+    },
+    [],
+  );
+
+  const normalizeImageMime = (mime?: string | null): ImageAttachment['mediaType'] => {
+    if (mime === 'image/png' || mime === 'image/webp' || mime === 'image/gif') return mime;
+    return 'image/jpeg';
+  };
+
+  const handleTakePhoto = useCallback(async () => {
+    try {
+      const perm = await ImagePicker.requestCameraPermissionsAsync();
+      if (!perm.granted) {
+        setError('需要相机权限才能拍照');
+        return;
+      }
+      const res = await ImagePicker.launchCameraAsync({
+        mediaTypes: ['images'],
+        base64: true,
+        quality: originalImage ? 1 : 0.72,
+      });
+      if (res.canceled || !res.assets?.length) return;
+      const asset = res.assets[0];
+      if (!asset.base64) {
+        setError('读取照片数据失败');
+        return;
+      }
+      setAttachments(prev => [
+        ...prev.slice(0, 3),
+        {
+          uri: asset.uri,
+          mediaType: normalizeImageMime(asset.mimeType),
+          data: asset.base64!,
+          name: asset.fileName || `photo-${Date.now()}.jpg`,
+        },
+      ]);
+      showToast('已添加照片');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '拍照失败');
+    }
+  }, [originalImage, showToast]);
+
+  const handlePickMedia = useCallback(async () => {
+    try {
+      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!perm.granted) {
+        setError('需要相册权限才能选择图片');
+        return;
+      }
+      const res = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        base64: true,
+        allowsMultipleSelection: true,
+        selectionLimit: 4,
+        quality: originalImage ? 1 : 0.72,
+      });
+      if (res.canceled || !res.assets?.length) return;
+      const added: ImageAttachment[] = [];
+      for (const asset of res.assets) {
+        if (!asset.base64) continue;
+        added.push({
+          uri: asset.uri,
+          mediaType: normalizeImageMime(asset.mimeType),
+          data: asset.base64,
+          name: asset.fileName || `image-${Date.now()}.jpg`,
+        });
+      }
+      if (added.length > 0) {
+        setAttachments(prev => [...prev, ...added].slice(0, 4));
+        showToast(`已添加 ${added.length} 张图片`);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '选择图片失败');
+    }
+  }, [originalImage, showToast]);
+
+  const handlePickFile = useCallback(async () => {
+    try {
+      const res = await DocumentPicker.getDocumentAsync({ copyToCacheDirectory: true });
+      if (res.canceled || !res.assets?.length) return;
+      const asset = res.assets[0];
+      if (!session.cwd) {
+        setError('当前会话没有工作区目录，无法上传文件');
+        return;
+      }
+      setUploadingFile(true);
+      const response = await fetch(asset.uri);
+      const blob = await response.blob();
+      const base64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onloadend = () => {
+          const raw = typeof reader.result === 'string' ? reader.result : '';
+          const idx = raw.indexOf(',');
+          resolve(idx >= 0 ? raw.slice(idx + 1) : raw);
+        };
+        reader.onerror = () => reject(new Error('读取文件失败'));
+        reader.readAsDataURL(blob);
+      });
+      const uploaded = await client.uploadFile({
+        cwd: session.cwd,
+        name: asset.name || `file-${Date.now()}`,
+        dataBase64: base64,
+      });
+      setInput(prev => `${prev}${prev && !prev.endsWith(' ') ? ' ' : ''}@${uploaded.relativePath} `);
+      showToast(`已上传：${asset.name}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '上传文件失败');
+    } finally {
+      setUploadingFile(false);
+    }
+  }, [client, session.cwd, showToast]);
+
+  const handleArchive = async () => {
+    try {
+      await client.archiveSession(session.sessionId, true);
+      showToast('已归档');
+      onBack();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '归档失败');
+    }
+  };
+
+  const handleSend = async () => {
+    const text = input.trim();
+    const pendingImages = attachments;
+    if ((!text && pendingImages.length === 0) || sending) return;
+    setSending(true);
+    setError('');
+    const optimisticId = `optimistic:${Date.now()}`;
+    const previewText = text || `[图片 × ${pendingImages.length}]`;
+    if (!text.startsWith('/')) {
+      const optEntry = { id: optimisticId, text: previewText, timestamp: Date.now() };
+      pendingOptimisticRef.current = [...pendingOptimisticRef.current, optEntry];
+      setMessages(prev => [...prev, { id: optimisticId, role: 'user', text: previewText, timestamp: optEntry.timestamp }]);
+    }
+    setInput('');
+    setAttachments([]);
+    void saveDraft(draftKey, '').catch(() => {});
+    listRef.current?.scrollToOffset({ offset: 0, animated: true });
+    try {
+      let targetSessionId = session.sessionId;
+      // Materialize local draft session on first send (1:1 desktop DSH behavior).
+      if (session.isDraft) {
+        const created = await client.createSession({
+          ...(session.workspaceId ? { workspaceId: session.workspaceId } : session.cwd ? { cwd: session.cwd } : {}),
+          ...(selectedPresetId ? { agentPreset: selectedPresetId } : {}),
+        });
+        targetSessionId = created.sessionId;
+        const materialized: SessionSummary = {
+          sessionId: created.sessionId,
+          cwd: created.cwd ?? session.cwd,
+          workspaceId: session.workspaceId,
+          agentPreset: created.agentPreset ?? selectedPresetId,
+          updatedAt: Date.now(),
+          running: true,
+          blank: false,
+        };
+        setSession(materialized);
+        onMaterializeDraft?.(materialized);
+      }
+
+      const res = await client.sendMessage({
+        sessionId: targetSessionId,
+        text,
+        ...(pendingImages.length > 0
+          ? {
+              images: pendingImages.map(img => ({
+                mediaType: img.mediaType,
+                data: img.data,
+                ...(img.name ? { name: img.name } : {}),
+              })),
+            }
+          : {}),
+        mode: preferences.defaultSendMode,
+        requestId: generateUuid(),
+        clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        ...(activeModel ? { modelSelection: activeModel } : {}),
+      });
+      if (res.kind === 'command') {
+        showToast(`命令已执行 (${res.commandId || 'ok'})`);
+      }
+    } catch (err) {
+      pendingOptimisticRef.current = pendingOptimisticRef.current.filter(o => o.id !== optimisticId);
+      setMessages(prev => prev.filter(m => m.id !== optimisticId));
+      setInput(text);
+      setAttachments(pendingImages);
       setError(err instanceof Error ? err.message : '发送失败');
     } finally {
       setSending(false);
@@ -177,7 +893,7 @@ export function ChatScreen({
   const handleStop = async () => {
     try {
       await client.stopSession(session.sessionId);
-      setStatusText('已请求停止');
+      showToast('已请求停止');
     } catch (err) {
       setError(err instanceof Error ? err.message : '停止失败');
     }
@@ -187,20 +903,47 @@ export function ChatScreen({
     try {
       await client.respondApproval({ sessionId: session.sessionId, interactionId, outcome });
       setInteractions(prev => prev.filter(item => item.interactionId !== interactionId));
+      showToast(outcome === 'allowed-once' ? '已允许' : '已拒绝');
     } catch (err) {
       setError(err instanceof Error ? err.message : '审批回复失败');
     }
   };
 
-  const handleQuestionReply = async (interaction: PendingInteraction, selectedById: Record<string, string[]>) => {
-    if (!interaction.questions?.length) return;
-    const answers: QuestionAnswerEntry[] = interaction.questions.map(q => ({
-      id: q.id,
-      selected: selectedById[q.id] ?? [],
-      ...(customAnswers[`${interaction.interactionId}:${q.id}`]?.trim()
-        ? { custom: customAnswers[`${interaction.interactionId}:${q.id}`].trim() }
-        : {}),
-    }));
+  const toggleQuestionOption = (interactionId: string, questionId: string, label: string, multiSelect?: boolean) => {
+    setSelectedAnswers(prev => {
+      const forInteraction = prev[interactionId] ?? {};
+      const current = forInteraction[questionId] ?? [];
+      let next: string[];
+      if (multiSelect) {
+        next = current.includes(label) ? current.filter(x => x !== label) : [...current, label];
+      } else {
+        next = current.includes(label) ? [] : [label];
+      }
+      return {
+        ...prev,
+        [interactionId]: { ...forInteraction, [questionId]: next },
+      };
+    });
+  };
+
+  const handleQuestionSubmit = async (interaction: PendingInteraction) => {
+    const questions = interaction.questions || [];
+    if (!questions.length) return;
+    const forInteraction = selectedAnswers[interaction.interactionId] ?? {};
+    const answers: QuestionAnswerEntry[] = questions.map(q => {
+      const custom = customAnswers[`${interaction.interactionId}:${q.id}`]?.trim();
+      return {
+        id: q.id,
+        selected: forInteraction[q.id] ?? [],
+        ...(custom ? { custom } : {}),
+      };
+    });
+    const unanswered = answers.some(a => a.selected.length === 0 && !a.custom);
+    if (unanswered) {
+      setError('请先选择或填写每个问题的回答再提交');
+      return;
+    }
+    setError('');
     try {
       await client.respondQuestion({
         sessionId: session.sessionId,
@@ -208,113 +951,290 @@ export function ChatScreen({
         answers,
       });
       setInteractions(prev => prev.filter(item => item.interactionId !== interaction.interactionId));
+      showToast('已提交回答');
     } catch (err) {
       setError(err instanceof Error ? err.message : '回答提交失败');
     }
   };
 
-  return (
-    <KeyboardAvoidingView
-      style={[styles.container, { backgroundColor: theme.bg }]}
-      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-    >
-      <View style={[styles.header, { backgroundColor: theme.surface, borderBottomColor: theme.border }]}>
-        <TouchableOpacity style={styles.headerBtn} onPress={onBack}>
-          <Text style={{ color: theme.accent, fontSize: 15 }}>‹ 返回</Text>
-        </TouchableOpacity>
-        <View style={{ flex: 1 }}>
-          <Text style={[styles.headerTitle, { color: theme.text }]} numberOfLines={1}>
-            {session.title || session.sessionId}
-          </Text>
-          <Text style={{ color: theme.textMuted, fontSize: 11 }}>{statusText}</Text>
-        </View>
-        <TouchableOpacity style={styles.headerBtn} onPress={onOpenTerminal}>
-          <Text style={{ color: theme.accent, fontSize: 14, fontWeight: '600' }}>终端</Text>
-        </TouchableOpacity>
-      </View>
+  const menuActions: SheetAction[] = useMemo(
+    () => [
+      { label: '搜索消息', icon: 'MagnifyingGlassSearch', onPress: () => setShowSearch(prev => !prev) },
+      ...(session.cwd
+        ? [
+            { label: 'Git 面板', icon: 'Branch', onPress: onOpenGit },
+            { label: '工作区文件', icon: 'FolderOpen', onPress: onOpenFiles },
+          ]
+        : []),
+      { label: '打开远程终端', icon: 'Terminal', onPress: onOpenTerminal },
+      { label: '重命名会话', icon: 'Edit', onPress: () => setShowRename(true) },
+      { label: '创建分支 (Fork)', icon: 'Branch', onPress: () => void handleFork() },
+      {
+        label: '复制会话 ID',
+        icon: 'Copy',
+        onPress: () => {
+          void Clipboard.setStringAsync(session.sessionId);
+          showToast('已复制会话 ID');
+        },
+      },
+      { label: '归档会话', icon: 'Archive', destructive: true, onPress: () => void handleArchive() },
+    ],
+    [handleFork, onOpenFiles, onOpenGit, onOpenTerminal, session.cwd, session.sessionId, showToast],
+  );
 
-      {error ? (
-        <View style={[styles.errorBar, { backgroundColor: theme.danger + '22' }]}>
-          <Text style={{ color: theme.danger, fontSize: 12 }}>{error}</Text>
+  const displayedMessages = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!showSearch || !q) return messages;
+    return messages.filter(m =>
+      `${m.text} ${m.thinking || ''} ${m.toolName || ''}`.toLowerCase().includes(q),
+    );
+  }, [messages, searchQuery, showSearch]);
+
+  // Inverted FlatList anchors index 0 at the exact visual bottom with 0ms jump on cold start.
+  const reversedMessages = useMemo(() => [...displayedMessages].reverse(), [displayedMessages]);
+
+  const handleForkSync = useCallback(() => {
+    void handleFork();
+  }, [handleFork]);
+
+  const renderMessageItem = useCallback(
+    ({ item }: { item: ChatDisplayMessage }) => (
+      <MessageRow
+        item={item}
+        theme={theme}
+        fontSize={fontSize}
+        thinkingOpen={Boolean(expandedThinking[item.id])}
+        toolExpanded={Boolean(expandedTools[item.id])}
+        onCopy={handleCopyText}
+        onFork={handleForkSync}
+        onToggleThinking={handleToggleThinking}
+        onToggleTool={handleToggleTool}
+      />
+    ),
+    [
+      expandedThinking,
+      expandedTools,
+      fontSize,
+      handleCopyText,
+      handleForkSync,
+      handleToggleThinking,
+      handleToggleTool,
+      theme,
+    ],
+  );
+
+  const preset = getSessionPreset(session);
+  const folder = pathBasename(session.cwd);
+  const chatParallaxX = drawerProgress.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0, 42],
+    extrapolate: 'clamp',
+  });
+  const floatingBg = theme.mode === 'dark' ? 'rgba(29,29,31,0.82)' : 'rgba(255,255,255,0.86)';
+
+  return (
+    <View style={[styles.container, { backgroundColor: theme.bg }]}>
+      <Animated.View
+        style={[styles.container, { transform: [{ translateX: chatParallaxX }] }]}
+        {...fullSwipeResponder.panHandlers}
+      >
+        <KeyboardAvoidingView
+          style={[styles.container, { backgroundColor: theme.bg }]}
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        >
+          {/* Seamless edge-to-edge top mask (no hard divider, generous 48dp+ touch targets) */}
+          <View
+            style={[
+              styles.floatingTopBar,
+              {
+                paddingTop: insets.top + 4,
+                backgroundColor: theme.bg,
+              },
+            ]}
+          >
+            <TouchableOpacity
+              accessibilityLabel="打开侧栏"
+              style={styles.floatingIconHit}
+              hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+              onPress={openDrawer}
+              activeOpacity={0.65}
+            >
+              <DshIcon name="SidebarMenuMobile" size={23} color={theme.text} />
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.floatingTitleWrap}
+              onPress={() => setReconnectTick(t => t + 1)}
+              activeOpacity={0.65}
+            >
+              {connState !== 'live' ? (
+                <View
+                  style={[
+                    styles.statusDot,
+                    { backgroundColor: connState === 'connecting' ? theme.warning : theme.danger },
+                  ]}
+                />
+              ) : null}
+              <Text style={[styles.headerTitle, { color: theme.text }]} numberOfLines={1}>
+                {session.title?.trim()
+                  ? session.title.trim()
+                  : `${folder || '新对话'} · ${profile.label}`}
+              </Text>
+            </TouchableOpacity>
+            <Pressable
+              accessibilityLabel="这一页的操作"
+              style={({ pressed }) => [styles.floatingIconHit, pressed && { opacity: 0.55 }]}
+              hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+              onPress={toggleMenu}
+            >
+              <DshIcon
+                name="DotsHorizontalMoreMenu"
+                size={23}
+                color={theme.text}
+              />
+            </Pressable>
+          </View>
+
+      {showSearch ? (
+        <View style={[styles.errorBar, { backgroundColor: theme.surface, borderBottomColor: theme.divider, borderBottomWidth: StyleSheet.hairlineWidth }]}>
+          <TextInput
+            style={[styles.customReply, { flex: 1, marginTop: 0, borderColor: theme.border, color: theme.text, backgroundColor: theme.bg }]}
+            value={searchQuery}
+            onChangeText={setSearchQuery}
+            placeholder="搜索当前对话内容..."
+            placeholderTextColor={theme.textMuted}
+            autoFocus
+          />
+          <Text style={{ color: theme.textMuted, fontSize: 11.5 }}>{displayedMessages.length} 条</Text>
+          <TouchableOpacity
+            onPress={() => {
+              setSearchQuery('');
+              setShowSearch(false);
+            }}
+          >
+            <Text style={{ color: theme.accent, fontSize: 13 }}>关闭</Text>
+          </TouchableOpacity>
         </View>
       ) : null}
 
-      <FlatList
-        ref={listRef}
-        data={messages}
-        keyExtractor={item => item.id}
-        contentContainerStyle={{ padding: 12, paddingBottom: 18 }}
-        onContentSizeChange={() => listRef.current?.scrollToEnd({ animated: false })}
-        ListEmptyComponent={
-          <Text style={{ color: theme.textMuted, textAlign: 'center', marginTop: 40 }}>
-            暂无消息。输入内容发送，或输入 `/` 调用 DSH 斜杠命令。
-          </Text>
-        }
-        renderItem={({ item }) => {
-          if (item.role === 'user') {
-            return (
-              <View style={[styles.userBubble, { backgroundColor: theme.userBubble }]}>
-                <Text style={{ color: theme.userText, fontSize: 15, lineHeight: 21 }}>{item.text}</Text>
-              </View>
-            );
-          }
-          if (item.role === 'tool') {
-            return (
-              <View style={[styles.toolCard, { backgroundColor: theme.codeBg, borderColor: theme.border }]}>
-                <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '600' }}>
-                  工具: {item.toolName}
-                </Text>
-                <Text style={{ color: theme.textMuted, fontSize: 12, marginTop: 4, fontFamily: 'monospace' }}>
-                  {item.text}
-                </Text>
-              </View>
-            );
-          }
-          if (item.role === 'system') {
-            return (
-              <Text style={{ color: theme.textMuted, fontSize: 12, textAlign: 'center', marginVertical: 6 }}>
-                {item.text}
-              </Text>
-            );
-          }
-          const isThinkingOpen = Boolean(expandedThinking[item.id]);
-          return (
-            <View
-              style={[
-                styles.assistantBubble,
-                { backgroundColor: theme.assistantBubble, borderColor: theme.border },
-              ]}
-            >
-              {item.thinking ? (
-                <TouchableOpacity
-                  style={styles.thinkingToggle}
-                  onPress={() =>
-                    setExpandedThinking(prev => ({ ...prev, [item.id]: !prev[item.id] }))
-                  }
-                >
-                  <Text style={{ color: theme.textMuted, fontSize: 12 }}>
-                    {isThinkingOpen ? '▾ 隐藏思考过程' : '▸ 展开思考过程'}
-                  </Text>
-                </TouchableOpacity>
-              ) : null}
-              {item.thinking && isThinkingOpen ? (
-                <Text style={{ color: theme.textMuted, fontSize: 12, marginBottom: 8, fontStyle: 'italic' }}>
-                  {item.thinking}
-                </Text>
-              ) : null}
-              <Text style={{ color: theme.text, fontSize: 15, lineHeight: 22 }}>
-                {item.text}
-                {item.streaming ? ' ▍' : ''}
-              </Text>
-            </View>
-          );
-        }}
-      />
+      {error ? (
+        <TouchableOpacity
+          style={[styles.errorBar, { backgroundColor: theme.dangerSoft }]}
+          onPress={() => setError('')}
+        >
+          <Text style={{ color: theme.danger, fontSize: 12, flex: 1 }}>{error}</Text>
+          <Text style={{ color: theme.danger, fontSize: 12, fontWeight: '700' }}>✕</Text>
+        </TouchableOpacity>
+      ) : null}
 
+      {toast ? (
+        <View style={[styles.toastBar, { top: insets.top + 56, backgroundColor: theme.elevated, borderColor: theme.border }]}>
+          <Text style={{ color: theme.text, fontSize: 12.5 }}>{toast}</Text>
+        </View>
+      ) : null}
+
+      {/* Message List (Inverted: 0ms instant bottom-anchoring on cold start & session switch) */}
+      {reversedMessages.length === 0 ? (
+        <View style={[styles.emptyWrap, { flex: 1, paddingTop: insets.top + 58 }]}>
+          <Image
+            source={require('../../assets/icon.png')}
+            style={styles.brandLogoLg}
+            resizeMode="cover"
+          />
+          <Text style={{ color: theme.text, fontSize: 22, fontWeight: '700', marginBottom: 8 }}>
+            探索未至之境
+          </Text>
+          <View style={styles.emptyChips}>
+            {folder ? (
+              <View style={[styles.infoPill, { backgroundColor: theme.surfaceAlt, flexDirection: 'row', alignItems: 'center', gap: 5 }]}>
+                <DshIcon name="Folder" size={13} color={theme.textSecondary} />
+                <Text style={{ color: theme.textSecondary, fontSize: 12 }}>{folder}</Text>
+              </View>
+            ) : null}
+            {!session.isDraft && preset ? (
+              <View style={[styles.infoPill, { backgroundColor: theme.accentSoft }]}>
+                <Text style={{ color: theme.accent, fontSize: 12 }}>{preset}</Text>
+              </View>
+            ) : null}
+          </View>
+          {session.isDraft && agentPresets.length > 0 ? (
+            <View style={styles.presetSection}>
+              <Text style={{ color: theme.textMuted, fontSize: 11.5, fontWeight: '600', marginBottom: 8 }}>
+                选择会话预设
+              </Text>
+              <View style={styles.emptyChips}>
+                {agentPresets.map(p => {
+                  const active = (selectedPresetId ?? '') === p.id;
+                  return (
+                    <TouchableOpacity
+                      key={p.id}
+                      accessibilityLabel={`预设 ${p.name || p.id}`}
+                      style={[
+                        styles.presetChip,
+                        {
+                          backgroundColor: active ? theme.accentSoft : theme.surface,
+                          borderColor: active ? theme.accent : theme.border,
+                        },
+                      ]}
+                      activeOpacity={0.7}
+                      onPress={() => setSelectedPresetId(p.id)}
+                    >
+                      <Text
+                        style={{
+                          color: active ? theme.accent : theme.textSecondary,
+                          fontSize: 12.5,
+                          fontWeight: active ? '700' : '500',
+                        }}
+                      >
+                        {p.name || p.id}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+            </View>
+          ) : null}
+          <Text style={{ color: theme.textMuted, fontSize: 13, textAlign: 'center', marginTop: 12 }}>
+            发消息或创建任务，点 + 或输入 / 调用指令与 Skill
+          </Text>
+        </View>
+      ) : (
+        <FlatList
+          ref={listRef}
+          inverted
+          data={reversedMessages}
+          keyExtractor={item => item.id}
+          renderItem={renderMessageItem}
+          contentContainerStyle={[styles.listContent, { paddingBottom: insets.top + 58 }]}
+          initialNumToRender={12}
+          maxToRenderPerBatch={8}
+          windowSize={7}
+          updateCellsBatchingPeriod={30}
+          removeClippedSubviews={Platform.OS === 'android'}
+          keyboardDismissMode="on-drag"
+          keyboardShouldPersistTaps="handled"
+          ListFooterComponent={
+            hasMoreHistory ? (
+              <TouchableOpacity
+                style={[styles.loadOlderBtn, { backgroundColor: theme.surface, borderColor: theme.border }]}
+                onPress={() => void handleLoadOlder()}
+                disabled={loadingOlder}
+              >
+                {loadingOlder ? (
+                  <ActivityIndicator size="small" color={theme.accent} />
+                ) : (
+                  <Text style={{ color: theme.accent, fontSize: 12.5, fontWeight: '600' }}>加载更早消息</Text>
+                )}
+              </TouchableOpacity>
+            ) : null
+          }
+        />
+      )}
+
+      {/* Interaction Cards */}
       {interactions.map(item => (
         <View
           key={item.interactionId}
-          style={[styles.interactionCard, { backgroundColor: theme.surfaceAlt, borderColor: theme.warning }]}
+          style={[styles.interactionCard, { backgroundColor: theme.elevated, borderColor: theme.warning }]}
         >
           {item.kind === 'approval' ? (
             <>
@@ -322,71 +1242,133 @@ export function ChatScreen({
                 需要审批：{item.toolName || '工具调用'}
               </Text>
               {item.reason ? (
-                <Text style={{ color: theme.text, fontSize: 13, marginTop: 4 }}>{item.reason}</Text>
+                <Text style={{ color: theme.textSecondary, fontSize: 13, marginTop: 4 }}>{item.reason}</Text>
               ) : null}
               <View style={styles.interactionActions}>
                 <TouchableOpacity
-                  style={[styles.smallBtn, { backgroundColor: theme.success }]}
-                  onPress={() => void handleApproval(item.interactionId, 'allowed-once')}
-                >
-                  <Text style={{ color: '#fff', fontWeight: '600' }}>允许一次</Text>
-                </TouchableOpacity>
-                <TouchableOpacity
-                  style={[styles.smallBtn, { backgroundColor: theme.danger }]}
+                  style={[styles.actionBtn, { backgroundColor: theme.dangerSoft, borderColor: theme.danger, borderWidth: 1 }]}
                   onPress={() => void handleApproval(item.interactionId, 'rejected')}
                 >
-                  <Text style={{ color: '#fff', fontWeight: '600' }}>拒绝</Text>
+                  <Text style={{ color: theme.danger, fontWeight: '700', fontSize: 13 }}>拒绝</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.actionBtn, { backgroundColor: theme.success }]}
+                  onPress={() => void handleApproval(item.interactionId, 'allowed-once')}
+                >
+                  <Text style={{ color: '#fff', fontWeight: '700', fontSize: 13 }}>允许一次</Text>
                 </TouchableOpacity>
               </View>
             </>
           ) : (
             <>
-              <Text style={{ color: theme.warning, fontWeight: '700', fontSize: 14 }}>DSH 提问</Text>
-              {(item.questions || []).map(q => (
-                <View key={q.id} style={{ marginTop: 6 }}>
-                  <Text style={{ color: theme.text, fontSize: 13 }}>{q.question}</Text>
-                  <View style={styles.optionRow}>
-                    {(q.options || []).map(opt => (
-                      <TouchableOpacity
-                        key={opt.label}
-                        style={[styles.optionChip, { borderColor: theme.accent, backgroundColor: theme.surface }]}
-                        onPress={() => void handleQuestionReply(item, { [q.id]: [opt.label] })}
-                      >
-                        <Text style={{ color: theme.accent, fontSize: 12 }}>{opt.label}</Text>
-                      </TouchableOpacity>
-                    ))}
+              <Text style={{ color: theme.warning, fontWeight: '700', fontSize: 14, marginBottom: 4 }}>
+                DSH 提问
+              </Text>
+              {(item.questions || []).map(q => {
+                const picked = selectedAnswers[item.interactionId]?.[q.id] ?? [];
+                return (
+                  <View key={q.id} style={{ marginTop: 6 }}>
+                    <Text style={{ color: theme.text, fontSize: 13.5, fontWeight: '600' }}>
+                      {q.question}
+                      {q.multiSelect ? '（可多选）' : ''}
+                    </Text>
+                    {q.detail ? (
+                      <Text style={{ color: theme.textMuted, fontSize: 12, marginTop: 2 }}>{q.detail}</Text>
+                    ) : null}
+                    <View style={styles.optionRow}>
+                      {(q.options || []).map(opt => {
+                        const isSelected = picked.includes(opt.label);
+                        return (
+                          <TouchableOpacity
+                            key={opt.label}
+                            style={[
+                              styles.optionChip,
+                              {
+                                borderColor: isSelected ? theme.accent : theme.border,
+                                backgroundColor: isSelected ? theme.accentSoft : theme.surface,
+                              },
+                            ]}
+                            onPress={() =>
+                              toggleQuestionOption(item.interactionId, q.id, opt.label, q.multiSelect)
+                            }
+                          >
+                            <Text
+                              style={{
+                                color: isSelected ? theme.accent : theme.textSecondary,
+                                fontSize: 12.5,
+                                fontWeight: isSelected ? '700' : '500',
+                              }}
+                            >
+                              {isSelected ? '✓ ' : ''}
+                              {opt.label}
+                            </Text>
+                          </TouchableOpacity>
+                        );
+                      })}
+                    </View>
+                    <TextInput
+                      style={[
+                        styles.customReply,
+                        { borderColor: theme.border, color: theme.text, backgroundColor: theme.bg },
+                      ]}
+                      value={customAnswers[`${item.interactionId}:${q.id}`] || ''}
+                      onChangeText={val =>
+                        setCustomAnswers(prev => ({ ...prev, [`${item.interactionId}:${q.id}`]: val }))
+                      }
+                      placeholder="或输入自定义回答..."
+                      placeholderTextColor={theme.textMuted}
+                    />
                   </View>
-                  <TextInput
-                    style={[styles.customReply, { borderColor: theme.border, color: theme.text, backgroundColor: theme.bg }]}
-                    value={customAnswers[`${item.interactionId}:${q.id}`] || ''}
-                    onChangeText={val =>
-                      setCustomAnswers(prev => ({ ...prev, [`${item.interactionId}:${q.id}`]: val }))
-                    }
-                    placeholder="自定义回答..."
-                    placeholderTextColor={theme.textMuted}
-                  />
-                </View>
-              ))}
+                );
+              })}
               <TouchableOpacity
-                style={[styles.smallBtn, { backgroundColor: theme.accent, marginTop: 8, alignSelf: 'flex-end' }]}
-                onPress={() => void handleQuestionReply(item, {})}
+                style={[styles.actionBtn, { backgroundColor: theme.accent, marginTop: 10, alignSelf: 'flex-end' }]}
+                onPress={() => void handleQuestionSubmit(item)}
               >
-                <Text style={{ color: '#fff', fontWeight: '600' }}>提交回答</Text>
+                <Text style={{ color: theme.accentText, fontWeight: '700', fontSize: 13 }}>提交回答</Text>
               </TouchableOpacity>
             </>
           )}
         </View>
       ))}
 
+      {/* Slash command + skill popup (full scrollable list, no 6-item cap) */}
       {slashSuggestions.length > 0 ? (
-        <View style={[styles.slashMenu, { backgroundColor: theme.surface, borderTopColor: theme.border }]}>
-          {slashSuggestions.slice(0, 6).map(cmd => (
+        <ScrollView
+          style={[styles.slashMenu, { backgroundColor: theme.surface, borderTopColor: theme.border, maxHeight: 230 }]}
+          keyboardShouldPersistTaps="handled"
+        >
+          {slashSuggestions.map((cmd, idx) => (
             <TouchableOpacity
-              key={cmd.definitionId || cmd.name}
-              style={styles.slashItem}
+              key={cmd.definitionId || `${cmd.name}:${idx}`}
+              style={[styles.slashItem, { borderBottomColor: theme.divider }]}
               onPress={() => setInput(`/${cmd.name} `)}
             >
-              <Text style={{ color: theme.accent, fontWeight: '600', fontSize: 14 }}>/{cmd.name}</Text>
+              <View style={{ marginRight: 6 }}>
+                <DshIcon
+                  name={cmd.kind === 'skill' ? 'Sparkles' : 'Terminal'}
+                  size={15}
+                  color={cmd.kind === 'skill' ? theme.accent : theme.textSecondary}
+                />
+              </View>
+              <Text style={{ color: theme.accent, fontWeight: '700', fontSize: 13.5 }}>/{cmd.name}</Text>
+              {cmd.kind === 'skill' ? (
+                <Text
+                  style={{
+                    color: theme.accent,
+                    backgroundColor: theme.accentSoft,
+                    fontSize: 10.5,
+                    fontWeight: '600',
+                    paddingHorizontal: 5,
+                    paddingVertical: 1,
+                    borderRadius: 5,
+                    marginLeft: 6,
+                    overflow: 'hidden',
+                  }}
+                >
+                  Skill
+                </Text>
+              ) : null}
               {cmd.description ? (
                 <Text style={{ color: theme.textMuted, fontSize: 12, marginLeft: 8, flex: 1 }} numberOfLines={1}>
                   {cmd.description}
@@ -394,108 +1376,471 @@ export function ChatScreen({
               ) : null}
             </TouchableOpacity>
           ))}
-        </View>
+        </ScrollView>
       ) : null}
 
-      <View style={[styles.composer, { backgroundColor: theme.surface, borderTopColor: theme.border }]}>
-        <TextInput
-          style={[styles.composerInput, { backgroundColor: theme.bg, color: theme.text, borderColor: theme.border }]}
-          value={input}
-          onChangeText={setInput}
-          multiline
-          placeholder="发送消息，或输入 / 使用命令..."
-          placeholderTextColor={theme.textMuted}
-        />
-        <TouchableOpacity
-          style={[styles.sendBtn, { backgroundColor: theme.surfaceAlt }]}
-          onPress={() => void handleStop()}
-        >
-          <Text style={{ color: theme.danger, fontWeight: '700', fontSize: 12 }}>停</Text>
-        </TouchableOpacity>
-        <TouchableOpacity
-          style={[styles.sendBtn, { backgroundColor: theme.accent, opacity: sending ? 0.6 : 1 }]}
-          onPress={() => void handleSend('queue')}
-          onLongPress={() => void handleSend('steer')}
-          disabled={sending}
-        >
-          <Text style={{ color: theme.accentText, fontWeight: '700', fontSize: 13 }}>发</Text>
-        </TouchableOpacity>
+      {/* Floating Composer Card (Clean 1:1 AI-HUB) */}
+      <View style={[styles.composerOuter, { paddingBottom: Math.max(insets.bottom, 10) }]}>
+        {attachments.length > 0 || uploadingFile ? (
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.attachStrip}
+          >
+            {attachments.map((att, idx) => (
+              <View key={`${att.uri}:${idx}`} style={[styles.attachThumbWrap, { borderColor: theme.border }]}>
+                <Image source={{ uri: att.uri }} style={styles.attachThumb} />
+                <TouchableOpacity
+                  style={styles.attachRemoveBtn}
+                  onPress={() => setAttachments(prev => prev.filter((_, i) => i !== idx))}
+                >
+                  <DshIcon name="CloseBold" size={11} color="#FFFFFF" />
+                </TouchableOpacity>
+              </View>
+            ))}
+            {uploadingFile ? (
+              <View style={[styles.attachUploading, { backgroundColor: theme.surfaceAlt }]}>
+                <ActivityIndicator size="small" color={theme.accent} />
+                <Text style={{ color: theme.textMuted, fontSize: 11.5, marginLeft: 6 }}>上传中...</Text>
+              </View>
+            ) : null}
+          </ScrollView>
+        ) : null}
+        <View style={[styles.composerCard, { backgroundColor: theme.elevated, borderColor: theme.border }]}>
+          <TextInput
+            style={[styles.composerInput, { color: theme.text }]}
+            value={input}
+            onChangeText={handleInputChange}
+            multiline
+            placeholder="发消息或创建任务，/ 调用指令，@ 文件或对话"
+            placeholderTextColor={theme.placeholder}
+          />
+          <View style={styles.composerFooter}>
+            <Pressable
+              accessibilityLabel="命令"
+              style={({ pressed }) => [
+                styles.plusCircleBtn,
+                { backgroundColor: theme.surfaceAlt },
+                pressed && { opacity: 0.58 },
+              ]}
+              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              onPress={toggleCommandPanel}
+            >
+              <DshIcon name="PlusComposer" size={20} color={theme.text} />
+            </Pressable>
+
+            <Pressable
+              accessibilityLabel="选择模型"
+              style={({ pressed }) => [
+                styles.modelPill,
+                { backgroundColor: theme.surfaceAlt },
+                pressed && { opacity: 0.65 },
+              ]}
+              hitSlop={{ top: 6, bottom: 6, left: 4, right: 4 }}
+              onPress={openModelPicker}
+            >
+              <Text
+                style={[styles.modelPillName, { color: theme.text }]}
+                numberOfLines={1}
+                ellipsizeMode="middle"
+              >
+                {activeModel
+                  ? `${activeModel.provider}/${activeModel.model}`
+                  : defaultModel
+                    ? `${defaultModel.provider}/${defaultModel.model}`
+                    : activeModelLabel}
+              </Text>
+              {(activeModel?.reasoningEffort || defaultModel?.reasoningEffort) ? (
+                <Text
+                  style={{
+                    color: getEffortColor(
+                      activeModel?.reasoningEffort || defaultModel?.reasoningEffort,
+                      theme.accent,
+                    ),
+                    fontSize: 13,
+                    fontWeight: '700',
+                    marginLeft: 6,
+                  }}
+                >
+                  {formatEffortLabel(activeModel?.reasoningEffort || defaultModel?.reasoningEffort)}
+                </Text>
+              ) : null}
+              <View style={{ marginLeft: 4 }}>
+                <DshIcon
+                  name="ChevronDown"
+                  size={14}
+                  color={theme.textMuted}
+                />
+              </View>
+            </Pressable>
+
+            {messages.some(m => m.streaming) ? (
+              <TouchableOpacity
+                accessibilityLabel="停止生成"
+                style={[styles.ctrlBtn, { backgroundColor: theme.danger }]}
+                onPress={() => void handleStop()}
+              >
+                <DshIcon name="Stop" size={16} color="#FFFFFF" />
+              </TouchableOpacity>
+            ) : (
+              <TouchableOpacity
+                accessibilityLabel="发送"
+                style={[
+                  styles.ctrlBtn,
+                  {
+                    backgroundColor: theme.accent,
+                    opacity: sending || (!input.trim() && attachments.length === 0) ? 0.45 : 1,
+                  },
+                ]}
+                onPress={() => void handleSend()}
+                disabled={sending || (!input.trim() && attachments.length === 0)}
+              >
+                {sending ? (
+                  <ActivityIndicator size="small" color={theme.accentText} />
+                ) : (
+                  <DshIcon name="ArrowUp" size={19} color={theme.accentText} />
+                )}
+              </TouchableOpacity>
+            )}
+          </View>
+        </View>
       </View>
-    </KeyboardAvoidingView>
+
+      <TextPromptModal
+        visible={showRename}
+        title="重命名会话"
+        initialValue={getSessionTitle(session)}
+        placeholder="输入新标题"
+        theme={theme}
+        onConfirm={val => void handleRename(val)}
+        onClose={() => setShowRename(false)}
+      />
+
+      <ActionSheetModal
+        visible={Boolean(bubbleMenuText)}
+        title="消息操作"
+        actions={
+          bubbleMenuText
+            ? [
+                {
+                  label: '复制全文',
+                  onPress: () => {
+                    void Clipboard.setStringAsync(bubbleMenuText);
+                    showToast('已复制回复');
+                  },
+                },
+              ]
+            : []
+        }
+        theme={theme}
+        onClose={() => setBubbleMenuText(null)}
+      />
+
+        </KeyboardAvoidingView>
+      </Animated.View>
+
+      <CommandPanel
+        ref={cmdRef}
+        theme={theme}
+        commands={commands}
+        skills={skills}
+        originalImage={originalImage}
+        onToggleOriginalImage={setOriginalImage}
+        onTakePhoto={() => void handleTakePhoto()}
+        onPickMedia={() => void handlePickMedia()}
+        onPickFile={() => void handlePickFile()}
+        onSelectSlash={handleSelectSlash}
+        onVisibilityChange={onCmdVisibilityChange}
+      />
+
+      <ModelPickerModal
+        ref={modelRef}
+        theme={theme}
+        providers={providers}
+        selected={activeModel}
+        defaultSelection={defaultModel}
+        onSelect={next => void handleSelectModel(next)}
+        onVisibilityChange={onModelVisibilityChange}
+      />
+
+      <AnchoredMenu
+        ref={menuRef}
+        actions={menuActions}
+        theme={theme}
+        onVisibilityChange={onMenuVisibilityChange}
+      />
+
+      <DrawerModal
+        open={showDrawer}
+        progress={drawerProgress}
+        theme={theme}
+        activeProfile={profile}
+        profiles={profiles}
+        allCaches={drawerCaches}
+        currentSessionId={session.sessionId}
+        client={client}
+        cache={drawerCache}
+        onRefreshCache={onRefreshDrawer}
+        onRefreshHost={onRefreshHostDrawer}
+        onSelectSession={next => onOpenSession?.(next)}
+        onSelectHostSession={onOpenHostSession}
+        onQuickNewChat={onQuickNewChat}
+        onQuickNewChatOnHost={onQuickNewChatOnHost}
+        onToggleTheme={onToggleTheme}
+        onOpenSettings={onOpenSettings}
+        onClose={closeDrawer}
+        onAnimateTo={animateDrawer}
+      />
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
   container: { flex: 1 },
-  header: {
+  edgeSwipeStrip: {
+    position: 'absolute',
+    top: 0,
+    bottom: 0,
+    left: 0,
+    width: 24,
+    zIndex: 15,
+  },
+  floatingTopBar: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    zIndex: 20,
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 10,
-    paddingVertical: 10,
-    borderBottomWidth: 1,
+    justifyContent: 'space-between',
+    paddingHorizontal: 8,
+    paddingBottom: 4,
+    gap: 6,
+  },
+  floatingIconHit: {
+    width: 48,
+    height: 48,
+    borderRadius: 24,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  floatingTitleWrap: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingHorizontal: 8,
+  },
+  headerTitle: { fontSize: 17.5, fontWeight: '700', textAlign: 'center', flexShrink: 1 },
+  statusDot: { width: 7, height: 7, borderRadius: 3.5 },
+  errorBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 12,
+    paddingVertical: 7,
     gap: 8,
   },
-  headerBtn: { paddingHorizontal: 8, paddingVertical: 6 },
-  headerTitle: { fontSize: 16, fontWeight: '700' },
-  errorBar: { paddingHorizontal: 12, paddingVertical: 6 },
-  userBubble: {
-    alignSelf: 'flex-end',
-    maxWidth: '84%',
-    borderRadius: 14,
+  toastBar: {
+    position: 'absolute',
+    top: 62,
+    alignSelf: 'center',
+    zIndex: 20,
+    borderWidth: 1,
+    borderRadius: 18,
     paddingHorizontal: 14,
+    paddingVertical: 6,
+  },
+  listContent: { padding: 12, paddingBottom: 18 },
+  loadOlderBtn: {
+    alignSelf: 'center',
+    borderWidth: 1,
+    borderRadius: 16,
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+    marginBottom: 12,
+  },
+  emptyWrap: { alignItems: 'center', justifyContent: 'center', marginTop: 92, paddingHorizontal: 28 },
+  brandLogoLg: { width: 52, height: 52, borderRadius: 14, marginBottom: 14 },
+  brandDotLg: { width: 12, height: 12, borderRadius: 6, marginBottom: 14 },
+  emptyChips: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, justifyContent: 'center' },
+  presetSection: { marginTop: 18, alignItems: 'center' },
+  presetChip: {
+    borderWidth: 1,
+    borderRadius: 16,
+    paddingHorizontal: 13,
+    paddingVertical: 6.5,
+  },
+  infoPill: { borderRadius: 12, paddingHorizontal: 11, paddingVertical: 5 },
+  userMsgBlock: { alignSelf: 'flex-end', maxWidth: '84%', marginBottom: 10 },
+  userBubble: {
+    borderRadius: 18,
+    borderBottomRightRadius: 6,
+    paddingHorizontal: 15,
     paddingVertical: 10,
-    marginBottom: 10,
+  },
+  userActionRow: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    gap: 12,
+    marginTop: 4,
+    paddingRight: 4,
   },
   assistantBubble: {
-    alignSelf: 'flex-start',
-    maxWidth: '92%',
-    borderWidth: 1,
-    borderRadius: 14,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    marginBottom: 10,
+    alignSelf: 'stretch',
+    paddingHorizontal: 4,
+    paddingVertical: 4,
+    marginBottom: 14,
   },
-  thinkingToggle: { marginBottom: 6 },
+  assistantActionRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 14,
+    marginTop: 8,
+    paddingLeft: 2,
+  },
+  msgActionBtn: { paddingVertical: 3, paddingHorizontal: 4 },
+  thinkingBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    marginBottom: 8,
+  },
+  thinkingBox: {
+    borderLeftWidth: 2,
+    paddingLeft: 9,
+    paddingVertical: 4,
+    marginBottom: 8,
+    borderRadius: 4,
+  },
   toolCard: {
     borderWidth: 1,
     borderRadius: 10,
-    padding: 10,
-    marginBottom: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    marginBottom: 8,
   },
+  toolHeader: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  toolBody: {
+    fontFamily: 'monospace',
+    fontSize: 11.5,
+    lineHeight: 17,
+    padding: 8,
+    borderRadius: 7,
+    marginTop: 7,
+  },
+  systemWrap: { alignItems: 'center', marginVertical: 8 },
+  systemPill: { fontSize: 11.5, paddingHorizontal: 10, paddingVertical: 3, borderRadius: 10, overflow: 'hidden' },
   interactionCard: {
     marginHorizontal: 10,
     marginBottom: 6,
     borderWidth: 1,
-    borderRadius: 10,
-    padding: 10,
+    borderRadius: 14,
+    padding: 12,
   },
-  interactionActions: { flexDirection: 'row', gap: 10, marginTop: 8 },
-  smallBtn: { paddingHorizontal: 14, paddingVertical: 7, borderRadius: 8 },
+  interactionActions: { flexDirection: 'row', justifyContent: 'flex-end', gap: 10, marginTop: 10 },
+  actionBtn: { paddingHorizontal: 16, paddingVertical: 8, borderRadius: 9 },
   optionRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 6 },
-  optionChip: { borderWidth: 1, borderRadius: 14, paddingHorizontal: 10, paddingVertical: 4 },
-  customReply: { borderWidth: 1, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 6, marginTop: 6, fontSize: 13 },
-  slashMenu: { borderTopWidth: 1, paddingHorizontal: 12, paddingVertical: 6 },
-  slashItem: { flexDirection: 'row', alignItems: 'center', paddingVertical: 7 },
-  composer: {
+  optionChip: { borderWidth: 1, borderRadius: 14, paddingHorizontal: 11, paddingVertical: 5 },
+  customReply: {
+    borderWidth: 1,
+    borderRadius: 9,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    marginTop: 7,
+    fontSize: 13,
+  },
+  slashMenu: { borderTopWidth: 1, paddingHorizontal: 12 },
+  slashItem: {
     flexDirection: 'row',
-    alignItems: 'flex-end',
-    padding: 8,
-    borderTopWidth: 1,
-    gap: 6,
+    alignItems: 'center',
+    paddingVertical: 9,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  composerOuter: { paddingHorizontal: 12, paddingTop: 4, paddingBottom: 10 },
+  attachStrip: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingBottom: 8 },
+  attachThumbWrap: {
+    width: 56,
+    height: 56,
+    borderRadius: 10,
+    borderWidth: StyleSheet.hairlineWidth,
+    overflow: 'hidden',
+    position: 'relative',
+  },
+  attachThumb: { width: 56, height: 56 },
+  attachRemoveBtn: {
+    position: 'absolute',
+    top: 3,
+    right: 3,
+    width: 18,
+    height: 18,
+    borderRadius: 9,
+    backgroundColor: 'rgba(0,0,0,0.65)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  attachUploading: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 10,
+  },
+  modePillRow: { flexDirection: 'row', marginBottom: 8, paddingLeft: 2 },
+  modePill: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 16,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  },
+  composerCard: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 22,
+    paddingHorizontal: 14,
+    paddingTop: 12,
+    paddingBottom: 10,
   },
   composerInput: {
-    flex: 1,
-    borderWidth: 1,
-    borderRadius: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    maxHeight: 110,
-    fontSize: 15,
+    maxHeight: 120,
+    minHeight: 42,
+    fontSize: 15.5,
+    lineHeight: 22,
+    paddingVertical: 2,
   },
-  sendBtn: {
-    width: 40,
-    height: 40,
-    borderRadius: 10,
+  composerFooter: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginTop: 10,
+    gap: 8,
+  },
+  plusCircleBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  modelPill: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    height: 36,
+    borderRadius: 18,
+    paddingHorizontal: 12,
+  },
+  modelPillName: {
+    flex: 1,
+    fontSize: 13.5,
+    fontWeight: '600',
+  },
+  ctrlBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
     alignItems: 'center',
     justifyContent: 'center',
   },
