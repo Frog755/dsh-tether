@@ -101,6 +101,7 @@ export const DrawerModal = React.memo(function DrawerModal({
   const [menuWorkspace, setMenuWorkspace] = useState<WorkspaceView | null>(null);
   const [renameWsTarget, setRenameWsTarget] = useState<WorkspaceView | null>(null);
   const scrollRef = useRef<ScrollView>(null);
+  const closeStartDxRef = useRef(0);
 
   // Android hardware back button closes drawer smoothly
   useEffect(() => {
@@ -117,13 +118,25 @@ export const DrawerModal = React.memo(function DrawerModal({
     () =>
       PanResponder.create({
         onMoveShouldSetPanResponder: (_evt, g) =>
-          open && g.dx < -10 && Math.abs(g.dx) > Math.abs(g.dy) * 1.4,
+          open &&
+          g.numberActiveTouches === 1 &&
+          g.dx < -16 &&
+          g.vx <= 0 &&
+          Math.abs(g.dx) > Math.abs(g.dy) * 1.8,
+        onPanResponderTerminationRequest: () => false,
+        onPanResponderGrant: (_evt, g) => {
+          closeStartDxRef.current = g.dx;
+        },
         onPanResponderMove: (_evt, g) => {
-          const next = Math.max(0, Math.min(1, 1 + g.dx / DRAWER_WIDTH));
+          const pulled = g.dx - closeStartDxRef.current;
+          const next = Math.max(0, Math.min(1, 1 + pulled / DRAWER_WIDTH));
           progress.setValue(next);
         },
         onPanResponderRelease: (_evt, g) => {
-          if (g.dx < -DRAWER_WIDTH * 0.28 || g.vx < -0.35) {
+          const pulled = Math.max(0, -(g.dx - closeStartDxRef.current));
+          if (g.vx > 0.25) {
+            onAnimateTo(1, g.vx);
+          } else if ((g.vx < -0.4 && pulled > 36) || pulled > DRAWER_WIDTH * 0.32) {
             onAnimateTo(0, g.vx);
           } else {
             onAnimateTo(1, g.vx);

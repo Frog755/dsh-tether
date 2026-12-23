@@ -4,6 +4,7 @@ import {
   Animated,
   AppState,
   BackHandler,
+  Dimensions,
   Easing,
   FlatList,
   Image,
@@ -193,6 +194,12 @@ export function ChatScreen({
   const [showRename, setShowRename] = useState(false);
   const [showDrawer, setShowDrawer] = useState(false);
   const drawerProgress = useRef(new Animated.Value(0)).current;
+  const dragStartDxRef = useRef(0);
+  const modelSelectSeqRef = useRef(0);
+  const prevSessionMetaRef = useRef({
+    id: initialSession.sessionId,
+    isDraft: Boolean(initialSession.isDraft),
+  });
   const animateDrawer = useCallback(
     (target: 0 | 1, velocity?: number) => {
       if (target === 1) {
@@ -218,7 +225,8 @@ export function ChatScreen({
   const [searchQuery, setSearchQuery] = useState('');
   const [bubbleMenuText, setBubbleMenuText] = useState<string | null>(null);
 
-  // Android hardware back in ChatScreen opens the session list drawer when no modal/drawer is open.
+  // Android hardware back in ChatScreen: close inline search if active; never hijack right-edge
+  // system back swipes (left-swipe on right edge) to pop open the left session drawer.
   useEffect(() => {
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
       if (
@@ -231,33 +239,53 @@ export function ChatScreen({
       ) {
         return false;
       }
-      openDrawer();
-      return true;
+      if (showSearch) {
+        setSearchQuery('');
+        setShowSearch(false);
+        return true;
+      }
+      return false;
     });
     return () => sub.remove();
-  }, [bubbleMenuText, openDrawer, showDrawer, showRename]);
+  }, [bubbleMenuText, showDrawer, showRename, showSearch]);
 
-  // Full-screen left-to-right swipe opens the Drawer smoothly (without interfering with vertical FlatList scroll).
+  // Left-half horizontal swipe-right opens the Drawer cleanly (never triggers from right half or
+  // diagonal/vertical FlatList scrolling; respects left-flick cancel intent on release).
   const fullSwipeResponder = useMemo(
     () =>
       PanResponder.create({
-        onMoveShouldSetPanResponder: (_evt, g) =>
-          !showDrawer &&
-          !menuOpenRef.current &&
-          !modelOpenRef.current &&
-          !cmdOpenRef.current &&
-          g.dx > 18 &&
-          Math.abs(g.dx) > Math.abs(g.dy) * 1.8,
-        onPanResponderGrant: () => {
+        onMoveShouldSetPanResponder: (_evt, g) => {
+          if (
+            showDrawer ||
+            showRename ||
+            Boolean(bubbleMenuText) ||
+            menuOpenRef.current ||
+            modelOpenRef.current ||
+            cmdOpenRef.current ||
+            g.numberActiveTouches !== 1
+          ) {
+            return false;
+          }
+          const screenWidth = Dimensions.get('window').width;
+          if (g.x0 > screenWidth * 0.45) return false;
+          return g.dx > 24 && g.vx >= 0 && g.dx > Math.abs(g.dy) * 2.2;
+        },
+        onPanResponderTerminationRequest: () => false,
+        onPanResponderGrant: (_evt, g) => {
+          dragStartDxRef.current = g.dx;
           setShowDrawer(true);
           void onRefreshDrawer();
         },
         onPanResponderMove: (_evt, g) => {
-          const next = Math.max(0, Math.min(1, g.dx / DRAWER_WIDTH));
+          const pulled = g.dx - dragStartDxRef.current;
+          const next = Math.max(0, Math.min(1, pulled / DRAWER_WIDTH));
           drawerProgress.setValue(next);
         },
         onPanResponderRelease: (_evt, g) => {
-          if (g.dx > DRAWER_WIDTH * 0.22 || g.vx > 0.35) {
+          const pulled = Math.max(0, g.dx - dragStartDxRef.current);
+          if (g.vx < -0.25) {
+            animateDrawer(0, g.vx);
+          } else if ((g.vx > 0.45 && pulled > 36) || pulled > DRAWER_WIDTH * 0.35) {
             animateDrawer(1, g.vx);
           } else {
             animateDrawer(0, g.vx);
@@ -265,7 +293,7 @@ export function ChatScreen({
         },
         onPanResponderTerminate: () => animateDrawer(0),
       }),
-    [animateDrawer, drawerProgress, onRefreshDrawer, showDrawer],
+    [animateDrawer, bubbleMenuText, drawerProgress, onRefreshDrawer, showDrawer, showRename],
   );
   const fontSize = FONT_SCALE_PX[preferences.fontScale] ?? 15;
   const draftKey = `${profile.instanceId}:${session.sessionId}`;
@@ -309,11 +337,21 @@ export function ChatScreen({
   }, [onRefreshDrawer]);
 
   useEffect(() => {
+    const prev = prevSessionMetaRef.current;
+    const nextIsDraft = Boolean(initialSession.isDraft);
+    const switchedSession = prev.id !== initialSession.sessionId;
+    const materializedCurrentDraft = prev.isDraft && !nextIsDraft;
+    prevSessionMetaRef.current = { id: initialSession.sessionId, isDraft: nextIsDraft };
     setSession(initialSession);
-    if (initialSession.isDraft) {
+    if (nextIsDraft) {
       setSelectedPresetId(initialSession.agentPreset);
     }
-  }, [initialSession]);
+    // Reset activeModel when switching sessions/drafts, but preserve selection when a draft materializes.
+    if (switchedSession && !materializedCurrentDraft) {
+      modelSelectSeqRef.current += 1;
+      setActiveModel(initialModel ?? null);
+    }
+  }, [initialModel, initialSession]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -627,26 +665,46 @@ export function ChatScreen({
     return target.model;
   }, [activeModel, defaultModel, providers]);
 
-  const handleSelectModel = async (next: ModelSelection | null) => {
-    const target = next ?? defaultModel;
-    if (!target) {
-      setActiveModel(null);
-      showToast('已恢复默认模型');
-      return;
-    }
-    try {
-      const res = await client.selectModel({ sessionId: session.sessionId, ...target });
-      const merged: ModelSelection = {
-        ...res.selected,
-        ...(target.reasoningEffort ? { reasoningEffort: target.reasoningEffort } : {}),
-      };
-      setActiveModel(merged);
-      const eff = formatEffortLabel(merged.reasoningEffort);
-      showToast(`已切换：${merged.model}${eff ? ` · ${eff}` : ''}`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '切换模型失败');
-    }
-  };
+  const handleSelectModel = useCallback(
+    async (next: ModelSelection | null) => {
+      const target = next ?? defaultModel;
+      if (!target) {
+        modelSelectSeqRef.current += 1;
+        setActiveModel(null);
+        showToast('已恢复默认模型');
+        return;
+      }
+      // Draft sessions do not exist on the host yet; store locally and apply via sendMessage on first send.
+      if (session.isDraft) {
+        modelSelectSeqRef.current += 1;
+        setActiveModel(next === null ? null : target);
+        const eff = formatEffortLabel(target.reasoningEffort);
+        showToast(next === null ? '已恢复默认模型' : `已选择：${target.model}${eff ? ` · ${eff}` : ''}`);
+        return;
+      }
+      const seq = ++modelSelectSeqRef.current;
+      const prevModel = activeModel;
+      setActiveModel(next === null ? null : target);
+      try {
+        const res = await client.selectModel({ sessionId: session.sessionId, ...target });
+        if (modelSelectSeqRef.current !== seq) return;
+        const merged: ModelSelection = {
+          ...res.selected,
+          ...(target.reasoningEffort ? { reasoningEffort: target.reasoningEffort } : {}),
+        };
+        setActiveModel(next === null ? null : merged);
+        const eff = formatEffortLabel(merged.reasoningEffort);
+        showToast(next === null ? '已恢复默认模型' : `已切换：${merged.model}${eff ? ` · ${eff}` : ''}`);
+      } catch (err) {
+        if (modelSelectSeqRef.current !== seq) return;
+        setActiveModel(prevModel);
+        const msg = err instanceof Error ? err.message : '切换模型失败';
+        setError(msg);
+        showToast(`切换失败：${msg}`);
+      }
+    },
+    [activeModel, client, defaultModel, session.isDraft, session.sessionId, showToast],
+  );
 
   const handleRename = async (title: string) => {
     setShowRename(false);
@@ -1127,7 +1185,10 @@ export function ChatScreen({
       ) : null}
 
       {toast ? (
-        <View style={[styles.toastBar, { top: insets.top + 56, backgroundColor: theme.elevated, borderColor: theme.border }]}>
+        <View
+          pointerEvents="none"
+          style={[styles.toastBar, { top: insets.top + 56, backgroundColor: theme.elevated, borderColor: theme.border }]}
+        >
           <Text style={{ color: theme.text, fontSize: 12.5 }}>{toast}</Text>
         </View>
       ) : null}
@@ -1646,7 +1707,8 @@ const styles = StyleSheet.create({
     position: 'absolute',
     top: 62,
     alignSelf: 'center',
-    zIndex: 20,
+    zIndex: 90,
+    elevation: 90,
     borderWidth: 1,
     borderRadius: 18,
     paddingHorizontal: 14,
