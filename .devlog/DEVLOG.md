@@ -83,3 +83,21 @@
   - `host-plugin/README.md`
   - `app/`
   - `docs/install-and-test.md`
+
+---
+
+## [2026-12-23] 本地构建首版 APK、启动真实 DSH 0.3.0 桥接并无线安装到手机
+
+- **背景/动机**: 用户要求直接完成 JDK/SDK 配置、宿主插件启动、APK 编译与无线 ADB 安装，准备真机测试。
+- **核心操作**:
+  1. 免 sudo 安装 Temurin JDK 17 与 Android SDK 35 / Build Tools 35.0.0 / CMake 3.22.1 / NDK 26.1.10909125 到用户目录。
+  2. 修正 `scripts/setup-host-bridge.sh` 入口路径为 `host-plugin/index.js` 并支持多 IP SAN，生成 `192.168.110.75` + `10.91.91.91` 证书与独立 pepper。
+  3. 新增 `scripts/run-test-dsh.sh` 启动隔离的 DSH `0.3.0-rc.4` 实例（`127.0.0.1:9293` / `https://192.168.110.75:39841`），不打断现有 `9292`/`19292`/`9191`；通过真实 `/api/companion/v1/pairing-code` 与 TLS `401` 验证。
+  4. `expo prebuild --platform android` 后内嵌测试公钥 `dsh_bridge_ca.crt` 与 `network_security_config.xml`，切换腾讯 Gradle 与阿里云 Maven 镜像，对齐 Kotlin `1.9.24`（匹配 `react-native@0.76.5`），成功编译 `app-release.apk`（`arm64-v8a`，24 MB）。
+  5. 经 `adb mdns services` 发现并连接手机 `192.168.110.9:44321`（`2407FRK8EC`, Android 17），执行 `adb install -r` 成功安装 `com.frog755.dshnative`。
+- **影响/结果**: 手机端 App 与宿主端真实 DSH `0.3.0-rc.4` 远控插件均已就绪，可直接进入真机验收。
+- **关联文件**:
+  - `scripts/setup-host-bridge.sh`
+  - `scripts/run-test-dsh.sh`
+  - `.devlog/STATE.md`
+  - `.devlog/DEVLOG.md`

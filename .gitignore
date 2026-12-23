@@ -8,6 +8,8 @@ node_modules/
 
 # Build / Expo / native generated artifacts
 .expo/
+app/android/
+app/ios/
 dist/
 web-build/
 *.tsbuildinfo

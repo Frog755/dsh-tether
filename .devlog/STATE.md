@@ -1,17 +1,16 @@
 # Current Project State
 
 - **Active Goal**: 自研 Android 优先 DSH 原生客户端 + Host bridge，支持双实例、EasyTier、斜杠命令、终端和通知。
-- **Current Phase**: Host 插件 M0-A/B/C 与 `app/` Expo 客户端均已通过完整测试、TypeScript 类型检查与 Android Hermes Bundle 导出预检；已提供独立配置脚本 `scripts/setup-host-bridge.sh`，待构建 APK 与真机联调。
+- **Current Phase**: 首版 Android Release APK（`24 MB`, `arm64-v8a`）已本地编译并通过无线 ADB 安装到用户手机（`com.frog755.dshnative`）；独立测试 DSH `0.3.0-rc.4` 实例已挂载 `dsh-native-bridge` 运行在 `127.0.0.1:9293` / `https://192.168.110.75:39841`，等待用户真机打开测试并反馈自定义修改建议。
 - **Recent Completed**:
-  - [2026-12-22] 完成需求设计、APK 静态复核和通知/多实例决策。
-  - [2026-12-23] 初始化 Git 仓库（`main` 分支）并完成 M0-C PTY 终端桥与 SSE 保护回归：核心 10/10、双版本 DSH 契约 2/2、两版 Host 集成各 27/27。
-  - [2026-12-23] 搭建 `app/` Expo 客户端骨架与 5 个页面；补装 `expo-asset@~11.0.5`；通过 `tsc --noEmit` 零报错、`app` 核心单测 6/6、`npx expo export --platform android`（Hermes bytecode `1.91 MB`，721 modules）。
-  - [2026-12-23] 新增 `scripts/setup-host-bridge.sh`（自动生成独立 `DSH_NATIVE_BRIDGE_PAIRING_PEPPER`、EC P-256 自签 TLS 证书、SHA-256 pin 与 patch YAML），已在临时 `HOME` 冒烟验证。
+  - [2026-12-23] 免 sudo 本地安装 Temurin JDK 17（`~/.local/share/jdk17`）与 Android SDK 35 / Build Tools 35.0.0 / CMake 3.22.1 / NDK 26.1.10909125（`~/Android/Sdk`）。
+  - [2026-12-23] 修正 `scripts/setup-host-bridge.sh` 入口为 `host-plugin/index.js` 并支持多 IP SAN；为 `dsh-9292` 生成独立 pepper + 自签 EC 证书（SAN `192.168.110.75, 10.91.91.91`）。
+  - [2026-12-23] 启动独立测试 DSH `0.3.0-rc.4` 实例（`scripts/run-test-dsh.sh`，Web `127.0.0.1:9293` / 手机桥接 `https://192.168.110.75:39841`），未改动正在运行的 `9292`/`19292`/`9191`；真机 TLS 与配对码接口验证通过。
+  - [2026-12-23] `expo prebuild --platform android` 生成原生工程，嵌入公钥证书 `dsh_bridge_ca.crt` + `network_security_config.xml`，切换腾讯 Gradle / 阿里云 Maven 镜像并对齐 Kotlin `1.9.24` 后，`assembleRelease`（`arm64-v8a`）542/542 任务成功产出 `app-release.apk`（24 MB）。
+  - [2026-12-23] 通过无线 ADB（`192.168.110.9:44321`，`2407FRK8EC`，Android 17）完成 `adb install -r` 安装。
 - **Next Priorities**:
-  - [ ] 使用 EAS Build（`cd app && npx eas-cli build -p android --profile preview`）或安装 OpenJDK 17 + Android SDK 本地出 `.apk`。
-  - [ ] 运行 `./scripts/setup-host-bridge.sh <instanceId> 10.91.91.91 <port>` 为测试 DSH profile 生成独立配置，启动并获取配对码进行真机联调。
-  - [ ] 根据手机实测结果迭代自定义 UI/交互修改及评估原生 OkHttp `CertificatePinner` TLS 指纹固定校验。
+  - [ ] 用户真机测试配对、流式对话、斜杠命令、重连补齐、审批/提问、PTY 终端与通知表现，并收集自定义修改建议。
+  - [ ] 根据实测结果决定是否将 `dsh-native-bridge` 正式挂入 `dsh-9292` 与 `0.2.2` 主实例，以及是否在原生层补充 OkHttp `CertificatePinner`。
 - **Blockers / Known Risks**:
-  - 当前开发机仅安装 OpenJDK 11（apt 可安装 `openjdk-17-jdk-headless`），尚无 Android SDK，暂无法本地直接产出 `.apk`。
-  - 真机自签 TLS pin 校验、Android Doze/OEM 通知行为待实测。
-  - 两个现有 AI-HUB profile 未安装或修改。
+  - 当前测试实例使用的是独立 `~/.dsh-native-test` home（避免打断正在运行的 `dsh-9292`），若需要查看原有历史会话，后续需把相同 patch/env 挂入 `dsh-9292` 并重启。
+  - `app/android/` 目录已在 `.gitignore` 中忽略（本地改动包含 `network_security_config.xml`、`dsh_bridge_ca.crt`、`gradle-wrapper.properties` 与 Kotlin `1.9.24`），后续若重新运行 `expo prebuild --clean` 需保留相应 config plugin。

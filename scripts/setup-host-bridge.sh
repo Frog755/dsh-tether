@@ -5,13 +5,14 @@ set -euo pipefail
 # for a single DSH profile WITHOUT modifying any existing AI-HUB profile.
 #
 # Usage:
-#   ./scripts/setup-host-bridge.sh [instance-id] [listen-ip] [listen-port]
+#   ./scripts/setup-host-bridge.sh [instance-id] [listen-ip] [listen-port] [extra-san-ips]
 # Example:
-#   ./scripts/setup-host-bridge.sh dsh-030-test 10.91.91.91 39841
+#   ./scripts/setup-host-bridge.sh dsh-030-test 10.91.91.91 39841 192.168.110.75
 
 INSTANCE_ID="${1:-dsh-native-test}"
 LISTEN_IP="${2:-10.91.91.91}"
 LISTEN_PORT="${3:-39841}"
+EXTRA_SAN_IPS="${4:-}"
 
 if [[ ! "$INSTANCE_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; then
   echo "Invalid instanceId: $INSTANCE_ID" >&2
@@ -44,12 +45,19 @@ fi
 
 if [[ ! -f "$KEY_FILE" || ! -f "$CERT_FILE" ]]; then
   umask 077
+  SAN_EXT="IP:${LISTEN_IP}"
+  if [[ -n "$EXTRA_SAN_IPS" ]]; then
+    IFS=',' read -ra EXTRA_LIST <<< "$EXTRA_SAN_IPS"
+    for ip in "${EXTRA_LIST[@]}"; do
+      [[ -n "$ip" ]] && SAN_EXT="${SAN_EXT},IP:${ip}"
+    done
+  fi
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
     -days 365 -nodes \
     -keyout "$KEY_FILE" -out "$CERT_FILE" \
     -subj "/CN=${INSTANCE_ID}" \
-    -addext "subjectAltName=IP:${LISTEN_IP}" >/dev/null 2>&1
-  echo "Created TLS cert/key for IP ${LISTEN_IP}: $CERT_FILE"
+    -addext "subjectAltName=${SAN_EXT}" >/dev/null 2>&1
+  echo "Created TLS cert/key for SAN ${SAN_EXT}: $CERT_FILE"
 else
   echo "Reusing existing TLS cert/key: $CERT_FILE"
 fi
@@ -59,7 +67,7 @@ PIN="$(openssl x509 -in "$CERT_FILE" -noout -fingerprint -sha256 | sed 's/.*=//;
 cat > "$PATCH_FILE" <<EOF
 - insert:
     - id: dsh-native-bridge
-      name: ${REPO_ROOT}/host-plugin
+      name: ${REPO_ROOT}/host-plugin/index.js
       config:
         instanceId: ${INSTANCE_ID}
         listenHost: ${LISTEN_IP}
