@@ -59,3 +59,27 @@
   - `host-plugin/test/dsh-version-contract.test.mjs`
   - `host-plugin/README.md`
   - `docs/requirements-and-design.md`
+
+---
+
+## [2026-12-23] Git 初始化、M0-C PTY 终端桥与 Expo 客户端骨架完成
+
+- **背景/动机**: 建立版本管理并按设计文档连续推进至「宿主远控插件 + 安卓移动端 App 代码完整就绪」状态，便于后续构建 APK 并真机验收。
+- **核心操作**:
+  1. 初始化 Git 仓库（`main` 分支）与 `.gitignore`（排除 `base.apk`、`node_modules`、证书私钥等）。
+  2. 核实 DSH `0.2.2-rc.3` 与 `0.3.0-rc.4` 的 `dsh-api-terminal-controller` 契约，发现 `attach()` 需通过 `ctx.extend({ invocation }).get('terminalController')` 注入 `uplink`。
+  3. 在 `host-plugin/core.js` 抽取共享 `writeSseEvent`（2 MiB 单帧上限 + 5s 背压 drain 超时）、`safeTerminalId` 与有界异步 `createInputQueue`；在 `host-plugin/index.js` 实现 `/terminals`、`/terminal/env`、`/terminal/new`、`/terminal/rename`、`/terminal/close`、`/terminal/follow`、`/terminal/input`（按设备归属校验、撤销清理、输入序列号提交成功后递增），并在 SSE 路由加上 `res.flushHeaders()`。
+  4. 补齐 `host-plugin` 直接测试：core 10/10、contracts 2/2（含 `terminalController`）、DSH `0.2.2-rc.3` 与 `0.3.0-rc.4` Host 集成各 27/27。
+  5. 搭建 `app/`（React Native + Expo TypeScript，`com.frog755.dshnative`）：实现 `src/core/`（SSE 解析、M0-B cursor backfill/去重/gap 检测状态机、全接口 `DshBridgeClient`、5s 通知去重与脱敏、安全存储 schema）及 5 个页面（配对、会话列表、流式对话+斜杠命令+审批/提问卡、离线 ANSI WebView 终端+扩展键栏、设置）。`app/test/core.test.ts` 通过 6/6。
+  6. 编写 `docs/install-and-test.md`（插件安装、EAS/本地 APK 打包与真机测试清单）。
+- **影响/结果**: 宿主插件 M0-A/B/C 与客户端首版完整代码已就绪；受限于当前机器无 JDK 17 / Android SDK，APK 打包需通过 EAS 或补齐本地 SDK 后执行。
+- **关联文件**:
+  - `.gitignore`
+  - `host-plugin/core.js`
+  - `host-plugin/index.js`
+  - `host-plugin/test/core.test.mjs`
+  - `host-plugin/test/host-routes.test.mjs`
+  - `host-plugin/test/dsh-version-contract.test.mjs`
+  - `host-plugin/README.md`
+  - `app/`
+  - `docs/install-and-test.md`
