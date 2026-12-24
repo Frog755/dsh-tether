@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
+  AppState,
   ScrollView,
   StyleSheet,
   Switch,
@@ -10,6 +11,7 @@ import {
 } from 'react-native';
 import * as Clipboard from 'expo-clipboard';
 import { DshBridgeClient } from '../core/client.ts';
+import { buildTestNotification } from '../core/notifications.ts';
 import type {
   AppPreferences,
   FontScalePreset,
@@ -21,6 +23,8 @@ import type { AppTheme } from '../theme.ts';
 import {
   configureAndroidNotificationChannels,
   getNotificationPermissionGranted,
+  openSystemNotificationSettings,
+  presentLocalNotification,
 } from '../services/notifications.ts';
 import { DshIcon } from '../components/DshIcon.tsx';
 import type { DshIconName } from '../components/dshIconsData.ts';
@@ -71,15 +75,49 @@ export function SettingsScreen({
   const [rotatedInfo, setRotatedInfo] = useState<{ code: string; expiresAt: number; pairUri?: string } | null>(null);
   const [pingResult, setPingResult] = useState<{ ok: boolean; latencyMs: number; error?: string } | null>(null);
   const [pinging, setPinging] = useState(false);
+  const [testNotifStatus, setTestNotifStatus] = useState<{ ok: boolean; text: string } | null>(null);
+  const [sendingTestNotif, setSendingTestNotif] = useState(false);
   const [message, setMessage] = useState('');
 
   useEffect(() => {
     void getNotificationPermissionGranted().then(setPermissionOk);
+    const sub = AppState.addEventListener('change', state => {
+      if (state === 'active') {
+        void getNotificationPermissionGranted().then(setPermissionOk);
+      }
+    });
+    return () => sub.remove();
   }, []);
 
   const handleRequestPermission = async () => {
     const granted = await configureAndroidNotificationChannels();
     setPermissionOk(granted);
+    if (!granted) {
+      await openSystemNotificationSettings().catch(() => {});
+    }
+  };
+
+  const handleSendTestNotification = async () => {
+    if (sendingTestNotif) return;
+    setSendingTestNotif(true);
+    setTestNotifStatus(null);
+    try {
+      const granted = await configureAndroidNotificationChannels();
+      setPermissionOk(granted);
+      if (!granted) {
+        setTestNotifStatus({ ok: false, text: '未获得系统通知权限，请先开启通知权限' });
+        return;
+      }
+      await presentLocalNotification(buildTestNotification());
+      setTestNotifStatus({ ok: true, text: '已发送测试通知，请查看顶部横幅或下拉通知栏' });
+    } catch (err) {
+      setTestNotifStatus({
+        ok: false,
+        text: err instanceof Error ? `发送失败：${err.message}` : '发送测试通知失败',
+      });
+    } finally {
+      setSendingTestNotif(false);
+    }
   };
 
   const handleTestConnection = async () => {
@@ -395,11 +433,54 @@ export function SettingsScreen({
           )}
           {renderSwitchRow(
             '后台持续监听',
-            '在系统允许范围内保持事件通道活跃',
+            '开启原生前台保活服务，退回桌面或锁屏后持续接收提醒',
             notificationSettings.backgroundMonitor,
             val => onUpdateNotifications({ ...notificationSettings, backgroundMonitor: val }),
-            true,
           )}
+          <TouchableOpacity
+            style={[styles.row, { borderBottomColor: theme.menuHairline, borderBottomWidth: StyleSheet.hairlineWidth }]}
+            onPress={() => void handleSendTestNotification()}
+            activeOpacity={0.65}
+            disabled={sendingTestNotif}
+          >
+            <View style={styles.rowTextWrap}>
+              <Text style={[styles.rowTitle, { color: theme.accent }]}>
+                {sendingTestNotif ? '正在发送测试通知...' : '发送测试通知'}
+              </Text>
+              <Text
+                style={[
+                  styles.rowSub,
+                  {
+                    color: testNotifStatus
+                      ? testNotifStatus.ok
+                        ? theme.success
+                        : theme.danger
+                      : theme.textMuted,
+                  },
+                ]}
+              >
+                {testNotifStatus?.text || '立即触发一条高优先级测试提醒，验证系统横幅与提示音'}
+              </Text>
+            </View>
+            {sendingTestNotif ? (
+              <ActivityIndicator size="small" color={theme.accent} />
+            ) : (
+              <DshIcon name="ChevronRight" size={16} color={theme.textMuted} />
+            )}
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={styles.row}
+            onPress={() => void openSystemNotificationSettings().catch(() => {})}
+            activeOpacity={0.65}
+          >
+            <View style={styles.rowTextWrap}>
+              <Text style={[styles.rowTitle, { color: theme.text }]}>系统通知设置</Text>
+              <Text style={[styles.rowSub, { color: theme.textMuted }]}>
+                在系统设置中开启悬浮通知（横幅）、锁屏显示与省电白名单
+              </Text>
+            </View>
+            <DshIcon name="ChevronRight" size={16} color={theme.textMuted} />
+          </TouchableOpacity>
         </View>
 
         {/* 5. 效率工具 */}

@@ -34,7 +34,7 @@
       [
         "expo-notifications",
         {
-          "defaultChannel": "dsh-events"
+          "defaultChannel": "tether-events-v2"
         }
       ],
       "expo-font"

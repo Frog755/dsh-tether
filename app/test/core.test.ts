@@ -10,7 +10,14 @@ import {
   ingestFollowFrame,
   resolveSessionStatus,
 } from '../src/core/sync.ts';
-import { DEFAULT_NOTIFICATION_SETTINGS, NotificationDeduplicator } from '../src/core/notifications.ts';
+import {
+  buildTestNotification,
+  CHANNEL_EVENTS,
+  CHANNEL_INTERACTIONS,
+  DEFAULT_NOTIFICATION_SETTINGS,
+  extractTurnEndStatus,
+  NotificationDeduplicator,
+} from '../src/core/notifications.ts';
 import {
   BridgeApiError,
   DshBridgeClient,
@@ -129,37 +136,114 @@ test('filterSlashCommands supports prefix, substring, and fuzzy matching', () =>
   assert.deepEqual(filterSlashCommands(commands, '/mod').map(c => c.name), ['model']);
 });
 
-test('NotificationDeduplicator enforces 5s per-session cooldown and strips sensitive content', () => {
+test('NotificationDeduplicator enforces 5s per-session cooldown, parses real DSH events, and strips sensitive content', () => {
   const dedup = new NotificationDeduplicator(5000);
   const first = dedup.evaluate(
     'host-a',
     'session-1',
-    { type: 'event', event: { type: 'turn/end', seq: 10, data: { status: 'completed', secret: 'do-not-leak' } } },
+    { type: 'event', event: { type: 'turn/end', seq: 10, data: { reason: { kind: 'error', error: { message: 'boom' } }, secret: 'do-not-leak' } } },
     DEFAULT_NOTIFICATION_SETTINGS,
     1000,
+    '调试会话',
   );
   assert.ok(first);
-  assert.equal(first.channelId, 'dsh-events');
+  assert.equal(first.channelId, CHANNEL_EVENTS);
+  assert.equal(first.title, '任务执行出错');
+  assert.equal(first.body, '「调试会话」执行出错');
   assert.equal(JSON.stringify(first).includes('do-not-leak'), false);
 
-  const throttled = dedup.evaluate(
+  // Passive turn-end duplicate within 5s is throttled
+  const passiveThrottled = dedup.evaluate(
     'host-a',
     'session-1',
-    { type: 'event', event: { type: 'approval/asked', seq: 11 } },
+    { type: 'event', event: { type: 'turn/end', seq: 11, data: { reason: { kind: 'completed' } } } },
+    DEFAULT_NOTIFICATION_SETTINGS,
+    2500,
+  );
+  assert.equal(passiveThrottled, null);
+
+  // Urgent approval supersedes passive cooldown
+  const urgentAllowed = dedup.evaluate(
+    'host-a',
+    'session-1',
+    { type: 'event', event: { type: 'approval/asked', seq: 12, data: { toolName: 'shell' } } },
     DEFAULT_NOTIFICATION_SETTINGS,
     3000,
+    '调试会话',
   );
-  assert.equal(throttled, null);
+  assert.ok(urgentAllowed);
+  assert.equal(urgentAllowed.channelId, CHANNEL_INTERACTIONS);
+  assert.equal(urgentAllowed.body, '「调试会话」请求执行 shell');
 
-  const allowed = dedup.evaluate(
+  // Rapid duplicate urgent event within 5s is throttled
+  const urgentThrottled = dedup.evaluate(
     'host-a',
     'session-1',
-    { type: 'event', event: { type: 'approval/asked', seq: 12 } },
+    { type: 'event', event: { type: 'approval/asked', seq: 13 } },
     DEFAULT_NOTIFICATION_SETTINGS,
-    6001,
+    4000,
   );
-  assert.ok(allowed);
-  assert.equal(allowed.channelId, 'dsh-interactions');
+  assert.equal(urgentThrottled, null);
+
+  // Real DSH question via tool/call ask_user_question after cooldown
+  const questionNote = dedup.evaluate(
+    'host-a',
+    'session-1',
+    { type: 'event', event: { type: 'tool/call', seq: 14, data: { name: 'ask_user_question' } } },
+    DEFAULT_NOTIFICATION_SETTINGS,
+    9001,
+    '调试会话',
+  );
+  assert.ok(questionNote);
+  assert.equal(questionNote.category, 'question');
+  assert.equal(questionNote.channelId, CHANNEL_INTERACTIONS);
+
+  // Real DSH goal/change completion
+  const goalNote = dedup.evaluate(
+    'host-a',
+    'session-2',
+    { type: 'event', event: { type: 'goal/change', seq: 20, data: { operation: 'update', goal: { status: 'completed' } } } },
+    DEFAULT_NOTIFICATION_SETTINGS,
+    10000,
+  );
+  assert.ok(goalNote);
+  assert.equal(goalNote.category, 'goal-complete');
+
+  // Interaction polling dedupes by interactionId
+  const inter1 = dedup.evaluateInteraction(
+    'host-a',
+    'session-3',
+    { interactionId: 'int-1', kind: 'question', sessionId: 'session-3', createdAt: 1000 },
+    DEFAULT_NOTIFICATION_SETTINGS,
+    10000,
+    '产品规划',
+  );
+  assert.ok(inter1);
+  assert.equal(inter1.category, 'question');
+  const inter1Repeat = dedup.evaluateInteraction(
+    'host-a',
+    'session-3',
+    { interactionId: 'int-1', kind: 'question', sessionId: 'session-3', createdAt: 1000 },
+    DEFAULT_NOTIFICATION_SETTINGS,
+    20000,
+    '产品规划',
+  );
+  assert.equal(inter1Repeat, null);
+
+  // Cross-session running -> idle transition
+  const trans = dedup.evaluateSessionTransition(
+    'host-b',
+    { sessionId: 'session-9', title: '后端构建', running: false },
+    true,
+    DEFAULT_NOTIFICATION_SETTINGS,
+    15000,
+    '后端构建',
+    'dsh-19292',
+  );
+  assert.ok(trans);
+  assert.equal(trans.body, '「后端构建」（dsh-19292）已完成');
+  assert.equal(extractTurnEndStatus({ reason: { kind: 'aborted' } }), 'aborted');
+  assert.equal(buildTestNotification().channelId, CHANNEL_INTERACTIONS);
 });
 
 test('DshBridgeClient sends auth header and surfaces structured BridgeApiError', async () => {

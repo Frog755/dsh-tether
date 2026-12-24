@@ -66,6 +66,7 @@ import type {
   PendingInteraction,
   ProviderModels,
   QuestionAnswerEntry,
+  SessionEventRecord,
   SessionSummary,
   SkillEntry,
 } from '../core/types.ts';
@@ -91,6 +92,7 @@ interface Props {
   initialModel?: ModelSelection;
   client: DshBridgeClient;
   notificationSettings: NotificationSettings;
+  notificationDedup?: NotificationDeduplicator;
   preferences: AppPreferences;
   bookmarkCount: number;
   drawerCache: DrawerCacheData;
@@ -122,6 +124,7 @@ export function ChatScreen({
   initialModel,
   client,
   notificationSettings,
+  notificationDedup,
   preferences,
   bookmarkCount,
   drawerCache,
@@ -408,7 +411,8 @@ export function ChatScreen({
   );
 
   const syncRef = useRef(createSessionSyncState(profile.instanceId, initialSession.sessionId));
-  const dedupRef = useRef(new NotificationDeduplicator(5_000));
+  const localDedupRef = useRef(new NotificationDeduplicator(5_000));
+  const dedup = notificationDedup ?? localDedupRef.current;
   const listRef = useRef<FlatList<ChatDisplayMessage>>(null);
   const lastFrameAtRef = useRef<number>(Date.now());
   // Keep newly sent optimistic user messages sticky across SSE flushes until the real user/message arrives.
@@ -599,6 +603,7 @@ export function ChatScreen({
     let attempt = 0;
     let sseLive = false;
     let httpHealthy = false;
+    let initialHistorySettled = false;
     const isActivelySynced = () => httpHealthy || sseLive || Date.now() - lastFrameAtRef.current < 10_000;
     let activeAbort: AbortController | null = null;
     let pollTimer: ReturnType<typeof setInterval> | null = null;
@@ -611,11 +616,28 @@ export function ChatScreen({
       }
     }, 5_000);
 
+    const notifyEventRecord = (record: SessionEventRecord) => {
+      const note = dedup.evaluate(
+        profile.instanceId,
+        session.sessionId,
+        record,
+        notificationSettings,
+        Date.now(),
+        getSessionTitle(session),
+      );
+      if (note) {
+        void presentLocalNotification(note).catch(err => {
+          console.warn('[Notifications] presentLocalNotification failed:', err);
+        });
+      }
+    };
+
     // Fast HTTP history/reply sync: loads old sessions immediately AND acts as a seamless
     // fallback whenever SSE is buffering or reconnecting on cellular/VPN/HTTP2 proxies.
     const syncViaHttp = async () => {
       if (cancelled || fallbackInFlight) return;
       fallbackInFlight = true;
+      const shouldNotifyNew = initialHistorySettled;
       try {
         const page = await client.messages({ sessionId: session.sessionId, maxMessages: 50 });
         if (cancelled || !Array.isArray(page.records)) return;
@@ -624,8 +646,14 @@ export function ChatScreen({
         let insertedAny = false;
         for (const rec of page.records) {
           const info = ingestFollowFrame(syncRef.current, { type: 'event', event: rec.event });
-          if (info.inserted) insertedAny = true;
+          if (info.inserted) {
+            insertedAny = true;
+            if (shouldNotifyNew && rec.event) {
+              notifyEventRecord({ type: 'event', event: rec.event });
+            }
+          }
         }
+        initialHistorySettled = true;
         if (typeof page.hasMore === 'boolean') syncRef.current.hasMoreHistory = page.hasMore;
         if (insertedAny) {
           flushUi();
@@ -678,7 +706,24 @@ export function ChatScreen({
       const pollInteractions = async () => {
         try {
           const res = await client.interactions(session.sessionId);
-          if (!cancelled) setInteractions(res.items || []);
+          if (cancelled) return;
+          const items = res.items || [];
+          setInteractions(items);
+          for (const item of items) {
+            const note = dedup.evaluateInteraction(
+              profile.instanceId,
+              session.sessionId,
+              item,
+              notificationSettings,
+              Date.now(),
+              getSessionTitle(session),
+            );
+            if (note) {
+              void presentLocalNotification(note).catch(err => {
+                console.warn('[Notifications] interaction notification failed:', err);
+              });
+            }
+          }
         } catch {
           // Keep current cards until next poll.
         }
@@ -707,14 +752,31 @@ export function ChatScreen({
                   return;
                 }
                 const info = ingestFollowFrame(syncRef.current, frame);
+                if (frame.type === 'snapshot' && !info.needsBackfill) {
+                  initialHistorySettled = true;
+                }
                 if (info.needsBackfill) {
+                  const shouldNotifyBackfill = initialHistorySettled;
+                  const backfilled: SessionEventRecord[] = [];
                   void backfillFromCut(
                     syncRef.current,
                     params => client.messages({ sessionId: session.sessionId, ...params }),
-                    { throughSeq: info.throughSeq, afterSeq: info.afterSeq },
+                    {
+                      throughSeq: info.throughSeq,
+                      afterSeq: info.afterSeq,
+                      onInserted: rec => backfilled.push(rec),
+                    },
                   )
                     .then(() => {
-                      if (!cancelled) flushUi();
+                      initialHistorySettled = true;
+                      if (!cancelled) {
+                        flushUi();
+                        if (shouldNotifyBackfill) {
+                          for (const rec of backfilled) {
+                            if (rec.event) notifyEventRecord({ type: 'event', event: rec.event });
+                          }
+                        }
+                      }
                     })
                     .catch(() => {});
                 } else {
@@ -723,16 +785,8 @@ export function ChatScreen({
                   } else {
                     flushUi();
                   }
-                  if (frame.type === 'event' && frame.event) {
-                    const note = dedupRef.current.evaluate(
-                      profile.instanceId,
-                      session.sessionId,
-                      { type: 'event', event: frame.event },
-                      notificationSettings,
-                      Date.now(),
-                      getSessionTitle(session),
-                    );
-                    if (note) void presentLocalNotification(note).catch(() => {});
+                  if (frame.type === 'event' && frame.event && info.inserted) {
+                    notifyEventRecord({ type: 'event', event: frame.event });
                   }
                 }
                 sseLive = true;
@@ -777,7 +831,7 @@ export function ChatScreen({
       clearTimeout(loadingSafetyTimer);
       activeAbort?.abort();
     };
-  }, [client, draftKey, flushUi, notificationSettings, profile.instanceId, reconnectTick, scheduleFlushUi, session.isDraft, session.sessionId]);
+  }, [client, dedup, draftKey, flushUi, notificationSettings, profile.instanceId, reconnectTick, scheduleFlushUi, session.isDraft, session.sessionId]);
 
   const handleLoadOlder = async () => {
     if (loadingOlder || !hasMoreHistory) return;

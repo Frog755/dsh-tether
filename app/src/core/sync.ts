@@ -204,7 +204,19 @@ export async function prependOlderPage(
 export async function backfillFromCut(
   state: SessionSyncState,
   fetchPage: (params: { throughSeq: number; beforeSeq?: number; maxMessages: number }) => Promise<MessagesPage>,
-  { throughSeq, afterSeq, pageSize = 50, maxPages = 20 }: { throughSeq: number; afterSeq: number; pageSize?: number; maxPages?: number },
+  {
+    throughSeq,
+    afterSeq,
+    pageSize = 50,
+    maxPages = 20,
+    onInserted,
+  }: {
+    throughSeq: number;
+    afterSeq: number;
+    pageSize?: number;
+    maxPages?: number;
+    onInserted?: (record: SessionEventRecord) => void;
+  },
 ): Promise<{ applied: number; replayed: number; truncated: boolean }> {
   const collected: SessionEventRecord[] = [];
   let beforeSeq: number | undefined;
@@ -231,7 +243,10 @@ export async function backfillFromCut(
   collected.sort((a, b) => (recordSeq(a) ?? 0) - (recordSeq(b) ?? 0));
   let applied = 0;
   for (const record of collected) {
-    if (insertRecord(state, record, true)) applied++;
+    if (insertRecord(state, record, true)) {
+      applied++;
+      onInserted?.(record);
+    }
   }
 
   state.snapshotCut = null;
@@ -239,7 +254,10 @@ export async function backfillFromCut(
   pending.sort((a, b) => (recordSeq(a) ?? 0) - (recordSeq(b) ?? 0));
   let replayed = 0;
   for (const record of pending) {
-    if (insertRecord(state, record)) replayed++;
+    if (insertRecord(state, record)) {
+      replayed++;
+      onInserted?.(record);
+    }
   }
   return { applied, replayed, truncated };
 }

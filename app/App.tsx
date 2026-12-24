@@ -17,7 +17,8 @@ import {
   probeAllEndpoints,
 } from './src/core/client.ts';
 import { ChannelHealthLedger, shouldRerankChannels } from './src/core/channelHealth.ts';
-import { DEFAULT_NOTIFICATION_SETTINGS } from './src/core/notifications.ts';
+import { DEFAULT_NOTIFICATION_SETTINGS, NotificationDeduplicator } from './src/core/notifications.ts';
+import { getSessionTitle } from './src/core/sync.ts';
 import { DEFAULT_APP_PREFERENCES } from './src/core/storage.ts';
 import type {
   AppPreferences,
@@ -61,6 +62,9 @@ import {
 } from './src/services/secureStore.ts';
 import {
   configureAndroidNotificationChannels,
+  getInitialNotificationTap,
+  presentLocalNotification,
+  setBackgroundMonitorRunning,
   subscribeNotificationTap,
 } from './src/services/notifications.ts';
 import { PairingScreen } from './src/screens/PairingScreen.tsx';
@@ -137,6 +141,12 @@ function AppShell() {
   }, []);
   const [cachedProviders, setCachedProviders] = useState<ProviderModels[]>([]);
   const [cachedDefaultModel, setCachedDefaultModel] = useState<ModelSelection | null>(null);
+  const notificationDedupRef = React.useRef(new NotificationDeduplicator(5_000));
+  const prevRunningSessionsRef = React.useRef<Record<string, boolean>>({});
+  const handledNotifTapIdsRef = React.useRef<Set<string>>(new Set());
+  const drawerCachesRef = React.useRef<Record<string, DrawerCacheData>>({});
+  drawerCachesRef.current = drawerCaches;
+  const appStateRef = React.useRef(AppState.currentState);
 
   const theme = useMemo(() => getTheme(themeMode), [themeMode]);
 
@@ -486,18 +496,102 @@ function AppShell() {
     };
   }, []);
 
-  useEffect(() => {
-    return subscribeNotificationTap(({ instanceId, sessionId }) => {
+  const openSessionFromNotification = useCallback(
+    ({ instanceId, sessionId, responseId }: { instanceId: string; sessionId: string; responseId: string }) => {
+      if (handledNotifTapIdsRef.current.has(responseId)) return;
       const match = profiles.find(p => p.instanceId === instanceId);
       if (!match) return;
+      handledNotifTapIdsRef.current.add(responseId);
       void loadDeviceToken(match.instanceId).then(token => {
         if (!token) return;
+        const cached = drawerCachesRef.current[match.instanceId]?.sessions.find(
+          s => s.sessionId === sessionId,
+        );
+        const targetSession: SessionSummary = cached ?? { sessionId };
         setActiveInstanceId(match.instanceId);
         setActiveToken(token);
-        setRoute({ name: 'chat', session: { sessionId } });
+        void saveActiveInstanceId(match.instanceId);
+        setLastSession(targetSession);
+        setRoute({ name: 'chat', session: targetSession });
       });
+    },
+    [profiles],
+  );
+
+  useEffect(() => {
+    if (profiles.length === 0) return;
+    void getInitialNotificationTap().then(tap => {
+      if (tap) openSessionFromNotification(tap);
     });
-  }, [profiles]);
+    return subscribeNotificationTap(openSessionFromNotification);
+  }, [openSessionFromNotification, profiles.length]);
+
+  // Sync Android Foreground Service with the "后台持续监听" toggle.
+  useEffect(() => {
+    if (booting) return;
+    const shouldRun = Boolean(notificationSettings.backgroundMonitor && profiles.length > 0);
+    void setBackgroundMonitorRunning(shouldRun);
+  }, [booting, notificationSettings.backgroundMonitor, profiles.length]);
+
+  // Detect running -> idle transitions across ALL paired devices and ALL sessions
+  // (covers background sessions, secondary hosts, and non-chat routes like Settings/Terminal).
+  useEffect(() => {
+    const prev = prevRunningSessionsRef.current;
+    const nextMap: Record<string, boolean> = {};
+    const multiHost = profiles.length > 1;
+    for (const host of profiles) {
+      const cache = drawerCaches[host.instanceId];
+      if (!cache) continue;
+      const archived = new Set(cache.archivedIds);
+      for (const s of cache.sessions) {
+        if (archived.has(s.sessionId) || s.blank || s.origin === 'subagent' || s.parentSessionId) {
+          continue;
+        }
+        const key = `${host.instanceId}:${s.sessionId}`;
+        const isRunning = Boolean(s.running);
+        nextMap[key] = isRunning;
+        if (prev[key] === true && !isRunning) {
+          const note = notificationDedupRef.current.evaluateSessionTransition(
+            host.instanceId,
+            s,
+            true,
+            notificationSettings,
+            Date.now(),
+            getSessionTitle(s),
+            multiHost ? host.label : undefined,
+          );
+          if (note) {
+            void presentLocalNotification(note).catch(err => {
+              console.warn('[Notifications] global transition notification failed:', err);
+            });
+          }
+        }
+      }
+    }
+    prevRunningSessionsRef.current = nextMap;
+  }, [drawerCaches, notificationSettings, profiles]);
+
+  // Lightweight periodic session poll across all paired devices so background sessions,
+  // non-chat routes, and backgroundMonitor mode reliably emit task completion notifications.
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', next => {
+      appStateRef.current = next;
+    });
+    return () => sub.remove();
+  }, []);
+
+  useEffect(() => {
+    if (booting || profiles.length === 0) return;
+    const anyEnabled =
+      notificationSettings.turnEnd || notificationSettings.approval || notificationSettings.question;
+    if (!anyEnabled) return;
+    const timer = setInterval(() => {
+      const isForeground = appStateRef.current === 'active';
+      if (!isForeground && !notificationSettings.backgroundMonitor) return;
+      void refreshDrawerCache();
+    }, 8_000);
+    return () => clearInterval(timer);
+  }, [booting, notificationSettings, profiles.length, refreshDrawerCache]);
 
   // Android hardware back button: navigate back through sub-screens instead of exiting the app.
   useEffect(() => {
@@ -900,6 +994,7 @@ function AppShell() {
             initialModel={route.initialModel}
             client={client}
             notificationSettings={notificationSettings}
+            notificationDedup={notificationDedupRef.current}
             preferences={preferences}
             bookmarkCount={bookmarks.length}
             drawerCache={drawerCache}
