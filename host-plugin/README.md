@@ -3,7 +3,11 @@
 DSH Tether 是为 **Tether** 手机端 App 提供安全通信能力的 DSH 宿主桥接插件。它在独立端口监听手机端请求，不影响 DSH 原有 Web 服务，并在 DSH Web 上提供本机专用的前端控制台界面。
 
 - **零外部 npm 依赖**：内置纯 JS 二维码 SVG 生成器与前端控制台页面，克隆后即可直接加载。
+- **多路线自动协同**：原生整合局域网（LAN）、EasyTier 虚拟组网、443 WSS 反向中转与 Cloudflare 隧道，二维码一次配对即可多网络无缝切换。
+- **安全隔离**：强制 TLS 证书固定（Pinning）、一次性 Pepper HMAC 配对码、SHA-256 Token 哈希与 loopback 专用控制面。
 - **双版本兼容**：同时兼容 DSH `0.2.2+` 与 `0.3.0+`。
+
+![DSH Tether Web Console](./screenshots/web-console.png)
 
 ---
 

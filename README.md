@@ -6,6 +6,32 @@
 
 ---
 
+## 核心优势
+
+- **原生级移动交互体验**：基于 React Native + Reanimated 打造，支持流式 SSE 实时输出、模型切换、按模型能力动态显示的推理强度滑杆、工作区文件与 Git Diff 语法高亮，以及内置离线 xterm.js 的远程 PTY 终端。
+- **多路线自动测速与无缝切换**：同一宿主同时支持 **局域网（LAN）**、**虚拟组网（EasyTier）**、**443 WSS 二进制多路复用中转** 与 **Cloudflare 隧道**，Wi-Fi 与蜂窝网络切换时自动优选低延迟路线，无需重复配对。
+- **宿主插件零外部依赖**：`host-plugin/` 不依赖任何第三方 npm 包（内置纯 JS 二维码 SVG 生成器与自包含前端控制台），免 `allowBuilds` 构建授权，同时兼容 DSH `0.2.2+` 与 `0.3.0+`。
+- **日常极简操作，进阶交给 Agent**：本机 Web 控制台（`/tether`）只保留扫码配对、基础配置与设备撤销等高频操作；TLS 证书签发、虚拟组网、443 中转与 systemd 托管等细节配置，直接把内置提示词发给 DSH / AI Agent 即可全自动完成。
+- **端到端安全设计**：非本机监听强制 TLS 证书固定（Pinning），8 位一次性配对码使用加盐 HMAC 校验，设备 Token 仅存 SHA-256 哈希，Web 控制台严格限定本机 loopback 访问，不暴露 DSH Web 原生入口。
+
+---
+
+## 界面预览
+
+### DSH Tether Web 控制台（支持自动跟随浅色 / 深色模式）
+
+| 浅色模式 | 深色模式 |
+| :---: | :---: |
+| ![DSH Tether Web Console Light](./docs/screenshots/web-console.png) | ![DSH Tether Web Console Dark](./docs/screenshots/web-console-dark.png) |
+
+### Tether 手机端扫码配对
+
+<p align="center">
+  <img src="./docs/screenshots/app-pairing.png" alt="Tether Android Pairing Screen" width="280" />
+</p>
+
+---
+
 ## 仓库结构
 
 ```text
