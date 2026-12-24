@@ -721,13 +721,26 @@ export class DshBridgeClient {
     }>('instance', { signal });
   }
 
-  async ping(timeoutMs = 6000): Promise<{ ok: boolean; latencyMs: number; error?: string }> {
+  async ping(timeoutMs = 6000): Promise<{ ok: boolean; latencyMs: number; coldMs?: number; error?: string }> {
     const start = Date.now();
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
       await this.instance(ctrl.signal);
-      return { ok: true, latencyMs: Date.now() - start };
+      const firstMs = Date.now() - start;
+      // On high-RTT WAN/relay links, the first call includes cold TCP + TLS 1.3 handshake (~2 RTT extra).
+      // Run one immediate follow-up on the pooled keep-alive socket to report true steady-state RTT.
+      if (firstMs >= 450 && timeoutMs - firstMs >= 800 && !ctrl.signal.aborted) {
+        const warmStart = Date.now();
+        try {
+          await this.instance(ctrl.signal);
+          const warmMs = Date.now() - warmStart;
+          return { ok: true, latencyMs: Math.min(firstMs, warmMs), coldMs: firstMs };
+        } catch {
+          return { ok: true, latencyMs: firstMs };
+        }
+      }
+      return { ok: true, latencyMs: firstMs };
     } catch (err) {
       const isAbort = err instanceof Error && err.name === 'AbortError';
       const error = isAbort
