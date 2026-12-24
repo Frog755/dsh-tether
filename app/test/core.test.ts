@@ -35,6 +35,24 @@ import {
   shouldRerankChannels,
 } from '../src/core/channelHealth.ts';
 import { computeSessionStats } from '../src/core/sessionStats.ts';
+import {
+  buildBreadcrumbs,
+  classifyFileEntry,
+  classifyFileReadError,
+  formatFileSize,
+} from '../src/core/fileUtils.ts';
+import {
+  applySearchHighlights,
+  findCodeMatches,
+  highlightCodeLines,
+} from '../src/core/codeHighlight.ts';
+import {
+  applyTerminalModifiers,
+  nextModifierOnLongPress,
+  nextModifierOnTap,
+  resolveTerminalStatusDot,
+} from '../src/core/terminalKeys.ts';
+import { buildTerminalHtml, getTerminalPalette } from '../src/services/terminalHtml.ts';
 
 test('SseParser handles chunk splits, CRLF, comments, and multiline data', () => {
   const parser = new SseParser();
@@ -549,4 +567,78 @@ test('resolveSessionStatus enforces single semantic priority across all UI surfa
   assert.equal(resolveSessionStatus({ running: true, completedRecently: true }), 'running');
   assert.equal(resolveSessionStatus({ running: true, hasError: true }), 'error');
   assert.equal(resolveSessionStatus({ running: true, hasError: true, hasPendingInput: true }), 'needs-input');
+});
+
+test('fileUtils classifies file entries, builds breadcrumbs, and categorizes 413/415 read failures', () => {
+  assert.equal(classifyFileEntry({ name: 'src', kind: 'dir' }).visualKind, 'dir');
+  assert.equal(classifyFileEntry({ name: 'App.tsx', kind: 'file' }).language, 'typescript');
+  assert.equal(classifyFileEntry({ name: 'package.json', kind: 'file' }).visualKind, 'config');
+  assert.equal(classifyFileEntry({ name: '.env.local', kind: 'file' }).visualKind, 'env');
+  assert.equal(classifyFileEntry({ name: 'deploy.sh', kind: 'file' }).visualKind, 'shell');
+
+  assert.deepEqual(buildBreadcrumbs('tether', 'app/src/screens'), [
+    { label: 'tether', subpath: '' },
+    { label: 'app', subpath: 'app' },
+    { label: 'src', subpath: 'app/src' },
+    { label: 'screens', subpath: 'app/src/screens' },
+  ]);
+  assert.equal(formatFileSize(1536), '1.5 KB');
+
+  const binErr = classifyFileReadError(new BridgeApiError(415, 'binary-file', 'binary'));
+  assert.equal(binErr.kind, 'binary');
+  const bigErr = classifyFileReadError(new BridgeApiError(413, 'file-too-large', 'too large'));
+  assert.equal(bigErr.kind, 'too-large');
+});
+
+test('codeHighlight tokenizes cross-line comments, JSON, and overlays search matches', () => {
+  const src = '/* multi\nline */ const count = 42; // end';
+  const lines = highlightCodeLines(src, 'typescript');
+  assert.equal(lines.length, 2);
+  assert.equal(lines[0][0].kind, 'comment');
+  assert.equal(lines[1][0].kind, 'comment');
+  assert.ok(lines[1].some(t => t.kind === 'keyword' && t.text === 'const'));
+  assert.ok(lines[1].some(t => t.kind === 'number' && t.text === '42'));
+  assert.ok(lines[1].some(t => t.kind === 'comment' && t.text.includes('// end')));
+
+  const matches = findCodeMatches(src.split('\n'), 'count');
+  assert.equal(matches.length, 1);
+  assert.equal(matches[0].lineIndex, 1);
+  const segs = applySearchHighlights(lines[1], [
+    { start: matches[0].start, end: matches[0].end, globalIndex: 0 },
+  ]);
+  assert.ok(segs.some(s => s.text === 'count' && s.matchIndex === 0));
+});
+
+test('terminalKeys handles one-shot/locked modifiers and unified StatusDot semantics', () => {
+  assert.equal(nextModifierOnTap('off'), 'oneshot');
+  assert.equal(nextModifierOnTap('oneshot'), 'off');
+  assert.equal(nextModifierOnLongPress('off'), 'locked');
+  assert.equal(nextModifierOnLongPress('locked'), 'off');
+
+  const oneShot = applyTerminalModifiers('c', 'oneshot', 'off');
+  assert.equal(oneShot.data, '\x03');
+  assert.equal(oneShot.nextCtrl, 'off');
+
+  const locked = applyTerminalModifiers('d', 'locked', 'off');
+  assert.equal(locked.data, '\x04');
+  assert.equal(locked.nextCtrl, 'locked');
+
+  const altB = applyTerminalModifiers('b', 'off', 'oneshot');
+  assert.equal(altB.data, '\x1bb');
+  assert.equal(altB.nextAlt, 'off');
+
+  assert.equal(resolveTerminalStatusDot('connecting'), 'running');
+  assert.equal(resolveTerminalStatusDot('connected'), 'completed');
+  assert.equal(resolveTerminalStatusDot('disconnected'), 'needs-input');
+  assert.equal(resolveTerminalStatusDot('error'), 'error');
+});
+
+test('buildTerminalHtml embeds offline xterm.js + FitAddon with zero CDN links and dual themes', () => {
+  const darkHtml = buildTerminalHtml(14, 'dark');
+  const lightHtml = buildTerminalHtml(14, 'light');
+  assert.ok(darkHtml.includes('FitAddon'));
+  assert.ok(darkHtml.includes(getTerminalPalette('dark').background));
+  assert.ok(lightHtml.includes(getTerminalPalette('light').background));
+  assert.equal(/<script[^>]+src=/i.test(darkHtml), false);
+  assert.equal(/<link[^>]+href=/i.test(darkHtml), false);
 });

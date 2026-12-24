@@ -1,154 +1,354 @@
+import type { ThemeMode } from '../core/types.ts';
+import { XTERM_CSS, XTERM_FIT_JS, XTERM_JS } from './xtermVendor.ts';
+
+export interface TerminalPalette {
+  background: string;
+  foreground: string;
+  cursor: string;
+  cursorAccent: string;
+  selectionBackground: string;
+  selectionForeground?: string;
+  black: string;
+  red: string;
+  green: string;
+  yellow: string;
+  blue: string;
+  magenta: string;
+  cyan: string;
+  white: string;
+  brightBlack: string;
+  brightRed: string;
+  brightGreen: string;
+  brightYellow: string;
+  brightBlue: string;
+  brightMagenta: string;
+  brightCyan: string;
+  brightWhite: string;
+}
+
+export const TERMINAL_DARK_PALETTE: TerminalPalette = {
+  background: '#121316',
+  foreground: '#E6EDF3',
+  cursor: '#679EFE',
+  cursorAccent: '#121316',
+  selectionBackground: 'rgba(103, 158, 254, 0.32)',
+  black: '#484F58',
+  red: '#FF7B72',
+  green: '#3FB950',
+  yellow: '#D29922',
+  blue: '#58A6FF',
+  magenta: '#BC8CFF',
+  cyan: '#39C5CF',
+  white: '#B1BAC4',
+  brightBlack: '#6E7681',
+  brightRed: '#FFA198',
+  brightGreen: '#56D364',
+  brightYellow: '#E3B341',
+  brightBlue: '#79C0FF',
+  brightMagenta: '#D2A8FF',
+  brightCyan: '#56D4DD',
+  brightWhite: '#F0F6FC',
+};
+
+export const TERMINAL_LIGHT_PALETTE: TerminalPalette = {
+  background: '#FAFAFB',
+  foreground: '#1F2328',
+  cursor: '#4D6BFE',
+  cursorAccent: '#FAFAFB',
+  selectionBackground: 'rgba(77, 107, 254, 0.22)',
+  black: '#24292F',
+  red: '#CF222E',
+  green: '#1A7F37',
+  yellow: '#9A6700',
+  blue: '#0969DA',
+  magenta: '#8250DF',
+  cyan: '#1B7C83',
+  white: '#6E7781',
+  brightBlack: '#57606A',
+  brightRed: '#A40E26',
+  brightGreen: '#116329',
+  brightYellow: '#7D4E00',
+  brightBlue: '#0550AE',
+  brightMagenta: '#6639BA',
+  brightCyan: '#136066',
+  brightWhite: '#1F2328',
+};
+
+export function getTerminalPalette(mode: ThemeMode): TerminalPalette {
+  return mode === 'light' ? TERMINAL_LIGHT_PALETTE : TERMINAL_DARK_PALETTE;
+}
+
 /**
- * Self-contained offline dark ANSI terminal WebView HTML.
- * Uses zero external CDN requests so it works cleanly inside EasyTier private networks.
+ * Self-contained 100% offline VT100/xterm.js terminal WebView HTML.
+ * Embeds @xterm/xterm + @xterm/addon-fit locally (zero CDN requests) so it works
+ * seamlessly across LAN, EasyTier private meshes, and 443 WSS relays.
  */
-export function buildTerminalHtml(initialFontSize = 13): string {
+export function buildTerminalHtml(initialFontSize = 13, initialMode: ThemeMode = 'dark'): string {
+  const initialPalette = getTerminalPalette(initialMode);
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover" />
 <style>
-  * { box-sizing: border-box; }
+${XTERM_CSS}
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   html, body {
-    margin: 0; padding: 0; width: 100%; height: 100%;
-    background: #0b0e14; color: #e6edf3;
-    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: ${initialPalette.background};
+    color: ${initialPalette.foreground};
+  }
+  #terminal-root {
+    width: 100%;
+    height: 100%;
+    padding: 6px 8px 4px 8px;
     overflow: hidden;
   }
-  #screen {
-    width: 100%; height: 100%;
-    padding: 8px 10px 18px 10px;
-    overflow-y: auto; overflow-x: auto;
-    white-space: pre-wrap; word-break: break-all;
-    font-size: ${initialFontSize}px; line-height: 1.38;
-    -webkit-user-select: text; user-select: text;
+  .xterm {
+    width: 100%;
+    height: 100%;
   }
-  #capture {
-    position: fixed; left: -9999px; top: 0; width: 1px; height: 1px; opacity: 0;
+  .xterm-viewport {
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+  }
+  .xterm-viewport::-webkit-scrollbar {
+    width: 4px;
+  }
+  .xterm-viewport::-webkit-scrollbar-thumb {
+    background: rgba(128, 128, 128, 0.35);
+    border-radius: 4px;
   }
 </style>
 </head>
 <body>
-<pre id="screen"></pre>
-<textarea id="capture" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false"></textarea>
+<div id="terminal-root"></div>
+<script>
+${XTERM_JS}
+</script>
+<script>
+${XTERM_FIT_JS}
+</script>
 <script>
 (function() {
-  const screen = document.getElementById('screen');
-  const capture = document.getElementById('capture');
-  let raw = '';
-  let lastSize = '';
-
-  const ANSI_COLORS = {
-    30: '#484f58', 31: '#ff7b72', 32: '#7ee787', 33: '#d29922',
-    34: '#79c0ff', 35: '#d2a8ff', 36: '#56d4dd', 37: '#e6edf3',
-    90: '#6e7681', 91: '#ffa198', 92: '#56d364', 93: '#e3b341',
-    94: '#a5d6ff', 95: '#e2c5ff', 96: '#76e3ea', 97: '#ffffff',
+  const PALETTES = {
+    dark: ${JSON.stringify(TERMINAL_DARK_PALETTE)},
+    light: ${JSON.stringify(TERMINAL_LIGHT_PALETTE)},
   };
 
-  function escapeHtml(text) {
-    return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  }
-
-  function renderAnsi(input) {
-    // Strip OSC sequences and normalize CR overwrites simply.
-    const cleaned = input.replace(/\\x1b\\][^\\x07\\x1b]*(?:\\x07|\\x1b\\\\)/g, '')
-                         .replace(/\\x1b\\[[0-9;?]*[A-LN-Za-z]/g, '')
-                         .replace(/\\r\\n/g, '\\n');
-    const lines = cleaned.split('\\n').map(function(line) {
-      const idx = line.lastIndexOf('\\r');
-      return idx >= 0 ? line.slice(idx + 1) : line;
-    });
-    const text = lines.join('\\n');
-    let out = '';
-    let openSpan = false;
-    const regex = /\\x1b\\[([0-9;]*)m/g;
-    let last = 0;
-    let match;
-    while ((match = regex.exec(text)) !== null) {
-      out += escapeHtml(text.slice(last, match.index));
-      const codes = (match[1] || '0').split(';').map(Number);
-      for (const code of codes) {
-        if (code === 0) {
-          if (openSpan) { out += '</span>'; openSpan = false; }
-        } else if (ANSI_COLORS[code]) {
-          if (openSpan) out += '</span>';
-          out += '<span style="color:' + ANSI_COLORS[code] + '">';
-          openSpan = true;
-        } else if (code === 1) {
-          if (openSpan) out += '</span>';
-          out += '<span style="font-weight:700">';
-          openSpan = true;
-        }
-      }
-      last = regex.lastIndex;
-    }
-    out += escapeHtml(text.slice(last));
-    if (openSpan) out += '</span>';
-    return out;
-  }
-
-  function repaint() {
-    if (raw.length > 200000) raw = raw.slice(raw.length - 160000);
-    screen.innerHTML = renderAnsi(raw);
-    screen.scrollTop = screen.scrollHeight;
-  }
-
   function send(msg) {
-    if (window.ReactNativeWebView) {
+    if (window.ReactNativeWebView && typeof window.ReactNativeWebView.postMessage === 'function') {
       window.ReactNativeWebView.postMessage(JSON.stringify(msg));
     }
   }
 
-  function reportSize() {
-    const fs = parseFloat(getComputedStyle(screen).fontSize) || 13;
-    const charW = fs * 0.62;
-    const lineH = fs * 1.38;
-    const cols = Math.max(20, Math.min(200, Math.floor((screen.clientWidth - 20) / charW)));
-    const rows = Math.max(8, Math.min(100, Math.floor((screen.clientHeight - 26) / lineH)));
-    const key = cols + 'x' + rows;
-    if (key !== lastSize) {
-      lastSize = key;
-      send({ type: 'resize', cols: cols, rows: rows });
+  const root = document.getElementById('terminal-root');
+  const TerminalCtor = window.Terminal;
+  const FitAddonCtor = window.FitAddon && (window.FitAddon.FitAddon || window.FitAddon);
+
+  let currentFontSize = ${Math.max(10, Math.min(22, initialFontSize))};
+  let currentMode = ${JSON.stringify(initialMode)};
+  let lastSizeKey = '';
+  let lastScrollKey = '';
+  let fitTimer = null;
+
+  const term = new TerminalCtor({
+    fontSize: currentFontSize,
+    fontFamily: "ui-monospace, 'JetBrains Mono', 'SFMono-Regular', Menlo, Monaco, Consolas, monospace",
+    lineHeight: 1.28,
+    letterSpacing: 0,
+    cursorBlink: true,
+    cursorStyle: 'bar',
+    scrollback: 5000,
+    convertEol: false,
+    macOptionIsMeta: true,
+    allowProposedApi: false,
+    theme: PALETTES[currentMode] || PALETTES.dark,
+  });
+
+  const fitAddon = new FitAddonCtor();
+  term.loadAddon(fitAddon);
+  term.open(root);
+
+  function reportScrollState() {
+    try {
+      const buf = term.buffer && term.buffer.active;
+      if (!buf) return;
+      const isAlternate = buf.type === 'alternate';
+      const atBottom = isAlternate || buf.viewportY >= buf.baseY;
+      const key = (atBottom ? '1' : '0') + ':' + (isAlternate ? '1' : '0');
+      if (key !== lastScrollKey) {
+        lastScrollKey = key;
+        send({ type: 'scroll', atBottom: atBottom, isAlternate: isAlternate });
+      }
+    } catch (_) {}
+  }
+
+  function runFit(forceReport) {
+    try {
+      if (root.clientWidth < 30 || root.clientHeight < 30) return;
+      fitAddon.fit();
+      const cols = Math.max(20, Math.min(240, term.cols || 80));
+      const rows = Math.max(4, Math.min(120, term.rows || 24));
+      const key = cols + 'x' + rows;
+      if (forceReport || key !== lastSizeKey) {
+        lastSizeKey = key;
+        send({ type: 'resize', cols: cols, rows: rows });
+      }
+      reportScrollState();
+    } catch (_) {}
+  }
+
+  function scheduleFit(delayMs, forceReport) {
+    if (fitTimer) clearTimeout(fitTimer);
+    fitTimer = setTimeout(function() {
+      fitTimer = null;
+      requestAnimationFrame(function() { runFit(Boolean(forceReport)); });
+    }, typeof delayMs === 'number' ? delayMs : 48);
+  }
+
+  term.onData(function(data) {
+    if (data) send({ type: 'input', data: data });
+  });
+
+  term.onScroll(reportScrollState);
+  term.onWriteParsed(reportScrollState);
+  if (term.buffer && typeof term.buffer.onBufferChange === 'function') {
+    term.buffer.onBufferChange(reportScrollState);
+  }
+
+  // Smooth pinch-to-zoom font scaling inside the terminal viewport.
+  let pinchStartDist = 0;
+  let pinchStartFont = currentFontSize;
+  function touchDist(touches) {
+    const dx = touches[0].clientX - touches[1].clientX;
+    const dy = touches[0].clientY - touches[1].clientY;
+    return Math.sqrt(dx * dx + dy * dy);
+  }
+
+  root.addEventListener('touchstart', function(e) {
+    if (e.touches && e.touches.length === 2) {
+      pinchStartDist = touchDist(e.touches);
+      pinchStartFont = currentFontSize;
+    }
+  }, { passive: true });
+
+  root.addEventListener('touchmove', function(e) {
+    if (e.touches && e.touches.length === 2 && pinchStartDist > 0) {
+      const dist = touchDist(e.touches);
+      const ratio = dist / pinchStartDist;
+      const next = Math.max(10, Math.min(22, Math.round(pinchStartFont * ratio)));
+      if (next !== currentFontSize) {
+        currentFontSize = next;
+        term.options.fontSize = next;
+        scheduleFit(30, false);
+        send({ type: 'fontSize', fontSize: next });
+      }
+    }
+  }, { passive: true });
+
+  root.addEventListener('touchend', function(e) {
+    if (!e.touches || e.touches.length < 2) pinchStartDist = 0;
+  }, { passive: true });
+
+  // Tap to focus keyboard unless user has an active selection.
+  root.addEventListener('click', function() {
+    if (!term.hasSelection()) {
+      term.focus();
+    }
+  });
+
+  if (typeof ResizeObserver === 'function') {
+    const ro = new ResizeObserver(function() { scheduleFit(45, false); });
+    ro.observe(root);
+  }
+  window.addEventListener('resize', function() { scheduleFit(45, false); });
+
+  function getVisibleBufferText() {
+    try {
+      const buf = term.buffer.active;
+      const start = Math.max(0, buf.viewportY);
+      const end = Math.min(buf.length, start + term.rows);
+      const lines = [];
+      for (let i = start; i < end; i++) {
+        const line = buf.getLine(i);
+        if (line) lines.push(line.translateToString(true));
+      }
+      return lines.join('\\n').trimEnd();
+    } catch (_) {
+      return '';
     }
   }
 
   window.__dshTerm = {
-    reset: function(text) { raw = text || ''; repaint(); reportSize(); },
-    append: function(text) { raw += text || ''; repaint(); },
-    setFontSize: function(px) { screen.style.fontSize = px + 'px'; reportSize(); },
-    getSelection: function() {
-      const sel = String(window.getSelection() || '');
-      send({ type: 'selection', text: sel || raw.slice(-4000) });
+    reset: function(screenText) {
+      term.reset();
+      if (screenText) {
+        const normalized =
+          screenText.indexOf('\\r') === -1 && screenText.indexOf('\\x1b') === -1
+            ? screenText.replace(/\\n/g, '\\r\\n')
+            : screenText;
+        term.write(normalized, function() {
+          term.scrollToBottom();
+          reportScrollState();
+        });
+      } else {
+        reportScrollState();
+      }
+      scheduleFit(40, true);
     },
-    focus: function() { capture.focus(); }
+    append: function(chunk) {
+      if (!chunk) return;
+      term.write(chunk, reportScrollState);
+    },
+    setFontSize: function(px) {
+      const next = Math.max(10, Math.min(22, Math.round(px)));
+      if (next === currentFontSize) return;
+      currentFontSize = next;
+      term.options.fontSize = next;
+      scheduleFit(30, false);
+    },
+    setTheme: function(mode) {
+      currentMode = mode === 'light' ? 'light' : 'dark';
+      const pal = PALETTES[currentMode];
+      document.documentElement.style.background = pal.background;
+      document.body.style.background = pal.background;
+      document.body.style.color = pal.foreground;
+      term.options.theme = pal;
+    },
+    fit: function(force) {
+      scheduleFit(35, Boolean(force));
+    },
+    scrollToBottom: function() {
+      term.scrollToBottom();
+      reportScrollState();
+    },
+    clear: function() {
+      term.clear();
+      reportScrollState();
+    },
+    getSelection: function() {
+      const sel = term.getSelection();
+      if (sel && sel.length > 0) {
+        send({ type: 'selection', text: sel, source: 'selection' });
+      } else {
+        const visible = getVisibleBufferText();
+        send({ type: 'selection', text: visible, source: 'screen' });
+      }
+    },
+    focus: function() { term.focus(); },
+    blur: function() { term.blur(); },
   };
 
-  screen.addEventListener('click', function() {
-    if (!String(window.getSelection() || '')) capture.focus();
-  });
-
-  capture.addEventListener('input', function() {
-    if (capture.value) {
-      send({ type: 'input', data: capture.value });
-      capture.value = '';
-    }
-  });
-
-  capture.addEventListener('keydown', function(e) {
-    if (e.key === 'Enter') { e.preventDefault(); send({ type: 'input', data: '\\r' }); }
-    else if (e.key === 'Backspace') { e.preventDefault(); send({ type: 'input', data: '\\x7f' }); }
-    else if (e.key === 'Tab') { e.preventDefault(); send({ type: 'input', data: '\\t' }); }
-    else if (e.key === 'Escape') { e.preventDefault(); send({ type: 'input', data: '\\x1b' }); }
-    else if (e.key === 'ArrowUp') { e.preventDefault(); send({ type: 'input', data: '\\x1b[A' }); }
-    else if (e.key === 'ArrowDown') { e.preventDefault(); send({ type: 'input', data: '\\x1b[B' }); }
-    else if (e.key === 'ArrowRight') { e.preventDefault(); send({ type: 'input', data: '\\x1b[C' }); }
-    else if (e.key === 'ArrowLeft') { e.preventDefault(); send({ type: 'input', data: '\\x1b[D' }); }
-  });
-
-  window.addEventListener('resize', reportSize);
-  setTimeout(reportSize, 120);
-  send({ type: 'ready' });
+  setTimeout(function() {
+    runFit(true);
+    send({ type: 'ready' });
+  }, 60);
 })();
 </script>
 </body>

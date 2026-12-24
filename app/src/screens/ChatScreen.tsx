@@ -109,7 +109,6 @@ interface Props {
   onToggleTheme: () => void;
   onBack: () => void;
   onOpenTerminal: () => void;
-  onOpenGit: () => void;
   onOpenFiles: () => void;
   onOpenBookmarks: () => void;
   onOpenSettings: () => void;
@@ -141,7 +140,6 @@ export function ChatScreen({
   onToggleTheme,
   onBack,
   onOpenTerminal,
-  onOpenGit,
   onOpenFiles,
   onOpenBookmarks,
   onOpenSettings,
@@ -1252,10 +1250,7 @@ export function ChatScreen({
     () => [
       { label: '搜索消息', icon: 'MagnifyingGlassSearch', onPress: () => setShowSearch(prev => !prev) },
       ...(session.cwd
-        ? [
-            { label: 'Git 面板', icon: 'Branch', onPress: onOpenGit },
-            { label: '工作区文件', icon: 'FolderOpen', onPress: onOpenFiles },
-          ]
+        ? [{ label: '工作区文件', icon: 'FolderOpen' as const, onPress: onOpenFiles }]
         : []),
       { label: '打开远程终端', icon: 'Terminal', onPress: onOpenTerminal },
       { label: '重命名会话', icon: 'Edit', onPress: () => setShowRename(true) },
@@ -1270,7 +1265,7 @@ export function ChatScreen({
       },
       { label: '归档会话', icon: 'Archive', destructive: true, onPress: () => void handleArchive() },
     ],
-    [handleFork, onOpenFiles, onOpenGit, onOpenTerminal, session.cwd, session.sessionId, showToast],
+    [handleFork, onOpenFiles, onOpenTerminal, session.cwd, session.sessionId, showToast],
   );
 
   const displayedMessages = useMemo(() => {

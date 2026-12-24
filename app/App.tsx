@@ -72,7 +72,6 @@ import { SessionsScreen } from './src/screens/SessionsScreen.tsx';
 import { ChatScreen } from './src/screens/ChatScreen.tsx';
 import { TerminalScreen } from './src/screens/TerminalScreen.tsx';
 import { SettingsScreen } from './src/screens/SettingsScreen.tsx';
-import { GitScreen } from './src/screens/GitScreen.tsx';
 import { FilesScreen } from './src/screens/FilesScreen.tsx';
 import { BookmarksScreen } from './src/screens/BookmarksScreen.tsx';
 import { DevicesScreen } from './src/screens/DevicesScreen.tsx';
@@ -87,7 +86,6 @@ type Route =
   | { name: 'sessions' }
   | { name: 'chat'; session: SessionSummary; initialModel?: ModelSelection }
   | { name: 'terminal'; session: SessionSummary }
-  | { name: 'git'; session: SessionSummary }
   | { name: 'files'; session: SessionSummary }
   | { name: 'bookmarks'; returnSession?: SessionSummary }
   | { name: 'devices' }
@@ -610,7 +608,7 @@ function AppShell() {
         setRoute({ name: 'settings' });
         return true;
       }
-      if (route.name === 'terminal' || route.name === 'git' || route.name === 'files') {
+      if (route.name === 'terminal' || route.name === 'files') {
         setRoute({ name: 'chat', session: route.session });
         return true;
       }
@@ -950,8 +948,10 @@ function AppShell() {
     );
   }
 
-  const isChatRoute = route.name === 'chat' && Boolean(activeProfile && client);
-  const subPageInsetStyle = isChatRoute
+  const isEdgeToEdgeRoute =
+    (route.name === 'chat' || route.name === 'files' || route.name === 'terminal') &&
+    Boolean(activeProfile && client);
+  const subPageInsetStyle = isEdgeToEdgeRoute
     ? styles.root
     : [styles.root, { paddingTop: insets.top, paddingBottom: insets.bottom }];
 
@@ -1011,7 +1011,6 @@ function AppShell() {
             onToggleTheme={() => handleUpdateTheme(themeMode === 'dark' ? 'light' : 'dark')}
             onBack={() => setRoute({ name: 'sessions' })}
             onOpenTerminal={() => setRoute({ name: 'terminal', session: route.session })}
-            onOpenGit={() => setRoute({ name: 'git', session: route.session })}
             onOpenFiles={() => setRoute({ name: 'files', session: route.session })}
             onOpenBookmarks={() => setRoute({ name: 'bookmarks', returnSession: route.session })}
             onOpenSettings={() => setRoute({ name: 'settings' })}
@@ -1032,18 +1031,12 @@ function AppShell() {
             client={client}
             onBack={() => setRoute({ name: 'chat', session: route.session })}
           />
-        ) : route.name === 'git' ? (
-          <GitScreen
-            theme={theme}
-            cwd={route.session.cwd || '/'}
-            client={client}
-            onBack={() => setRoute({ name: 'chat', session: route.session })}
-          />
         ) : route.name === 'files' ? (
           <FilesScreen
             theme={theme}
             cwd={route.session.cwd || '/'}
             client={client}
+            onOpenTerminal={() => setRoute({ name: 'terminal', session: route.session })}
             onBack={() => setRoute({ name: 'chat', session: route.session })}
           />
         ) : route.name === 'devices' ? (
