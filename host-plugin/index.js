@@ -1031,6 +1031,47 @@ export async function apply(ctx, rawConfig) {
     return undefined
   }
 
+  function mapModelEntry(fallbackProvider, m) {
+    const reasoningEfforts = extractReasoningEfforts(m)
+    const defaultReasoningEffort = typeof m?.reasoning?.defaultEffort === 'string'
+      ? m.reasoning.defaultEffort
+      : typeof m?.defaultReasoningEffort === 'string'
+        ? m.defaultReasoningEffort
+        : undefined
+    return {
+      provider: m.provider || fallbackProvider,
+      id: m.id,
+      name: m.name || m.id,
+      ...(typeof m.description === 'string' && m.description ? { description: m.description.slice(0, 200) } : {}),
+      ...(Array.isArray(m.inputModalities) ? { inputModalities: m.inputModalities } : {}),
+      ...(reasoningEfforts ? { reasoningEfforts } : {}),
+      ...(defaultReasoningEffort ? { defaultReasoningEffort } : {}),
+    }
+  }
+
+  function formatCatalogPayload(catalog) {
+    if (!catalog || typeof catalog !== 'object' || !Array.isArray(catalog.groups)) return null
+    const defaultSelection = catalog.default && typeof catalog.default === 'object'
+      ? {
+          provider: catalog.default.provider,
+          model: catalog.default.model,
+          ...(typeof catalog.default.reasoningEffort === 'string' && catalog.default.reasoningEffort
+            ? { reasoningEffort: catalog.default.reasoningEffort }
+            : {}),
+        }
+      : null
+    const providers = catalog.groups
+      .filter(g => g && typeof g.id === 'string' && Array.isArray(g.models))
+      .map(g => ({
+        provider: g.id,
+        displayName: g.name || g.id,
+        models: g.models
+          .filter(m => m && typeof m.id === 'string')
+          .map(m => mapModelEntry(g.id, { ...m, provider: g.id })),
+      }))
+    return { ok: true, instanceId: registry.instanceId, available: true, defaultSelection, providers }
+  }
+
   register('models', async (req, res, _device, signal) => {
     if (!allowMethod(req, res, 'GET')) return
     const url = new URL(req.url || '/', 'http://dsh-native-bridge.invalid')
@@ -1039,61 +1080,52 @@ export async function apply(ctx, rawConfig) {
       return sendJson(res, 200, cachedModelsPayload)
     }
 
-    // Prefer DSH 0.3.0+ typertGateway models/catalog which includes exact per-model reasoning.efforts.
-    const gateway = getOptionalService(ctx, 'typertGateway')
-    if (gateway && typeof gateway.invoke === 'function') {
+    // 1. DSH 0.2.2+ direct sessionController.modelCatalog() (includes exact per-model reasoning.efforts).
+    if (ctx.sessionController && typeof ctx.sessionController.modelCatalog === 'function') {
       try {
-        const connection = getOptionalService(ctx, 'connection')
-        const peer = connection && connection.browserPeer && typeof connection.browserPeer === 'object'
-          ? connection.browserPeer
-          : undefined
-        const catalog = await gateway.invoke({
-          namespace: 'models',
-          method: 'catalog',
-          args: {},
-          ...(signal ? { signal } : {}),
-          ...(peer ? { peer } : {}),
-        })
-        if (catalog && typeof catalog === 'object' && Array.isArray(catalog.groups)) {
-          const defaultSelection = catalog.default && typeof catalog.default === 'object'
-            ? {
-                provider: catalog.default.provider,
-                model: catalog.default.model,
-                ...(typeof catalog.default.reasoningEffort === 'string' && catalog.default.reasoningEffort
-                  ? { reasoningEffort: catalog.default.reasoningEffort }
-                  : {}),
-              }
-            : null
-          const providers = catalog.groups
-            .filter(g => g && typeof g.id === 'string' && Array.isArray(g.models))
-            .map(g => ({
-              provider: g.id,
-              displayName: g.name || g.id,
-              models: g.models
-                .filter(m => m && typeof m.id === 'string')
-                .map(m => {
-                  const reasoningEfforts = extractReasoningEfforts(m)
-                  const defaultReasoningEffort = typeof m?.reasoning?.defaultEffort === 'string' ? m.reasoning.defaultEffort : undefined
-                  return {
-                    provider: g.id,
-                    id: m.id,
-                    name: m.name || m.id,
-                    ...(typeof m.description === 'string' && m.description ? { description: m.description.slice(0, 200) } : {}),
-                    ...(Array.isArray(m.inputModalities) ? { inputModalities: m.inputModalities } : {}),
-                    ...(reasoningEfforts ? { reasoningEfforts } : {}),
-                    ...(defaultReasoningEffort ? { defaultReasoningEffort } : {}),
-                  }
-                }),
-            }))
-          cachedModelsPayload = { ok: true, instanceId: registry.instanceId, available: true, defaultSelection, providers }
+        const formatted = formatCatalogPayload(await ctx.sessionController.modelCatalog())
+        if (formatted && formatted.providers.length > 0) {
+          cachedModelsPayload = formatted
           cachedModelsAt = Date.now()
-          return sendJson(res, 200, cachedModelsPayload)
+          return sendJson(res, 200, formatted)
         }
       } catch {
-        // Fall back to llm service below.
+        // Fall through to gateway / llm service.
       }
     }
 
+    // 2. Try typertGateway catalog endpoints (0.3.0+ uses models/catalog, 0.2.2 uses session/modelCatalog).
+    const gateway = getOptionalService(ctx, 'typertGateway')
+    if (gateway && typeof gateway.invoke === 'function') {
+      const connection = getOptionalService(ctx, 'connection')
+      const peer = connection && connection.browserPeer && typeof connection.browserPeer === 'object'
+        ? connection.browserPeer
+        : undefined
+      for (const target of [
+        { namespace: 'models', method: 'catalog' },
+        { namespace: 'session', method: 'modelCatalog' },
+      ]) {
+        try {
+          const catalog = await gateway.invoke({
+            namespace: target.namespace,
+            method: target.method,
+            args: {},
+            ...(signal ? { signal } : {}),
+            ...(peer ? { peer } : {}),
+          })
+          const formatted = formatCatalogPayload(catalog)
+          if (formatted && formatted.providers.length > 0) {
+            cachedModelsPayload = formatted
+            cachedModelsAt = Date.now()
+            return sendJson(res, 200, formatted)
+          }
+        } catch {
+          // Try next endpoint.
+        }
+      }
+    }
+
+    // 3. Fall back to llm service, enriching missing reasoning metadata via llm.resolveModelInfo().
     const llm = getOptionalService(ctx, 'llm')
     const defaultModelSvc = getOptionalService(ctx, 'agentDefaultModel')
     let defaultSelection = null
@@ -1116,22 +1148,22 @@ export async function apply(ctx, rawConfig) {
       } catch {
         models = []
       }
+      const mappedModels = await Promise.all((Array.isArray(models) ? models : []).map(async m => {
+        let enriched = m
+        if (!extractReasoningEfforts(m) && typeof llm.resolveModelInfo === 'function' && m?.id) {
+          try {
+            const resolved = await llm.resolveModelInfo(id, m.id, signal)
+            if (resolved && typeof resolved === 'object') enriched = { ...m, ...resolved }
+          } catch {
+            // Keep base model info if adapter cannot resolve per-model reasoning.
+          }
+        }
+        return mapModelEntry(id, enriched)
+      }))
       return {
         provider: id,
         displayName: info.displayName || info.name || id,
-        models: (Array.isArray(models) ? models : []).map(m => {
-          const reasoningEfforts = extractReasoningEfforts(m)
-          const defaultReasoningEffort = typeof m?.reasoning?.defaultEffort === 'string' ? m.reasoning.defaultEffort : undefined
-          return {
-            provider: m.provider || id,
-            id: m.id,
-            name: m.name || m.id,
-            ...(m.description ? { description: m.description } : {}),
-            ...(Array.isArray(m.inputModalities) ? { inputModalities: m.inputModalities } : {}),
-            ...(reasoningEfforts ? { reasoningEfforts } : {}),
-            ...(defaultReasoningEffort ? { defaultReasoningEffort } : {}),
-          }
-        }),
+        models: mappedModels,
       }
     }))
     cachedModelsPayload = { ok: true, instanceId: registry.instanceId, available: true, defaultSelection, providers }

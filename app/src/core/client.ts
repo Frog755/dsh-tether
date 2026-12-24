@@ -611,47 +611,61 @@ export class DshBridgeClient {
     const isWrite = method === 'POST' && suffix !== 'pair';
     const budgets = this.getBudgets?.(this.baseUrl);
     const effectiveTimeoutMs = timeoutMs ?? (isWrite ? (budgets?.writeGraceMs ?? 30_000) : (budgets?.requestMs ?? 15_000));
+    const maxAttempts = !isWrite && suffix !== 'instance' ? 2 : 1;
 
-    const ctrl = new AbortController();
-    let timedOut = false;
-    const onExternalAbort = () => ctrl.abort();
-    if (signal) {
-      if (signal.aborted) ctrl.abort();
-      else signal.addEventListener('abort', onExternalAbort, { once: true });
-    }
-    const timer = effectiveTimeoutMs > 0
-      ? setTimeout(() => {
-          timedOut = true;
-          ctrl.abort();
-        }, effectiveTimeoutMs)
-      : null;
-
-    const startedAt = Date.now();
-    let response: Response;
-    try {
-      response = await this.fetchImpl(url, {
-        method,
-        headers,
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-        signal: ctrl.signal,
-      });
-    } catch (err) {
-      const latencyMs = Date.now() - startedAt;
-      if (timedOut) {
-        this.onNetworkResult?.({ baseUrl: this.baseUrl, ok: false, latencyMs, isWrite, error: '连接超时' });
-        throw new BridgeApiError(0, 'timeout', '请求超时，请检查网络连接');
+    let response!: Response;
+    let latencyMs = 0;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const ctrl = new AbortController();
+      let timedOut = false;
+      const onExternalAbort = () => ctrl.abort();
+      if (signal) {
+        if (signal.aborted) ctrl.abort();
+        else signal.addEventListener('abort', onExternalAbort, { once: true });
       }
-      if (!signal?.aborted) {
-        const message = err instanceof Error ? err.message : '网络请求失败';
-        this.onNetworkResult?.({ baseUrl: this.baseUrl, ok: false, latencyMs, isWrite, error: message });
+      const timer = effectiveTimeoutMs > 0
+        ? setTimeout(() => {
+            timedOut = true;
+            ctrl.abort();
+          }, effectiveTimeoutMs)
+        : null;
+
+      const startedAt = Date.now();
+      try {
+        response = await this.fetchImpl(url, {
+          method,
+          headers,
+          ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+          signal: ctrl.signal,
+        });
+        latencyMs = Date.now() - startedAt;
+        if (response.status >= 502 && response.status <= 504 && attempt + 1 < maxAttempts && !signal?.aborted) {
+          await new Promise(resolve => setTimeout(resolve, 250));
+          continue;
+        }
+        break;
+      } catch (err) {
+        latencyMs = Date.now() - startedAt;
+        const canRetry = attempt + 1 < maxAttempts && !signal?.aborted;
+        if (canRetry) {
+          await new Promise(resolve => setTimeout(resolve, 250));
+          continue;
+        }
+        if (timedOut) {
+          this.onNetworkResult?.({ baseUrl: this.baseUrl, ok: false, latencyMs, isWrite, error: '连接超时' });
+          throw new BridgeApiError(0, 'timeout', '请求超时，请检查网络连接');
+        }
+        if (!signal?.aborted) {
+          const message = err instanceof Error ? err.message : '网络请求失败';
+          this.onNetworkResult?.({ baseUrl: this.baseUrl, ok: false, latencyMs, isWrite, error: message });
+        }
+        throw err;
+      } finally {
+        if (timer) clearTimeout(timer);
+        signal?.removeEventListener('abort', onExternalAbort);
       }
-      throw err;
-    } finally {
-      if (timer) clearTimeout(timer);
-      signal?.removeEventListener('abort', onExternalAbort);
     }
 
-    const latencyMs = Date.now() - startedAt;
     if (response.status >= 500) {
       this.onNetworkResult?.({ baseUrl: this.baseUrl, ok: false, latencyMs, isWrite, error: `HTTP ${response.status}` });
     } else if (response.ok) {
@@ -1127,33 +1141,56 @@ export class DshBridgeClient {
       'accept-encoding': 'identity',
       'cache-control': 'no-cache',
     };
-    // On React Native Hermes, fetch().body is not a streaming ReadableStream;
-    // prefer XHR incremental delivery unless caller injected a mock fetchImpl.
-    if (!this.hasCustomFetch && typeof XMLHttpRequest === 'function') {
-      const budgets = this.getBudgets?.(this.baseUrl);
-      await consumeSseWithXhr(
-        url,
-        headers,
-        msg => onMessage(msg.event, msg.data),
+    const startedAt = Date.now();
+    let gotFirstFrame = false;
+    const handleMessage = (event: string, data: string) => {
+      if (!gotFirstFrame) {
+        gotFirstFrame = true;
+        this.onNetworkResult?.({ baseUrl: this.baseUrl, ok: true, latencyMs: Date.now() - startedAt, isWrite: false });
+      }
+      onMessage(event, data);
+    };
+    try {
+      // On React Native Hermes, fetch().body is not a streaming ReadableStream;
+      // prefer XHR incremental delivery unless caller injected a mock fetchImpl.
+      if (!this.hasCustomFetch && typeof XMLHttpRequest === 'function') {
+        const budgets = this.getBudgets?.(this.baseUrl);
+        await consumeSseWithXhr(
+          url,
+          headers,
+          msg => handleMessage(msg.event, msg.data),
+          signal,
+          status => new BridgeApiError(status, errorCode, `${errorLabel} (${status})`),
+          budgets?.sseSilentMs ?? 35_000,
+          budgets?.sseConnectMs ?? 8_000,
+        );
+        return;
+      }
+      const response = await this.fetchImpl(url, { method: 'GET', headers, signal });
+      if (!response.ok) {
+        throw new BridgeApiError(response.status, errorCode, `${errorLabel} (${response.status})`);
+      }
+      if (!response.body || typeof response.body.getReader !== 'function') {
+        throw new BridgeApiError(0, 'stream-unsupported', `${errorLabel}：当前环境不支持流式响应`);
+      }
+      await consumeSseStream(
+        response.body,
+        msg => handleMessage(msg.event, msg.data),
         signal,
-        status => new BridgeApiError(status, errorCode, `${errorLabel} (${status})`),
-        budgets?.sseSilentMs ?? 35_000,
-        budgets?.sseConnectMs ?? 5_000,
       );
-      return;
+    } catch (err) {
+      const isClientErr = err instanceof BridgeApiError && err.status >= 400 && err.status < 500;
+      if (!signal.aborted && !isClientErr) {
+        this.onNetworkResult?.({
+          baseUrl: this.baseUrl,
+          ok: false,
+          latencyMs: Date.now() - startedAt,
+          isWrite: false,
+          error: err instanceof Error ? err.message : errorLabel,
+        });
+      }
+      throw err;
     }
-    const response = await this.fetchImpl(url, { method: 'GET', headers, signal });
-    if (!response.ok) {
-      throw new BridgeApiError(response.status, errorCode, `${errorLabel} (${response.status})`);
-    }
-    if (!response.body || typeof response.body.getReader !== 'function') {
-      throw new BridgeApiError(0, 'stream-unsupported', `${errorLabel}：当前环境不支持流式响应`);
-    }
-    await consumeSseStream(
-      response.body,
-      msg => onMessage(msg.event, msg.data),
-      signal,
-    );
   }
 
   async followSession(

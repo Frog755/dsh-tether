@@ -249,8 +249,9 @@ export function ChatScreen({
     return () => sub.remove();
   }, [bubbleMenuText, showDrawer, showRename, showSearch]);
 
-  // Left-half horizontal swipe-right opens the Drawer cleanly (never triggers from right half or
-  // diagonal/vertical FlatList scrolling; respects left-flick cancel intent on release).
+  // Ergonomic swipe-right anywhere in the left 86% of the screen opens the Drawer smoothly.
+  // Accepts natural thumb arcs (~38 deg) without fighting vertical FlatList scrolling or right-edge
+  // Android system Back gestures (left-swipe from far right).
   const fullSwipeResponder = useMemo(
     () =>
       PanResponder.create({
@@ -267,25 +268,25 @@ export function ChatScreen({
             return false;
           }
           const screenWidth = Dimensions.get('window').width;
-          if (g.x0 > screenWidth * 0.45) return false;
-          return g.dx > 24 && g.vx >= 0 && g.dx > Math.abs(g.dy) * 2.2;
+          if (g.x0 > screenWidth * 0.86) return false;
+          return g.dx > 12 && g.dx > Math.abs(g.dy) * 1.25;
         },
         onPanResponderTerminationRequest: () => false,
         onPanResponderGrant: (_evt, g) => {
-          dragStartDxRef.current = g.dx;
+          dragStartDxRef.current = Math.min(g.dx, 14);
           setShowDrawer(true);
           void onRefreshDrawer();
         },
         onPanResponderMove: (_evt, g) => {
-          const pulled = g.dx - dragStartDxRef.current;
+          const pulled = g.dx - dragStartDxRef.current * 0.5;
           const next = Math.max(0, Math.min(1, pulled / DRAWER_WIDTH));
           drawerProgress.setValue(next);
         },
         onPanResponderRelease: (_evt, g) => {
-          const pulled = Math.max(0, g.dx - dragStartDxRef.current);
-          if (g.vx < -0.25) {
+          const pulled = Math.max(0, g.dx - dragStartDxRef.current * 0.5);
+          if (g.vx < -0.35) {
             animateDrawer(0, g.vx);
-          } else if ((g.vx > 0.45 && pulled > 36) || pulled > DRAWER_WIDTH * 0.35) {
+          } else if ((g.vx > 0.28 && pulled > 18) || pulled > DRAWER_WIDTH * 0.24) {
             animateDrawer(1, g.vx);
           } else {
             animateDrawer(0, g.vx);

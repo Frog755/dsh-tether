@@ -6,7 +6,7 @@ export const TIMEBASE_CEIL_MS = 3_000;
 export const TIMEBASE_DEFAULT_MS = 80;
 
 export const MAX_FAILURES = 64;
-export const DEFAULT_SUSPEND_TTL_MS = 5 * 60_000;
+export const DEFAULT_SUSPEND_TTL_MS = 45_000;
 export const RESUME_GRACE_MS = 8_000;
 
 export const OUTDOOR_RANK_MIN_INTERVAL_MS = 20_000;
@@ -77,7 +77,7 @@ export function getChannelBudgets(
     probeMs: clamp(Math.round(candidateProbeBudgetMs(lastLatencyMs ?? base) * factor), 800, 10_000),
     requestMs: clamp(Math.round(base * 100 * factor), 4_000, 30_000),
     writeGraceMs: clamp(Math.round(base * 190 * factor), 5_000, 60_000),
-    sseConnectMs: clamp(Math.round(5_000 * factor), 3_000, 12_000),
+    sseConnectMs: clamp(Math.round(8_000 * factor), 5_000, 15_000),
     sseSilentMs: 35_000,
   };
 }

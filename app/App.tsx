@@ -126,7 +126,7 @@ function AppShell() {
     [],
   );
   const healthLedgersRef = React.useRef<Map<string, ChannelHealthLedger>>(new Map());
-  const failoverInFlightRef = React.useRef(false);
+  const failoverInFlightRef = React.useRef<Set<string>>(new Set());
   const getHealthLedger = useCallback((instanceId: string): ChannelHealthLedger => {
     let ledger = healthLedgersRef.current.get(instanceId);
     if (!ledger) {
@@ -168,8 +168,8 @@ function AppShell() {
 
   const runFailoverProbe = useCallback(
     async (profile: HostProfile, token: string, reason: string, respectSuspend = true) => {
-      if (failoverInFlightRef.current) return;
-      failoverInFlightRef.current = true;
+      if (failoverInFlightRef.current.has(profile.instanceId)) return;
+      failoverInFlightRef.current.add(profile.instanceId);
       try {
         const ledger = getHealthLedger(profile.instanceId);
         const mode = normalizeRouteMode(profile.routeMode);
@@ -191,7 +191,7 @@ function AppShell() {
           });
         }
       } finally {
-        failoverInFlightRef.current = false;
+        failoverInFlightRef.current.delete(profile.instanceId);
       }
     },
     [getHealthLedger, handleUpdateHostNetwork],
@@ -264,6 +264,9 @@ function AppShell() {
         if (sRes.status === 'fulfilled' && Array.isArray(sRes.value.items)) changed = true;
         if (wRes.status === 'fulfilled' && Array.isArray(wRes.value.items)) changed = true;
       }
+      if (!isCurrentActive && pRes.status === 'fulfilled' && !pRes.value.ok) {
+        void runFailoverProbe(targetProfile, token, '副设备当前通道不可达，已自动故障转移', false);
+      }
       setDrawerCaches(allPrev => {
         const prev = allPrev[instanceId] ?? EMPTY_DRAWER_CACHE;
         const next: DrawerCacheData = {
@@ -301,7 +304,7 @@ function AppShell() {
         return { ...allPrev, [instanceId]: next };
       });
     },
-    [EMPTY_DRAWER_CACHE, activeProfile?.instanceId, activeToken, client, getHealthLedger, profiles],
+    [EMPTY_DRAWER_CACHE, activeProfile?.instanceId, activeToken, client, getHealthLedger, profiles, runFailoverProbe],
   );
 
   const refreshDrawerCache = useCallback(async () => {

@@ -120,23 +120,22 @@ export const DrawerModal = React.memo(function DrawerModal({
         onMoveShouldSetPanResponder: (_evt, g) =>
           open &&
           g.numberActiveTouches === 1 &&
-          g.dx < -16 &&
-          g.vx <= 0 &&
-          Math.abs(g.dx) > Math.abs(g.dy) * 1.8,
+          g.dx < -12 &&
+          Math.abs(g.dx) > Math.abs(g.dy) * 1.25,
         onPanResponderTerminationRequest: () => false,
         onPanResponderGrant: (_evt, g) => {
-          closeStartDxRef.current = g.dx;
+          closeStartDxRef.current = Math.max(g.dx, -14);
         },
         onPanResponderMove: (_evt, g) => {
-          const pulled = g.dx - closeStartDxRef.current;
+          const pulled = g.dx - closeStartDxRef.current * 0.5;
           const next = Math.max(0, Math.min(1, 1 + pulled / DRAWER_WIDTH));
           progress.setValue(next);
         },
         onPanResponderRelease: (_evt, g) => {
-          const pulled = Math.max(0, -(g.dx - closeStartDxRef.current));
-          if (g.vx > 0.25) {
+          const pulled = Math.max(0, -(g.dx - closeStartDxRef.current * 0.5));
+          if (g.vx > 0.35) {
             onAnimateTo(1, g.vx);
-          } else if ((g.vx < -0.4 && pulled > 36) || pulled > DRAWER_WIDTH * 0.32) {
+          } else if ((g.vx < -0.28 && pulled > 18) || pulled > DRAWER_WIDTH * 0.25) {
             onAnimateTo(0, g.vx);
           } else {
             onAnimateTo(1, g.vx);
