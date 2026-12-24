@@ -412,7 +412,7 @@ export function SettingsScreen({
         {message ? <Text style={{ color: theme.danger, marginTop: 12, fontSize: 13 }}>{message}</Text> : null}
 
         <Text style={{ color: theme.textMuted, fontSize: 12, textAlign: 'center', marginTop: 28 }}>
-          DSH Native Client · com.frog755.dshnative
+          Tether · com.frog755.dshnative
         </Text>
       </ScrollView>
     </View>

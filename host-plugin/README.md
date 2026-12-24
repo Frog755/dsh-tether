@@ -1,4 +1,4 @@
-# dsh-native-bridge — M0-A Host adapter
+# DSH Tether (`dsh-native-bridge`) — Host adapter
 
 This package exposes a small HTTP API through a dedicated mobile listener. The listener binds one exact Host address and port; it does not replace or reconfigure the DSH Web server. The DSH `webServer` service is a hard dependency because a separate loopback-only route there bootstraps the pairing code. The required `pairingPepperRef` process environment must be configured before the Host starts. The plugin does not modify either installed DSH profile or use AI-HUB's mobile API.
 

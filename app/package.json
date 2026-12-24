@@ -2,7 +2,7 @@
   "name": "dsh-native-client",
   "version": "0.1.0",
   "private": true,
-  "description": "Android-first React Native (Expo) companion client for DSH over EasyTier.",
+  "description": "Tether — Android-first React Native (Expo) companion client for DSH.",
   "main": "index.ts",
   "scripts": {
     "start": "expo start",

@@ -246,9 +246,9 @@ export function PairingScreen({
       <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
         <View style={{ alignItems: 'center', marginBottom: 24 }}>
           <View style={{ width: 14, height: 14, borderRadius: 7, backgroundColor: theme.accent, marginBottom: 12 }} />
-          <Text style={[styles.title, { color: theme.text, textAlign: 'center' }]}>AI-HUB</Text>
+          <Text style={[styles.title, { color: theme.text, textAlign: 'center' }]}>Tether</Text>
           <Text style={[styles.subtitle, { color: theme.textMuted, textAlign: 'center', marginBottom: 0 }]}>
-            局域网直连 DSH 宿主 · 扫码自动填入地址与配对码
+            直连电脑端 DSH Tether · 扫码自动填入地址与配对码
           </Text>
         </View>
 

@@ -3,6 +3,7 @@ import {
   ActivityIndicator,
   BackHandler,
   Dimensions,
+  Image,
   ScrollView,
   StyleSheet,
   Text,
@@ -22,7 +23,6 @@ import { formatRelativeTime, getSessionTitle, pathBasename, resolveSessionStatus
 import type { HostProfile, SessionSummary, WorkspaceView } from '../core/types.ts';
 import type { AppTheme } from '../theme.ts';
 import { ActionSheetModal, TextPromptModal, type SheetAction } from './ActionSheet.tsx';
-import { DirectoryPickerModal } from './DirectoryPickerModal.tsx';
 import { DshIcon } from './DshIcon.tsx';
 import { StatusDot } from './StatusIndicator.tsx';
 
@@ -89,7 +89,6 @@ export const DrawerModal = React.memo(function DrawerModal({
   const [query, setQuery] = useState('');
   const [creatingCwd, setCreatingCwd] = useState<string | null>(null);
   const [drawerError, setDrawerError] = useState<string>('');
-  const [showAddWorkspace, setShowAddWorkspace] = useState(false);
   const [collapsedWs, setCollapsedWs] = useState<Record<string, boolean>>({});
   const [expandedWsAll, setExpandedWsAll] = useState<Record<string, boolean>>({});
   // Peer-level device expand/collapse: active host defaults expanded; others default collapsed.
@@ -302,16 +301,6 @@ export const DrawerModal = React.memo(function DrawerModal({
       setDrawerError(err instanceof Error ? err.message : '新建对话失败');
     } finally {
       setCreatingCwd(null);
-    }
-  };
-
-  const handleAddWorkspace = async (dirPath: string) => {
-    setShowAddWorkspace(false);
-    try {
-      await client.createWorkspace({ path: dirPath });
-      await onRefreshCache();
-    } catch {
-      // Keep existing cache.
     }
   };
 
@@ -732,11 +721,6 @@ export const DrawerModal = React.memo(function DrawerModal({
                             </View>
                           </View>
                         ) : null}
-                        {isActiveHost ? (
-                          <TouchableOpacity style={styles.iconBtn} onPress={() => setShowAddWorkspace(true)}>
-                            <DshIcon name="FolderPlus" size={18} color={theme.textSecondary} />
-                          </TouchableOpacity>
-                        ) : null}
                       </View>
 
                       {isHostExpanded ? (
@@ -891,7 +875,7 @@ export const DrawerModal = React.memo(function DrawerModal({
           </ScrollView>
         )}
 
-        {/* 5. Minimal Bottom Footer (no duplicate device name, no frog emoji, no scroll-top arrow) */}
+        {/* 5. Bottom Footer: Tether app branding + theme/settings buttons */}
         <View
           style={[
             styles.footer,
@@ -902,6 +886,16 @@ export const DrawerModal = React.memo(function DrawerModal({
             },
           ]}
         >
+          <View style={styles.footerBrand}>
+            <Image
+              source={require('../../assets/icon.png')}
+              style={[styles.footerLogo, { borderColor: theme.divider }]}
+              resizeMode="cover"
+            />
+            <Text style={[styles.footerName, { color: theme.text }]} numberOfLines={1}>
+              Tether
+            </Text>
+          </View>
           <View style={{ flex: 1 }} />
           <TouchableOpacity
             accessibilityLabel="切换深浅色主题"
@@ -924,14 +918,6 @@ export const DrawerModal = React.memo(function DrawerModal({
           </TouchableOpacity>
         </View>
       </Animated.View>
-
-      <DirectoryPickerModal
-        visible={showAddWorkspace}
-        theme={theme}
-        client={client}
-        onSelect={p => void handleAddWorkspace(p)}
-        onClose={() => setShowAddWorkspace(false)}
-      />
 
       <ActionSheetModal
         visible={Boolean(menuSession)}
@@ -1102,14 +1088,20 @@ const styles = StyleSheet.create({
     borderTopWidth: StyleSheet.hairlineWidth,
     gap: 8,
   },
-  avatar: {
-    width: 30,
-    height: 30,
-    borderRadius: 15,
+  footerBrand: {
+    flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
+    gap: 9,
+    flexShrink: 1,
   },
-  footerName: { fontSize: 14, fontWeight: '700', flexShrink: 1 },
+  footerLogo: {
+    width: 28,
+    height: 28,
+    borderRadius: 8,
+    backgroundColor: '#FFFFFF',
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  footerName: { fontSize: 15, fontWeight: '700', letterSpacing: 0.2, flexShrink: 1 },
   footerCircleBtn: {
     width: 34,
     height: 34,

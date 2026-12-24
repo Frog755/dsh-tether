@@ -2,7 +2,7 @@
   "name": "dsh-native-bridge",
   "version": "0.1.0",
   "private": true,
-  "description": "Minimal Host bridge for the self-built DSH native client.",
+  "description": "DSH Tether — Host bridge plugin for the Tether mobile client.",
   "license": "MIT",
   "type": "module",
   "main": "index.js",
