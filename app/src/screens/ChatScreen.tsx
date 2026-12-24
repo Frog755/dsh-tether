@@ -9,6 +9,8 @@ import {
   Image,
   InteractionManager,
   KeyboardAvoidingView,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
   Platform,
   Pressable,
   ScrollView,
@@ -47,6 +49,7 @@ import {
   ingestFollowFrame,
   pathBasename,
   prependOlderPage,
+  resolveSessionStatus,
   type TurnActivityState,
 } from '../core/sync.ts';
 import { NotificationDeduplicator } from '../core/notifications.ts';
@@ -71,6 +74,7 @@ import { generateUuid, loadDrafts, saveDraft } from '../services/secureStore.ts'
 import { presentLocalNotification } from '../services/notifications.ts';
 import { MessageRow } from '../components/MessageRow.tsx';
 import { ChatActivityRow, ChatSkeleton } from '../components/ChatActivityRow.tsx';
+import { StatusDot } from '../components/StatusIndicator.tsx';
 import { CommandPanel } from '../components/CommandPanel.tsx';
 import { ModelPickerModal, formatEffortLabel, getEffortColor } from '../components/ModelPickerModal.tsx';
 import { ActionSheetModal, TextPromptModal, type SheetAction } from '../components/ActionSheet.tsx';
@@ -156,6 +160,10 @@ export function ChatScreen({
     label: '',
   });
   const [turnStartedAt, setTurnStartedAt] = useState<number>(Date.now());
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const [turnHasError, setTurnHasError] = useState(false);
+  const [turnCompletedRecent, setTurnCompletedRecent] = useState(false);
+  const awayFromBottomRef = useRef(false);
   const turnActiveRef = useRef(false);
   const sendingRef = useRef(false);
   const [hasMoreHistory, setHasMoreHistory] = useState(false);
@@ -485,8 +493,23 @@ export function ChatScreen({
     if (nextActivity.active && !turnActiveRef.current) {
       turnActiveRef.current = true;
       setTurnStartedAt(Date.now());
+      setTurnCompletedRecent(false);
     } else if (!nextActivity.active && turnActiveRef.current) {
       turnActiveRef.current = false;
+      const lastEv = syncRef.current.records[syncRef.current.records.length - 1]?.event;
+      const lastStatus =
+        typeof lastEv?.data?.status === 'string'
+          ? lastEv.data.status
+          : typeof (lastEv?.data?.reason as { kind?: string } | undefined)?.kind === 'string'
+            ? (lastEv?.data?.reason as { kind?: string }).kind
+            : undefined;
+      if (lastEv?.type === 'turn/end' && (lastStatus === 'error' || lastStatus === 'failed' || lastStatus === 'aborted')) {
+        setTurnHasError(true);
+        setTurnCompletedRecent(false);
+      } else {
+        setTurnHasError(false);
+        setTurnCompletedRecent(true);
+      }
     }
     setTurnActivity(prev =>
       prev.active === nextActivity.active &&
@@ -566,6 +589,10 @@ export function ChatScreen({
       }
     }
     turnActiveRef.current = false;
+    awayFromBottomRef.current = false;
+    setShowScrollBottom(false);
+    setTurnHasError(false);
+    setTurnCompletedRecent(false);
     setTurnActivity({ active: false, phase: 'thinking', label: '' });
     setHasMoreHistory(false);
     let cancelled = false;
@@ -1011,6 +1038,8 @@ export function ChatScreen({
     setSending(true);
     sendingRef.current = true;
     setError('');
+    setTurnHasError(false);
+    setTurnCompletedRecent(false);
     const optimisticId = `optimistic:${Date.now()}`;
     const previewText = text || `[图片 × ${pendingImages.length}]`;
     if (!text.startsWith('/')) {
@@ -1075,6 +1104,7 @@ export function ChatScreen({
       pendingOptimisticRef.current = pendingOptimisticRef.current.filter(o => o.id !== optimisticId);
       setMessages(prev => prev.filter(m => m.id !== optimisticId));
       turnActiveRef.current = false;
+      setTurnHasError(true);
       setTurnActivity({ active: false, phase: 'thinking', label: '' });
       setInput(text);
       setAttachments(pendingImages);
@@ -1218,6 +1248,31 @@ export function ChatScreen({
     ],
   );
 
+  const handleListScroll = useCallback((e: NativeSyntheticEvent<NativeScrollEvent>) => {
+    const isAway = e.nativeEvent.contentOffset.y > 220;
+    if (isAway !== awayFromBottomRef.current) {
+      awayFromBottomRef.current = isAway;
+      setShowScrollBottom(isAway);
+    }
+  }, []);
+
+  const handleScrollToBottom = useCallback(() => {
+    awayFromBottomRef.current = false;
+    setShowScrollBottom(false);
+    listRef.current?.scrollToOffset({ offset: 0, animated: true });
+  }, []);
+
+  const headerStatusKind = useMemo(
+    () =>
+      resolveSessionStatus({
+        hasPendingInput: interactions.length > 0,
+        hasError: turnHasError,
+        running: turnActivity.active || messages.some(m => m.streaming),
+        completedRecently: turnCompletedRecent,
+      }),
+    [interactions.length, messages, turnActivity.active, turnCompletedRecent, turnHasError],
+  );
+
   const preset = getSessionPreset(session);
   const folder = pathBasename(session.cwd);
   const chatParallaxStyle = useAnimatedStyle(() => ({
@@ -1276,19 +1331,19 @@ export function ChatScreen({
               onPress={() => setReconnectTick(t => t + 1)}
               activeOpacity={0.65}
             >
-              {connState !== 'live' ? (
-                <View
-                  style={[
-                    styles.statusDot,
-                    { backgroundColor: connState === 'connecting' ? theme.warning : theme.danger },
-                  ]}
-                />
-              ) : null}
+              <StatusDot kind={headerStatusKind} theme={theme} size={7.5} />
               <Text style={[styles.headerTitle, { color: theme.text }]} numberOfLines={1}>
                 {session.title?.trim()
                   ? session.title.trim()
                   : `${folder || '新对话'} · ${profile.label}`}
               </Text>
+              {connState !== 'live' ? (
+                <View style={[styles.connChip, { backgroundColor: theme.surfaceAlt, borderColor: theme.divider }]}>
+                  <Text style={{ color: theme.textMuted, fontSize: 10.5, fontWeight: '600' }}>
+                    {connState === 'connecting' ? '连接中' : '重连中'}
+                  </Text>
+                </View>
+              ) : null}
             </TouchableOpacity>
             <Pressable
               accessibilityLabel="这一页的操作"
@@ -1425,7 +1480,11 @@ export function ChatScreen({
             maxToRenderPerBatch={8}
             windowSize={7}
             updateCellsBatchingPeriod={30}
-            removeClippedSubviews={Platform.OS === 'android'}
+            // Disable Android view clipping on inverted variable-height lists to stop phantom scroll jumps.
+            removeClippedSubviews={false}
+            maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
+            onScroll={handleListScroll}
+            scrollEventThrottle={16}
             keyboardDismissMode="on-drag"
             keyboardShouldPersistTaps="handled"
             ListHeaderComponent={
@@ -1453,6 +1512,23 @@ export function ChatScreen({
               ) : null
             }
           />
+          {showScrollBottom ? (
+            <Pressable
+              accessibilityLabel="回到最底部"
+              onPress={handleScrollToBottom}
+              style={({ pressed }) => [
+                styles.scrollBottomFab,
+                {
+                  backgroundColor: theme.elevated,
+                  borderColor: theme.border,
+                  opacity: pressed ? 0.72 : 1,
+                },
+              ]}
+              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+            >
+              <DshIcon name="ChevronDown" size={18} color={theme.text} />
+            </Pressable>
+          ) : null}
         </Animated.View>
       )}
 
@@ -1861,6 +1937,29 @@ const styles = StyleSheet.create({
   },
   headerTitle: { fontSize: 17.5, fontWeight: '700', textAlign: 'center', flexShrink: 1 },
   statusDot: { width: 7, height: 7, borderRadius: 3.5 },
+  connChip: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 9,
+    paddingHorizontal: 6,
+    paddingVertical: 1.5,
+  },
+  scrollBottomFab: {
+    position: 'absolute',
+    right: 16,
+    bottom: 14,
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: 'center',
+    justifyContent: 'center',
+    zIndex: 18,
+    elevation: 6,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.16,
+    shadowRadius: 5,
+  },
   errorBar: {
     flexDirection: 'row',
     alignItems: 'center',

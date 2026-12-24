@@ -8,6 +8,7 @@ import {
   deriveTurnActivity,
   filterSlashCommands,
   ingestFollowFrame,
+  resolveSessionStatus,
 } from '../src/core/sync.ts';
 import { DEFAULT_NOTIFICATION_SETTINGS, NotificationDeduplicator } from '../src/core/notifications.ts';
 import {
@@ -456,4 +457,12 @@ test('deriveTurnActivity reflects sending, thinking, streaming tool calls, and c
     event: { type: 'assistant/message', seq: 4, data: { text: '结果如下' } },
   });
   assert.equal(deriveTurnActivity(state).active, false);
+});
+
+test('resolveSessionStatus enforces single semantic priority across all UI surfaces', () => {
+  assert.equal(resolveSessionStatus({}), 'idle');
+  assert.equal(resolveSessionStatus({ completedRecently: true }), 'completed');
+  assert.equal(resolveSessionStatus({ running: true, completedRecently: true }), 'running');
+  assert.equal(resolveSessionStatus({ running: true, hasError: true }), 'error');
+  assert.equal(resolveSessionStatus({ running: true, hasError: true, hasPendingInput: true }), 'needs-input');
 });

@@ -529,6 +529,25 @@ export interface TurnActivityState {
   toolName?: string;
 }
 
+export type SessionStatusKind = 'needs-input' | 'error' | 'running' | 'completed' | 'idle';
+
+/**
+ * Resolve one canonical conversation status across all surfaces (header, drawer, session list).
+ * Priority: needs-input (yellow) > error (red) > running (blue pulsing) > completed (green) > idle.
+ */
+export function resolveSessionStatus(opts: {
+  running?: boolean;
+  hasPendingInput?: boolean;
+  hasError?: boolean;
+  completedRecently?: boolean;
+}): SessionStatusKind {
+  if (opts.hasPendingInput) return 'needs-input';
+  if (opts.hasError) return 'error';
+  if (opts.running) return 'running';
+  if (opts.completedRecently) return 'completed';
+  return 'idle';
+}
+
 /**
  * Derive the real-time turn indicator shown beneath the latest user message
  * so users always see immediate feedback (sending / thinking / active tool call).

@@ -28,6 +28,7 @@ import type { AppTheme } from '../theme.ts';
 import { NewSessionSheet } from '../components/NewSessionSheet.tsx';
 import { DirectoryPickerModal } from '../components/DirectoryPickerModal.tsx';
 import { ActionSheetModal, TextPromptModal, type SheetAction } from '../components/ActionSheet.tsx';
+import { StatusDot } from '../components/StatusIndicator.tsx';
 
 type ViewMode = 'workspaces' | 'sessions' | 'archived';
 
@@ -274,7 +275,7 @@ export function SessionsScreen({
         style={[
           styles.sessionCard,
           compact && styles.sessionCardCompact,
-          { backgroundColor: theme.surface, borderColor: item.running ? theme.success : theme.border },
+          { backgroundColor: theme.surface, borderColor: item.running ? theme.accent : theme.border },
         ]}
         onPress={() => onOpenSession(item)}
         onLongPress={() => setActiveSessionMenu(item)}
@@ -286,9 +287,9 @@ export function SessionsScreen({
             {title}
           </Text>
           {item.running ? (
-            <View style={[styles.statusBadge, { backgroundColor: theme.successSoft }]}>
-              <View style={[styles.statusDot, { backgroundColor: theme.success }]} />
-              <Text style={{ color: theme.success, fontSize: 10.5, fontWeight: '700' }}>运行中</Text>
+            <View style={[styles.statusBadge, { backgroundColor: theme.accentSoft }]}>
+              <StatusDot kind="running" theme={theme} size={6} />
+              <Text style={{ color: theme.accent, fontSize: 10.5, fontWeight: '700' }}>进行中</Text>
             </View>
           ) : null}
           <TouchableOpacity

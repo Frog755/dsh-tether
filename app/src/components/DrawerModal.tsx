@@ -18,12 +18,13 @@ import Animated, {
 } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import type { DshBridgeClient } from '../core/client.ts';
-import { formatRelativeTime, getSessionTitle, pathBasename } from '../core/sync.ts';
+import { formatRelativeTime, getSessionTitle, pathBasename, resolveSessionStatus } from '../core/sync.ts';
 import type { HostProfile, SessionSummary, WorkspaceView } from '../core/types.ts';
 import type { AppTheme } from '../theme.ts';
 import { ActionSheetModal, TextPromptModal, type SheetAction } from './ActionSheet.tsx';
 import { DirectoryPickerModal } from './DirectoryPickerModal.tsx';
 import { DshIcon } from './DshIcon.tsx';
+import { StatusDot } from './StatusIndicator.tsx';
 
 const SCREEN_WIDTH = Dimensions.get('window').width;
 export const DRAWER_WIDTH = Math.min(Math.round(SCREEN_WIDTH * 0.82), 340);
@@ -368,6 +369,13 @@ export const DrawerModal = React.memo(function DrawerModal({
   const renderSessionRow = (item: SessionSummary, indented = true) => {
     const isActive = item.sessionId === currentSessionId;
     const isPinned = pinnedOrder.has(item.sessionId);
+    const sKey = `${activeProfile.instanceId}:${item.sessionId}`;
+    const completedAt = completedRecentAt[sKey] ?? 0;
+    const completedRecently = !item.running && completedAt > 0 && Date.now() - completedAt <= RECENT_WINDOW_MS;
+    const dotKind = resolveSessionStatus({
+      running: Boolean(item.running),
+      completedRecently,
+    });
     return (
       <TouchableOpacity
         key={item.sessionId}
@@ -383,7 +391,7 @@ export const DrawerModal = React.memo(function DrawerModal({
         onLongPress={() => setMenuSession(item)}
         activeOpacity={0.65}
       >
-        {item.running ? <View style={[styles.liveDot, { backgroundColor: theme.success }]} /> : null}
+        <StatusDot kind={dotKind} theme={theme} size={6.5} />
         <Text
           style={[
             styles.sessionTitle,
@@ -516,14 +524,10 @@ export const DrawerModal = React.memo(function DrawerModal({
                       }}
                       activeOpacity={0.65}
                     >
-                      <View
-                        style={[
-                          styles.attDot,
-                          {
-                            backgroundColor:
-                              status === 'running' ? theme.accent : theme.success,
-                          },
-                        ]}
+                      <StatusDot
+                        kind={status === 'running' ? 'running' : 'completed'}
+                        theme={theme}
+                        size={7}
                       />
                       <View style={{ flex: 1 }}>
                         <Text style={[styles.attTitle, { color: theme.text }]} numberOfLines={1}>
@@ -535,8 +539,8 @@ export const DrawerModal = React.memo(function DrawerModal({
                             : pathBasename(item.cwd) || host.label}
                         </Text>
                       </View>
-                      <Text style={[styles.timeText, { color: theme.textMuted }]}>
-                        {status === 'running' ? '运行中' : formatRelativeTime(item.updatedAt)}
+                      <Text style={[styles.timeText, { color: status === 'running' ? theme.accent : theme.textMuted }]}>
+                        {status === 'running' ? '进行中' : formatRelativeTime(item.updatedAt)}
                       </Text>
                     </TouchableOpacity>
                     {status !== 'running' ? (
@@ -648,6 +652,10 @@ export const DrawerModal = React.memo(function DrawerModal({
                     const sKey = `${host.instanceId}:${s.sessionId}`;
                     const completedAt = completedRecentAt[sKey] ?? 0;
                     const showDoneDot = !s.running && completedAt > 0 && Date.now() - completedAt <= RECENT_WINDOW_MS;
+                    const peerKind = resolveSessionStatus({
+                      running: Boolean(s.running),
+                      completedRecently: showDoneDot,
+                    });
                     return (
                       <TouchableOpacity
                         key={sKey}
@@ -655,11 +663,7 @@ export const DrawerModal = React.memo(function DrawerModal({
                         activeOpacity={0.65}
                         onPress={() => handleSelectAnySession(s)}
                       >
-                        {s.running ? (
-                          <View style={[styles.liveDot, { backgroundColor: theme.accent }]} />
-                        ) : showDoneDot ? (
-                          <View style={[styles.liveDot, { backgroundColor: theme.success }]} />
-                        ) : null}
+                        <StatusDot kind={peerKind} theme={theme} size={6.5} />
                         <Text style={[styles.sessionTitle, { color: theme.text }]} numberOfLines={1}>
                           {getSessionTitle(s)}
                         </Text>
