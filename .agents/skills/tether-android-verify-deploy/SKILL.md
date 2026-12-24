@@ -73,13 +73,29 @@ APK=app/build/outputs/apk/release/app-release.apk
      | node -e 'const d = JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(d.pairUri)')
    adb -s emulator-5554 shell "am start -a android.intent.action.VIEW -d '${PAIR_URI}' com.frog755.dshnative"
    ```
-4. Inspect runtime health & UI:
-   - Logs (expect zero errors, no `VirtualizedList` slow-update or `SecureStore > 2048 bytes` warnings):
-     `adb -s emulator-5554 logcat -d -s ReactNativeJS:V AndroidRuntime:E`
-   - UI tree (dump to `/data/local/tmp/` to avoid `/sdcard` quirks):
-     `adb -s emulator-5554 shell uiautomator dump /data/local/tmp/emu_ui.xml && adb -s emulator-5554 shell cat /data/local/tmp/emu_ui.xml > /tmp/emu_ui.xml`
-   - Frame timing:
-     `adb -s emulator-5554 shell dumpsys gfxinfo com.frog755.dshnative`
+4. Inspect runtime health & UI (**filter/summarize first — never dump raw logcat/XML/gfxinfo into context**):
+   - Logs (errors & key warnings only, capped):
+     ```bash
+     adb -s emulator-5554 logcat -d -s ReactNativeJS:W AndroidRuntime:E \
+       | grep -E "Error|Exception|Warn|VirtualizedList|SecureStore" | tail -n 40
+     ```
+   - UI tree (dump to `/data/local/tmp/`, extract compact visible text/desc/clickable nodes via Python instead of reading raw XML):
+     ```bash
+     adb -s emulator-5554 shell uiautomator dump /data/local/tmp/emu_ui.xml >/dev/null
+     adb -s emulator-5554 shell cat /data/local/tmp/emu_ui.xml | python3 -c '
+     import sys, xml.etree.ElementTree as ET
+     root = ET.fromstring(sys.stdin.read())
+     for n in root.iter("node"):
+       t, d, c, b = n.attrib.get("text",""), n.attrib.get("content-desc",""), n.attrib.get("clickable",""), n.attrib.get("bounds","")
+       if t or d or c == "true":
+         print(f"{b} click={c} text={t!r} desc={d!r}")
+     ' | head -n 80
+     ```
+   - Frame timing (summary metrics only):
+     ```bash
+     adb -s emulator-5554 shell dumpsys gfxinfo com.frog755.dshnative \
+       | grep -E "Total frames|Janky frames|percentile|90th|95th|99th"
+     ```
    - Screenshots: capture via `adb -s emulator-5554 exec-out screencap -p > <scratch>/shot.png` and delegate multi-screenshot inspection to a read-only `research` subagent (text-only report).
 
 ## 5. Auto-Install to Physical Phone via Wireless ADB (Default After Build, No QQ)
