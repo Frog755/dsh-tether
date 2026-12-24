@@ -776,7 +776,12 @@ export function ChatScreen({
                         }
                       }
                     })
-                    .catch(() => {});
+                    .catch(() => {
+                      if (!cancelled) {
+                        flushUi();
+                        setReconnectTick(n => n + 1);
+                      }
+                    });
                 } else {
                   if (frame.type === 'assistant-stream') {
                     scheduleFlushUi();
@@ -1095,6 +1100,8 @@ export function ChatScreen({
     }
   };
 
+  const pendingRequestRef = useRef<{ draftKey: string; text: string; requestId: string } | null>(null);
+
   const handleSend = async () => {
     const text = input.trim();
     const pendingImages = attachments;
@@ -1106,6 +1113,12 @@ export function ChatScreen({
     setTurnCompletedRecent(false);
     const optimisticId = `optimistic:${Date.now()}`;
     const previewText = text || `[图片 × ${pendingImages.length}]`;
+    const reuseRequest =
+      pendingRequestRef.current &&
+      pendingRequestRef.current.draftKey === draftKey &&
+      pendingRequestRef.current.text === text;
+    const requestId = reuseRequest ? pendingRequestRef.current!.requestId : generateUuid();
+    pendingRequestRef.current = { draftKey, text, requestId };
     if (!text.startsWith('/')) {
       const optEntry = { id: optimisticId, text: previewText, timestamp: Date.now() };
       pendingOptimisticRef.current = [...pendingOptimisticRef.current, optEntry];
@@ -1153,10 +1166,11 @@ export function ChatScreen({
             }
           : {}),
         mode: preferences.defaultSendMode,
-        requestId: generateUuid(),
+        requestId,
         clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
         ...(activeModel ? { modelSelection: activeModel } : {}),
       });
+      pendingRequestRef.current = null;
       if (res.kind === 'command') {
         showToast(`命令已执行 (${res.commandId || 'ok'})`);
         turnActiveRef.current = false;
@@ -1172,6 +1186,7 @@ export function ChatScreen({
       setTurnActivity({ active: false, phase: 'thinking', label: '' });
       setInput(text);
       setAttachments(pendingImages);
+      void saveDraft(draftKey, text).catch(() => {});
       setError(err instanceof Error ? err.message : '发送失败');
     } finally {
       sendingRef.current = false;

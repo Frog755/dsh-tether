@@ -28,6 +28,9 @@ test('private address policy accepts EasyTier and loopback, rejects public addre
 test('slash command detection keeps ordinary prompts on the prompt path', () => {
   assert.equal(isSlashCommand('/compact'), true)
   assert.equal(isSlashCommand('/my-command arg'), true)
+  assert.equal(isSlashCommand('/UNKNOWN'), true)
+  assert.equal(isSlashCommand('/ns:cmd'), true)
+  assert.equal(isSlashCommand('/foo.bar'), true)
   assert.equal(isSlashCommand(' /compact'), false)
   assert.equal(isSlashCommand('/'), false)
   assert.equal(isSlashCommand('please /compact'), false)

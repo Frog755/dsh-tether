@@ -67,6 +67,25 @@ export function buildEndpoint(baseUrl: string, routePrefix: string, suffix: stri
  * Parse a pasted pairing URI (`dshnative://pair?...`), JSON response from
  * `/api/companion/v1/pairing-code`, or plain 8-digit pairing code.
  */
+function sanitizeInviteUrl(raw: string | null | undefined): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:') return trimmed;
+    if (parsed.protocol === 'http:') {
+      const host = parsed.hostname.toLowerCase();
+      if (host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1') {
+        return trimmed;
+      }
+    }
+  } catch {
+    // Reject malformed URLs.
+  }
+  return undefined;
+}
+
 export function parsePairingInvite(raw: string): ParsedPairingInvite | null {
   const text = raw.trim();
   if (!text) return null;
@@ -77,15 +96,15 @@ export function parsePairingInvite(raw: string): ParsedPairingInvite | null {
       const qIndex = text.indexOf('?');
       if (qIndex === -1) return null;
       const params = new URLSearchParams(text.slice(qIndex + 1));
-      const url = params.get('url') || undefined;
+      const url = sanitizeInviteUrl(params.get('url'));
       const code = params.get('code') || undefined;
       const id = params.get('id') || undefined;
       const pin = params.get('pin') || undefined;
       const label = params.get('label') || undefined;
-      const lan = params.get('lan') || undefined;
-      const et = params.get('et') || undefined;
-      const relay = params.get('relay') || undefined;
-      const cf = params.get('cf') || undefined;
+      const lan = sanitizeInviteUrl(params.get('lan'));
+      const et = sanitizeInviteUrl(params.get('et'));
+      const relay = sanitizeInviteUrl(params.get('relay'));
+      const cf = sanitizeInviteUrl(params.get('cf'));
       const routes: HostRoutes = {
         ...(lan ? { lan } : {}),
         ...(et ? { easytier: et } : {}),
@@ -93,7 +112,7 @@ export function parsePairingInvite(raw: string): ParsedPairingInvite | null {
         ...(cf ? { tunnel: cf } : {}),
       };
       const hasRoutes = Object.keys(routes).length > 0;
-      if (!url && !code && !hasRoutes) return null;
+      if (!url && !hasRoutes) return null;
       return {
         ...(url ? { baseUrl: url } : {}),
         ...(hasRoutes ? { routes } : {}),

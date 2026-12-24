@@ -130,7 +130,7 @@ export function singleTextOf(content) {
 }
 
 export function isSlashCommand(text) {
-  return typeof text === 'string' && /^\/[a-z][a-z0-9_-]*(?:[\t\n\r ]|$)/.test(text)
+  return typeof text === 'string' && /^\/[A-Za-z0-9][A-Za-z0-9_.:-]*(?:[\t\n\r ]|$)/.test(text)
 }
 
 export function sessionAddress(sessionId) {

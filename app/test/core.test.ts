@@ -642,3 +642,71 @@ test('buildTerminalHtml embeds offline xterm.js + FitAddon with zero CDN links a
   assert.equal(/<script[^>]+src=/i.test(darkHtml), false);
   assert.equal(/<link[^>]+href=/i.test(darkHtml), false);
 });
+
+test('sync state machine preserves contiguous cursor on out-of-order events and converges on reconnect', async () => {
+  const state = createSessionSyncState('host-a', 'session-ooo');
+  for (const seq of [0, 1, 2, 5]) {
+    ingestFollowFrame(state, {
+      type: 'event',
+      event: { type: 'user/message', seq, data: { text: `m${seq}` } },
+    });
+  }
+  assert.equal(state.confirmedCursor, 2);
+  assert.deepEqual(state.gaps, [{ expectedFrom: 3, actualNext: 5 }]);
+
+  const snap = ingestFollowFrame(state, { type: 'snapshot', cursor: 5, records: [] });
+  assert.equal(snap.needsBackfill, true);
+  assert.equal(snap.afterSeq, 2);
+  await backfillFromCut(
+    state,
+    async () => ({
+      instanceId: 'host-a',
+      hasMore: false,
+      records: [3, 4, 5].map(seq => ({ type: 'event', event: { type: 'user/message', seq, data: { text: `m${seq}` } } })),
+    }),
+    { throughSeq: snap.throughSeq, afterSeq: snap.afterSeq },
+  );
+  assert.deepEqual(state.records.map(r => r.event?.seq), [0, 1, 2, 3, 4, 5]);
+  assert.equal(state.confirmedCursor, 5);
+});
+
+test('sync state machine backfills partial initial snapshot tail and clears snapshotCut on backfill error', async () => {
+  const partial = createSessionSyncState('host-a', 'session-partial');
+  const res = ingestFollowFrame(partial, {
+    type: 'snapshot',
+    cursor: 10,
+    hasMore: true,
+    records: [
+      { type: 'event', event: { type: 'user/message', seq: 5, data: {} } },
+      { type: 'event', event: { type: 'assistant/message', seq: 6, data: {} } },
+    ],
+  });
+  assert.equal(res.needsBackfill, true);
+  assert.equal(res.afterSeq, 6);
+  assert.equal(res.throughSeq, 10);
+
+  await assert.rejects(
+    backfillFromCut(
+      partial,
+      async () => {
+        throw new Error('simulated network drop');
+      },
+      { throughSeq: res.throughSeq, afterSeq: res.afterSeq },
+    ),
+  );
+  assert.equal(partial.snapshotCut, null);
+  const live = ingestFollowFrame(partial, {
+    type: 'event',
+    event: { type: 'assistant/message', seq: 11, data: {} },
+  });
+  assert.equal(live.inserted, true);
+});
+
+test('parsePairingInvite rejects non-HTTPS non-loopback deep-links and code-only deep-links', () => {
+  assert.equal(parsePairingInvite('dshnative://pair?code=12345678&url=http://evil.example.com'), null);
+  assert.equal(parsePairingInvite('dshnative://pair?code=12345678&url=javascript:alert(1)'), null);
+  assert.equal(parsePairingInvite('dshnative://pair?code=12345678'), null);
+  const loopback = parsePairingInvite('dshnative://pair?code=12345678&url=http://127.0.0.1:39841');
+  assert.equal(loopback?.baseUrl, 'http://127.0.0.1:39841');
+  assert.equal(loopback?.pairingCode, '12345678');
+});

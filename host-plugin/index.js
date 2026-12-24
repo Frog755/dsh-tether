@@ -2,7 +2,7 @@ import { createServer } from 'node:http'
 import { createServer as createSecureServer } from 'node:https'
 import { createHash, randomUUID, X509Certificate } from 'node:crypto'
 import { execFile as execFileCb } from 'node:child_process'
-import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, realpath, stat, writeFile } from 'node:fs/promises'
 import { isDeepStrictEqual, promisify } from 'node:util'
 import { homedir, networkInterfaces } from 'node:os'
 import { isIP } from 'node:net'
@@ -159,6 +159,66 @@ function resolveInsideRoot(rootDir, subPath = '') {
   const target = subPath ? resolvePath(root, subPath) : root
   if (target !== root && !target.startsWith(root + sep)) return null
   return { root, target }
+}
+
+function isSensitiveHostPath(targetPath) {
+  const resolved = resolvePath(targetPath)
+  const home = resolvePath(homedir())
+  const blocked = [
+    join(home, '.config', 'dsh-native-bridge'),
+    join(home, '.ssh'),
+    join(home, '.gnupg'),
+    join(home, '.aws'),
+    '/etc',
+    '/proc',
+    '/sys',
+    '/root',
+  ]
+  return blocked.some(prefix => resolved === prefix || resolved.startsWith(prefix + sep))
+}
+
+async function isAllowedWorkspaceRoot(ctx, rawDir, signal) {
+  const resolved = resolvePath(rawDir)
+  let real = resolved
+  try { real = await realpath(resolved) } catch { /* may not exist yet */ }
+  if (isSensitiveHostPath(resolved) || isSensitiveHostPath(real)) return false
+
+  const allowedRoots = []
+  const wsRegistry = getOptionalService(ctx, 'workspaceRegistry')
+  if (wsRegistry && typeof wsRegistry.list === 'function') {
+    for (const w of wsRegistry.list()) {
+      if (typeof w?.path === 'string' && isAbsolute(w.path)) allowedRoots.push(resolvePath(w.path))
+    }
+  }
+  try {
+    const listed = await ctx.sessionController?.list?.({}, signal)
+    if (Array.isArray(listed?.items)) {
+      for (const s of listed.items) {
+        if (typeof s?.cwd === 'string' && isAbsolute(s.cwd)) allowedRoots.push(resolvePath(s.cwd))
+      }
+    }
+  } catch {
+    // Ignore transient list failures when checking session roots.
+  }
+  if (allowedRoots.length === 0) return true
+  for (const root of allowedRoots) {
+    let realRoot = root
+    try { realRoot = await realpath(root) } catch { /* ignore */ }
+    if (resolved === root || resolved.startsWith(root + sep)
+      || real === realRoot || real.startsWith(realRoot + sep)) {
+      return true
+    }
+  }
+  return false
+}
+
+async function verifyRealPathInsideRoot(rootDir, targetPath) {
+  let realRoot = resolvePath(rootDir)
+  let realTarget = resolvePath(targetPath)
+  try { realRoot = await realpath(realRoot) } catch { /* ignore */ }
+  try { realTarget = await realpath(realTarget) } catch { /* ignore */ }
+  if (isSensitiveHostPath(realTarget)) return false
+  return realTarget === realRoot || realTarget.startsWith(realRoot + sep)
 }
 
 async function runGit(cwd, args, signal) {
@@ -772,6 +832,10 @@ export async function apply(ctx, rawConfig) {
         terminalAttachments.delete(attachmentId)
       }
     }
+    if (signal.aborted) {
+      res.destroy()
+      return
+    }
     return sendJson(res, 200, { ok: true })
   })
   function stableRevision(parts) {
@@ -1223,15 +1287,20 @@ export async function apply(ctx, rawConfig) {
     const state = await ctx.sessionController.state({ sessionId }, signal)
     return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, sessionId, state })
   })
-  register('files/list', async (req, res) => {
+  register('files/list', async (req, res, _device, signal) => {
     if (!allowMethod(req, res, 'GET')) return
     const url = new URL(req.url || '/', 'http://dsh-native-bridge.invalid')
     const cwd = safeDirPath(url.searchParams.get('cwd') || '')
     const sub = url.searchParams.get('subpath') || ''
     const showHidden = url.searchParams.get('hidden') === '1'
     if (!cwd) return sendError(res, 400, 'bad-request', 'an absolute cwd is required')
+    if (!(await isAllowedWorkspaceRoot(ctx, cwd, signal))) {
+      return sendError(res, 403, 'path-outside-workspace', 'cwd is outside allowed workspaces')
+    }
     const resolved = resolveInsideRoot(cwd, sub)
-    if (!resolved) return sendError(res, 403, 'path-outside-root', 'path escapes workspace root')
+    if (!resolved || !(await verifyRealPathInsideRoot(resolved.root, resolved.target))) {
+      return sendError(res, 403, 'path-outside-root', 'path escapes workspace root')
+    }
     let dirents
     try {
       dirents = await readdir(resolved.target, { withFileTypes: true })
@@ -1272,14 +1341,19 @@ export async function apply(ctx, rawConfig) {
       entries,
     })
   })
-  register('files/read', async (req, res) => {
+  register('files/read', async (req, res, _device, signal) => {
     if (!allowMethod(req, res, 'GET')) return
     const url = new URL(req.url || '/', 'http://dsh-native-bridge.invalid')
     const cwd = safeDirPath(url.searchParams.get('cwd') || '')
     const filePath = url.searchParams.get('path') || ''
     if (!cwd || !filePath) return sendError(res, 400, 'bad-request', 'cwd and path are required')
+    if (!(await isAllowedWorkspaceRoot(ctx, cwd, signal))) {
+      return sendError(res, 403, 'path-outside-workspace', 'cwd is outside allowed workspaces')
+    }
     const resolved = resolveInsideRoot(cwd, filePath)
-    if (!resolved) return sendError(res, 403, 'path-outside-root', 'file escapes workspace root')
+    if (!resolved || !(await verifyRealPathInsideRoot(resolved.root, resolved.target))) {
+      return sendError(res, 403, 'path-outside-root', 'file escapes workspace root')
+    }
     let info
     try {
       info = await stat(resolved.target)
@@ -1573,7 +1647,7 @@ export async function apply(ctx, rawConfig) {
       }))
     return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, sessionId, items, skills })
   })
-  register('files/upload', async (req, res) => {
+  register('files/upload', async (req, res, _device, signal) => {
     if (!allowMethod(req, res, 'POST')) return
     const body = await readJsonBody(req, MAX_BODY_BYTES)
     const cwd = safeDirPath(body.cwd || '')
@@ -1581,6 +1655,9 @@ export async function apply(ctx, rawConfig) {
     const dataBase64 = typeof body.dataBase64 === 'string' ? body.dataBase64 : ''
     if (!cwd || !rawName || !dataBase64) {
       return sendError(res, 400, 'bad-request', 'cwd, name and dataBase64 are required')
+    }
+    if (!(await isAllowedWorkspaceRoot(ctx, cwd, signal))) {
+      return sendError(res, 403, 'path-outside-workspace', 'cwd is outside allowed workspaces')
     }
     const safeName = rawName.replace(/[^A-Za-z0-9._\u4e00-\u9fff-]/g, '_').slice(0, 140) || `upload-${Date.now()}`
     const buf = Buffer.from(dataBase64, 'base64')
@@ -1601,6 +1678,19 @@ export async function apply(ctx, rawConfig) {
     })
   })
   const ALLOWED_IMAGE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
+  const commandIdempotencyCache = new Map()
+  const COMMAND_IDEMPOTENCY_TTL_MS = 10 * 60_000
+  const COMMAND_IDEMPOTENCY_MAX = 256
+  function pruneCommandCache(now = Date.now()) {
+    for (const [k, entry] of commandIdempotencyCache) {
+      if (now - entry.createdAt > COMMAND_IDEMPOTENCY_TTL_MS) commandIdempotencyCache.delete(k)
+    }
+    while (commandIdempotencyCache.size >= COMMAND_IDEMPOTENCY_MAX) {
+      const oldest = commandIdempotencyCache.keys().next().value
+      if (oldest === undefined) break
+      commandIdempotencyCache.delete(oldest)
+    }
+  }
   register('session/send', async (req, res, device, signal) => {
     if (!allowMethod(req, res, 'POST')) return
     const body = await readJsonBody(req, MAX_BODY_BYTES)
@@ -1609,11 +1699,16 @@ export async function apply(ctx, rawConfig) {
     if (!sessionId || content.length === 0) {
       return sendError(res, 400, 'bad-request', 'sessionId and non-empty content are required')
     }
+    let textBlockCount = 0
     for (const block of content) {
       if (!block || typeof block !== 'object') {
         return sendError(res, 400, 'bad-request', 'invalid content block')
       }
       if (block.type === 'text') {
+        textBlockCount++
+        if (textBlockCount > 1) {
+          return sendError(res, 400, 'bad-request', 'at most one text block is allowed')
+        }
         if (typeof block.text !== 'string' || !block.text.trim()) {
           return sendError(res, 400, 'bad-request', 'text block must be non-empty')
         }
@@ -1629,17 +1724,45 @@ export async function apply(ctx, rawConfig) {
     if (body.requestId !== undefined && (typeof body.requestId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(body.requestId))) {
       return sendError(res, 400, 'bad-request', 'requestId must be a UUID')
     }
+    if (text === null && content[0]?.type === 'text' && isSlashCommand(content[0].text)) {
+      return sendError(res, 400, 'bad-request', 'slash commands must be sent as a single text block')
+    }
     if (text !== null && isSlashCommand(text)) {
-      const execution = await ctx.commands.execute(await agentFor(ctx.sessionController, sessionId), text, [], signal)
-      if (execution) {
-        return sendJson(res, 200, {
+      const cmdCacheKey = body.requestId ? `${device.deviceId}:${sessionId}:${body.requestId}` : ''
+      if (cmdCacheKey) {
+        pruneCommandCache()
+        const cached = commandIdempotencyCache.get(cmdCacheKey)
+        if (cached) {
+          const payload = await cached.promise
+          return sendJson(res, 200, { ...payload, deduplicated: true })
+        }
+      }
+      const runCommand = async () => {
+        const execution = await ctx.commands.execute(await agentFor(ctx.sessionController, sessionId), text, [], signal)
+        if (!execution) return null
+        return {
           ok: true,
           instanceId: registry.instanceId,
           kind: 'command',
           commandId: execution.commandId,
           result: execution.result,
-        })
+        }
       }
+      const pendingPromise = runCommand()
+      if (cmdCacheKey) {
+        commandIdempotencyCache.set(cmdCacheKey, { createdAt: Date.now(), promise: pendingPromise })
+      }
+      let payload
+      try {
+        payload = await pendingPromise
+      } catch (error) {
+        if (cmdCacheKey) commandIdempotencyCache.delete(cmdCacheKey)
+        throw error
+      }
+      if (payload) {
+        return sendJson(res, 200, payload)
+      }
+      if (cmdCacheKey) commandIdempotencyCache.delete(cmdCacheKey)
       // If not a registered slash command, check if it matches a user-invocable skill and forward as prompt.
       const cmdToken = text.trim().slice(1).split(/\s+/)[0].toLowerCase()
       const skills = await listSessionSkills(sessionId, signal)
@@ -2069,11 +2192,14 @@ export async function apply(ctx, rawConfig) {
   const extraListeners = []
   let closed = false
   const closeServer = () => Promise.all([listener, ...extraListeners].map(srv => new Promise(resolve => {
-    if (srv.listening) srv.close(() => resolve())
-    else resolve()
+    if (srv.listening) {
+      srv.close(() => resolve())
+      srv.closeIdleConnections?.()
+    } else {
+      resolve()
+    }
   }))).then(() => {
     closed = true
-    for (const socket of sockets) socket.destroy()
   })
   const sockets = new Set()
   const attachServerEvents = srv => {
@@ -2119,6 +2245,7 @@ export async function apply(ctx, rawConfig) {
     const closing = closeServer()
     await pairingQueue
     await persistQueue.catch(() => {})
+    for (const socket of sockets) socket.destroy()
     await closing
     listener.off('error', onListenerError)
   }

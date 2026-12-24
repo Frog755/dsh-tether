@@ -86,7 +86,14 @@ function insertRecord(state: SessionSyncState, record: SessionEventRecord, isBac
   }
   state.records.push(record);
   state.records.sort((a, b) => (recordSeq(a) ?? 0) - (recordSeq(b) ?? 0));
-  if (seq > state.confirmedCursor) state.confirmedCursor = seq;
+  if (state.confirmedCursor < 0) {
+    state.confirmedCursor = seq;
+  } else if (seq === state.confirmedCursor + 1 || (isBackfill && state.records.length === 1 && seq > state.confirmedCursor)) {
+    state.confirmedCursor = seq;
+  }
+  while (state.seenKeys.has(eventDedupKey(state.instanceId, state.sessionId, state.confirmedCursor + 1))) {
+    state.confirmedCursor++;
+  }
   if (state.oldestSeq === null || seq < state.oldestSeq) state.oldestSeq = seq;
   return true;
 }
@@ -115,8 +122,11 @@ export function ingestFollowFrame(
     if (Array.isArray(frame.records) && frame.records.length > 0 && afterSeq < 0) {
       const sorted = [...frame.records].sort((a, b) => (recordSeq(a) ?? 0) - (recordSeq(b) ?? 0));
       for (const rec of sorted) insertRecord(state, rec, true);
-      state.snapshotCut = null;
-      return { needsBackfill: false, throughSeq: cut, afterSeq, inserted: true };
+      const maxLoaded = state.confirmedCursor;
+      const needsBackfill = cut > maxLoaded;
+      state.snapshotCut = needsBackfill ? cut : null;
+      if (!needsBackfill) state.liveBuffer = [];
+      return { needsBackfill, throughSeq: cut, afterSeq: maxLoaded, inserted: true };
     }
     const needsBackfill = cut > afterSeq;
     state.snapshotCut = needsBackfill ? cut : null;
@@ -221,42 +231,44 @@ export async function backfillFromCut(
   const collected: SessionEventRecord[] = [];
   let beforeSeq: number | undefined;
   let truncated = false;
-
-  for (let pageIndex = 0; pageIndex < maxPages; pageIndex++) {
-    const page = await fetchPage({ throughSeq, ...(beforeSeq === undefined ? {} : { beforeSeq }), maxMessages: pageSize });
-    if (!page.records || page.records.length === 0) break;
-
-    let minSeq = Number.POSITIVE_INFINITY;
-    for (const record of page.records) {
-      const seq = recordSeq(record);
-      if (seq === null) continue;
-      if (seq < minSeq) minSeq = seq;
-      if (seq > afterSeq && seq <= throughSeq) collected.push(record);
-    }
-
-    if (!page.hasMore || !Number.isFinite(minSeq) || minSeq <= afterSeq + 1) break;
-    if (beforeSeq !== undefined && minSeq >= beforeSeq) break;
-    beforeSeq = minSeq;
-    if (pageIndex === maxPages - 1) truncated = true;
-  }
-
-  collected.sort((a, b) => (recordSeq(a) ?? 0) - (recordSeq(b) ?? 0));
   let applied = 0;
-  for (const record of collected) {
-    if (insertRecord(state, record, true)) {
-      applied++;
-      onInserted?.(record);
-    }
-  }
-
-  state.snapshotCut = null;
-  const pending = state.liveBuffer.splice(0);
-  pending.sort((a, b) => (recordSeq(a) ?? 0) - (recordSeq(b) ?? 0));
   let replayed = 0;
-  for (const record of pending) {
-    if (insertRecord(state, record)) {
-      replayed++;
-      onInserted?.(record);
+
+  try {
+    for (let pageIndex = 0; pageIndex < maxPages; pageIndex++) {
+      const page = await fetchPage({ throughSeq, ...(beforeSeq === undefined ? {} : { beforeSeq }), maxMessages: pageSize });
+      if (!page.records || page.records.length === 0) break;
+
+      let minSeq = Number.POSITIVE_INFINITY;
+      for (const record of page.records) {
+        const seq = recordSeq(record);
+        if (seq === null) continue;
+        if (seq < minSeq) minSeq = seq;
+        if (seq > afterSeq && seq <= throughSeq) collected.push(record);
+      }
+
+      if (!page.hasMore || !Number.isFinite(minSeq) || minSeq <= afterSeq + 1) break;
+      if (beforeSeq !== undefined && minSeq >= beforeSeq) break;
+      beforeSeq = minSeq;
+      if (pageIndex === maxPages - 1) truncated = true;
+    }
+
+    collected.sort((a, b) => (recordSeq(a) ?? 0) - (recordSeq(b) ?? 0));
+    for (const record of collected) {
+      if (insertRecord(state, record, true)) {
+        applied++;
+        onInserted?.(record);
+      }
+    }
+  } finally {
+    state.snapshotCut = null;
+    const pending = state.liveBuffer.splice(0);
+    pending.sort((a, b) => (recordSeq(a) ?? 0) - (recordSeq(b) ?? 0));
+    for (const record of pending) {
+      if (insertRecord(state, record)) {
+        replayed++;
+        onInserted?.(record);
+      }
     }
   }
   return { applied, replayed, truncated };

@@ -200,7 +200,8 @@ export function PairingScreen({
     const key = `${initialInvite.baseUrl || ''}|${initialInvite.pairingCode || ''}|${initialInvite.certificatePin || ''}`;
     if (handledInviteRef.current === key) return;
     handledInviteRef.current = key;
-    applyInviteAndMaybePair(initialInvite, true);
+    const canAutoPair = Boolean(initialInvite.baseUrl && initialInvite.pairingCode && initialInvite.certificatePin);
+    applyInviteAndMaybePair(initialInvite, canAutoPair);
   }, [applyInviteAndMaybePair, initialInvite]);
 
   const openScanner = async () => {
