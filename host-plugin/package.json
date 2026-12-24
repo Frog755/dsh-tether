@@ -9,11 +9,15 @@
   "exports": {
     ".": "./index.js",
     "./core": "./core.js",
+    "./client": "./client.js",
     "./package.json": "./package.json"
   },
   "files": [
     "index.js",
     "core.js",
+    "client.js",
+    "web-ui.js",
+    "qrcode-svg.js",
     "cordis.patch.yml",
     "README.md",
     "test"
@@ -35,6 +39,14 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-renderer"
+      ]
     }
   }
 }

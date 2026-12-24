@@ -14,6 +14,8 @@ import {
   tokenMatches,
   writeSseEvent,
 } from '../core.js'
+import { encodeQrMatrix, renderQrSvg } from '../qrcode-svg.js'
+import { renderTetherWebUiHtml } from '../web-ui.js'
 
 const PAIRING_PEPPER = Buffer.alloc(32, 0x5a)
 
@@ -195,4 +197,31 @@ test('writeSseEvent rejects oversized frames and times out on un-drained backpre
     error => error?.cause?.name === 'TimeoutError' || error?.name === 'TimeoutError',
   )
   assert.equal(destroyed, 2)
+})
+
+test('qrcode-svg encodes pairing URIs into valid square matrices and crisp SVG markup', () => {
+  const shortUri = 'dshnative://pair?v=1&url=http%3A%2F%2F127.0.0.1%3A39841&code=12345678&id=dsh-local'
+  const longUri = `dshnative://pair?v=1&url=https%3A%2F%2F192.168.110.75%3A39841&code=87654321&id=dsh-9292&pin=${'ab'.repeat(32)}&lan=https%3A%2F%2F192.168.110.75%3A39841&et=https%3A%2F%2F10.91.91.91%3A39841&relay=https%3A%2F%2Fbridge.example.com`
+  const shortMatrix = encodeQrMatrix(shortUri)
+  assert.equal(shortMatrix.length, shortMatrix[0].length)
+  assert.ok(shortMatrix.length >= 21)
+
+  const longMatrix = encodeQrMatrix(longUri)
+  assert.equal(longMatrix.length, longMatrix[0].length)
+  assert.ok(longMatrix.length >= 45)
+
+  const svg = renderQrSvg(longUri)
+  assert.match(svg, /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg" viewBox="0 0 \d+ \d+"/)
+  assert.match(svg, /<path d="M/)
+  assert.match(svg, /<\/svg>$/)
+})
+
+test('web-ui renders self-contained HTML console with configured API prefix', () => {
+  const html = renderTetherWebUiHtml({ apiPrefix: '/api/companion/v1' })
+  assert.match(html, /DSH Tether 控制台/)
+  assert.match(html, /"\/api\/companion\/v1"/)
+  assert.match(html, /\/web\/status/)
+  assert.match(html, /\/web\/pairing-code\/rotate/)
+  assert.match(html, /\/web\/config/)
+  assert.match(html, /\/web\/devices\/revoke/)
 })

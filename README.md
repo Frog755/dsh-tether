@@ -1,0 +1,141 @@
+# Tether & DSH Tether
+
+**Tether** 是面向 **DSH (DeepSeek Harness)** 的开源原生手机伴侣客户端（Android / React Native）与配套宿主桥接插件（**DSH Tether**）。
+
+无需把 DSH Web 直接暴露到公网：通过独立桥接监听、TLS 证书固定（Certificate Pinning）与一次性 8 位配对码，你可以用手机在 **局域网 / 虚拟组网（EasyTier）/ 服务器中转（443 WSS）/ 公网隧道（Cloudflare Tunnel）** 下随时连接电脑上的多个 DSH 实例，流畅对话、审批工具调用、查看文件与 Git Diff，以及直接操作远程 PTY 终端。
+
+---
+
+## 仓库结构
+
+```text
+.
+├── app/            # 手机端 App 源码（Tether，React Native + Expo + TypeScript）
+├── host-plugin/    # DSH Web 端宿主桥接插件源码（DSH Tether / dsh-native-bridge，零外部依赖）
+├── scripts/        # 辅助部署脚本（证书初始化、二维码输出、443 WSS 中转、Cloudflare 隧道）
+└── docs/           # 设计说明与安装验证文档
+```
+
+---
+
+## 一、DSH Web 端插件（DSH Tether）安装与使用
+
+### 1. 环境要求
+- Node.js `>= 20`
+- DSH `0.2.2+` 或 `0.3.0+`（插件同时兼容 DSH 0.2.x 与 0.3.x）
+- 宿主插件 `host-plugin/` **零第三方 npm 依赖**，克隆即可直接加载。
+
+### 2. 安装与挂载插件
+
+克隆仓库到本机（或单独拷贝 `host-plugin/` 目录）：
+
+```bash
+git clone https://github.com/Frog755/tether.git
+cd tether
+```
+
+#### 方式 A：快速初始化（推荐）
+直接使用仓库自带的初始化脚本，一键生成配对 Pepper、自签名 TLS 证书与 `cordis.patch.yml`：
+
+```bash
+# 用法: ./scripts/setup-host-bridge.sh <实例ID> <局域网或虚拟组网IP> <桥接端口> [额外监听IP]
+./scripts/setup-host-bridge.sh dsh-main 192.168.1.100 39841
+```
+
+脚本会在 `~/.config/dsh-native-bridge/<实例ID>/` 下生成：
+- `bridge.env`（包含 32 字节随机 `DSH_NATIVE_BRIDGE_PAIRING_PEPPER`）
+- `bridge.crt` / `bridge.key`（绑定 IP SAN 的自签名 TLS 证书）
+- `cordis.patch.yml`（Cordis 插件叠加层配置）
+
+然后加载环境变量并以 `--patch` 启动 DSH Web：
+
+```bash
+set -a && source ~/.config/dsh-native-bridge/dsh-main/bridge.env && set +a
+dsh --patch ~/.config/dsh-native-bridge/dsh-main/cordis.patch.yml --host 127.0.0.1 --port 9292
+```
+
+#### 方式 B：直接交给 Agent 自动配置（最省心）
+如果你不想手动处理证书、端口、EasyTier 虚拟组网、443 WSS 中转、Cloudflare 隧道或 systemd 托管，**直接把本仓库路径或下方提示词发给你的 DSH / AI Agent**，让 Agent 按 [`host-plugin/README.md`](./host-plugin/README.md) 完成全部细节配置即可：
+
+> 请帮我安装并配置本机 DSH Tether（`host-plugin/`）插件：
+> 1. 生成 `DSH_NATIVE_BRIDGE_PAIRING_PEPPER` 与覆盖当前局域网/虚拟组网 IP 的自签名 TLS 证书；
+> 2. 生成 `cordis.patch.yml` 并挂载到当前 DSH 服务，必要时配置 443 WSS 中转或 Cloudflare 隧道；
+> 3. 重启 DSH 服务并验证 `http://127.0.0.1:<DSH端口>/tether` 可正常打开。
+
+### 3. 使用 Web 端前端控制台（日常简单操作）
+
+插件启动后，在电脑浏览器打开：
+
+```text
+http://127.0.0.1:<DSH_WEB_PORT>/tether
+```
+
+> 若插件作为 DSH Profile Bundle 安装，也会自动出现在 DSH Web 的 **设置 → Tether 手机端** 以及侧边栏底部快捷图标中。
+
+Web 控制台专为日常简单操作设计（仅限本机 loopback 访问）：
+- **扫码配对**：实时展示包含多路线与 TLS 证书指纹的配对二维码，支持一键复制配对链接、8 位配对码以及手动刷新配对码。
+- **基础配置**：可按需设置设备显示名称、配对码有效期（1–10 分钟）和可选的公网中转 HTTPS 地址，保存后立即生效。
+- **已配对设备管理**：查看所有已配对手机，支持一键撤销单个设备的访问权限。
+- **进阶配置入口**：内置「复制给 Agent 的配置提示词」，复杂网络拓扑直接交给 Agent 处理。
+
+---
+
+## 二、手机端 App（Tether）下载、安装与使用
+
+### 1. 下载与安装
+1. 前往本仓库的 **[GitHub Releases](https://github.com/Frog755/tether/releases/latest)** 页面。
+2. 下载最新的 Android 安装包 `tether-v*-android.apk`（通用架构包，支持 `arm64-v8a` 真机与 `x86_64` 模拟器）。
+3. 在手机上安装 APK（首次安装需允许「安装未知来源应用」；后续版本直接覆盖安装即可，**不会丢失已配对设备与本地配置**）。
+
+### 2. 扫码配对与开始使用
+1. 确保电脑端 DSH 与 **DSH Tether** 插件已启动，并在电脑浏览器打开 `http://127.0.0.1:<DSH_WEB_PORT>/tether`。
+2. 打开手机上的 **Tether** App：
+   - 点击 **「扫码配对」**，扫描电脑屏幕上的二维码即可自动完成地址、TLS 证书指纹、多路线与一次性配对码交换；
+   - 或者在电脑端点击「复制配对链接」，在 App 中粘贴配对链接 / 手动输入主机地址与 8 位配对码。
+3. 配对成功后即可使用：
+   - **多宿主与多路线自动切换**：支持绑定多个 DSH 实例，在局域网、虚拟组网、服务器中转、公网隧道之间测速与自动切换。
+   - **完整对话与推理控制**：实时 SSE 流式输出、模型切换、按模型能力动态显示推理强度滑杆、斜杠指令与 Skills 面板、图片/文件附件。
+   - **工具审批与交互提问**：实时接收并响应 DSH 工具审批请求与多选/自由输入问题。
+   - **工作区、文件与终端**：浏览工作区文件与 Git Diff，直接开启与操作远程 PTY 终端。
+
+### 3. 从源码自行构建 APK（可选）
+
+构建环境需要 **JDK 17**（AGP 8.6 不兼容 JDK 11）与 Android SDK：
+
+```bash
+cd app
+npm install
+npx expo prebuild --platform android
+
+export JAVA_HOME="/path/to/jdk17"
+export ANDROID_HOME="$HOME/Android/Sdk"
+cd android
+./gradlew assembleRelease
+# 输出路径: app/android/app/build/outputs/apk/release/app-release.apk
+```
+
+---
+
+## 三、安全机制
+
+- **TLS 证书固定（Certificate Pinning）**：非本机监听强制要求 TLS，配对二维码内嵌证书 SHA-256 指纹，App 仅信任匹配指纹的宿主证书。
+- **一次性配对码与 Pepper HMAC**：8 位配对码仅可使用一次并带过期时间，宿主仅持久化加盐 HMAC 摘要，不落盘明文配对码。
+- **Token 哈希存储**：设备 Bearer Token 在宿主侧仅保存 SHA-256 哈希，支持按设备随时撤销。
+- **控制面仅限本机**：`/tether` 控制台、配对码读取与设备撤销接口均严格校验 loopback 来源，不对外网暴露。
+
+---
+
+## 四、开发与测试
+
+```bash
+# 插件单元测试
+npm --prefix host-plugin test
+
+# App 类型检查与单元测试
+npm --prefix app run typecheck
+npm --prefix app test
+```
+
+## License
+
+[MIT](./LICENSE)

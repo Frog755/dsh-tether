@@ -1,76 +1,99 @@
-# DSH Tether (`dsh-native-bridge`) — Host adapter
+# DSH Tether (`dsh-native-bridge`) — Host Plugin
 
-This package exposes a small HTTP API through a dedicated mobile listener. The listener binds one exact Host address and port; it does not replace or reconfigure the DSH Web server. The DSH `webServer` service is a hard dependency because a separate loopback-only route there bootstraps the pairing code. The required `pairingPepperRef` process environment must be configured before the Host starts. The plugin does not modify either installed DSH profile or use AI-HUB's mobile API.
+DSH Tether 是为 **Tether** 手机端 App 提供安全通信能力的 DSH 宿主桥接插件。它在独立端口监听手机端请求，不影响 DSH 原有 Web 服务，并在 DSH Web 上提供本机专用的前端控制台界面。
 
-## M0-A status
+- **零外部 npm 依赖**：内置纯 JS 二维码 SVG 生成器与前端控制台页面，克隆后即可直接加载。
+- **双版本兼容**：同时兼容 DSH `0.2.2+` 与 `0.3.0+`。
 
-Implemented endpoints: `/health` (loopback listener only), `/pair` (phone-facing listener), `/instance`, `/pairing-code/rotate`, `/devices/revoke`, `/sessions`, `/session/new`, `/commands`, `/session/send`, `/session/follow` (SSE), `/session/messages`, `/session/stop`, `/interactions`, `/interactions/respond`, `/question/answer`, `/terminals`, `/terminal/env`, `/terminal/new`, `/terminal/rename`, `/terminal/close`, `/terminal/follow` (SSE), and `/terminal/input`. The loopback-only DSH Web route is `/api/companion/v1/pairing-code` by default. Slash commands call DSH `commands.execute`; unknown commands return 404 and never become model prompts.
+---
 
-The Host tests cover loopback and private-interface TLS listeners, pin reporting, invalid certificate/key pairs, the DSH Web pairing-code route, persisted code expiry, one-use/idempotent pairing, credential-write conflicts/rollback, revocation, request cancellation, stable error codes, command dispatch, SSE disconnect cleanup, oversized SSE frame rejection, backpressure drain timeout, approval/question waterfall replies, and M0-C PTY terminal routes (availability, ownership, lifecycle, input sequencing, and revoke cleanup). Contract tests cover DSH `0.2.2-rc.3` and `0.3.0-rc.4` (including `terminalController`).
+## 1. Web 前端控制台（给用户日常简单操作）
 
-M0-B and M0-C Host routes are implemented; native Android app lives in `../app/` (React Native + Expo TypeScript). A full real-device TLS client flow, Android SDK APK build, and OS notification/Doze tests remain to be verified on device.
+插件启动后，在宿主电脑浏览器打开：
 
-## Install and compose
-
-The local bundle package is `host-plugin/`; add it to a DSH profile's bundle composition only after reviewing that profile's package and patch stack. Existing AI-HUB configuration is a separate Loader row and remains independent. Each DSH profile runs its own Host API listener, with its own `instanceId`, port, and pairing store.
-
-## Configuration
-
-- `instanceId`: stable per-profile identifier; generated once and persisted with device grants when empty.
-- `listenHost`: one exact local IPv4 or IPv6 address. Use the Host's EasyTier virtual IP for phone access.
-- `listenPort`: dedicated mobile API port; choose a different port for each DSH profile.
-- `tlsCertFile` and `tlsKeyFile`: required together for a non-loopback listener. The app must pin the certificate fingerprint returned by `/pair` against the actual TLS peer certificate.
-- `pairingCode`: optional eight-digit initial code. An empty value generates a code retrievable from the DSH Web server's loopback route.
-- `pairingNonce` (request field for `POST /pair`): required 43-character base64url encoding of 32 client-generated random bytes. Keep it with the entered pairing code until pairing is confirmed; retrying the same code + nonce + device name returns the same device token after a lost response.
-- `pairingPepperRef`: required process-environment credential reference; default `DSH_NATIVE_BRIDGE_PAIRING_PEPPER`. Set it to a stable 64-character hex string encoding 32 random bytes before starting each Host process. For example, generate a value with `openssl rand -hex 32`, then place it in the service manager environment for that DSH profile. Keep the value outside the DSH credentials record file and stable across restarts; a pepper change makes the bridge fail closed until the original value is restored.
-- `pairingCodeTtlMs`: 30,000–600,000 ms; default 300,000. The current code expiry and a peppered HMAC are persisted; the raw pairing code is never persisted, logged, or exposed on the dedicated phone listener. HMAC prevents a pairing-record-only copy from directly testing the small code space; it does not protect a full process-environment/credential backup that also contains the pepper. Consumed-code hashes are retained without a fixed count cap, including SHA-256 legacy hashes while migrating v1 records.
-- `routePrefix`: default `/api/companion/v1`, used by both the dedicated API and the DSH Web pairing-code route.
-
-To retrieve the pairing code, make a loopback request on the Ubuntu Host using the actual DSH Web port:
-
-```sh
-curl --fail --silent --show-error 'http://127.0.0.1:<DSH_WEB_PORT>/api/companion/v1/pairing-code'
+```text
+http://127.0.0.1:<DSH_WEB_PORT>/tether
 ```
 
-If the DSH Web listener uses HTTPS, configure curl to verify its certificate. The fingerprint returned by the bridge is for the dedicated mobile listener certificate, not the DSH Web listener certificate. Pairing commits before the HTTP response is sent; if the response is lost, retry the same `POST /pair` with the original pairing code, same pairing nonce, and same device name. The Host returns the same deterministic device token without storing the raw token or allowing a different nonce to reuse the consumed code. Existing version-1 pairing records are migrated on first successful startup: legacy SHA-256 consumed-code hashes remain deny-listed, old active-code expiry is retained, and the record is rewritten with the new scheme marker.
+（若作为 DSH Profile Bundle 安装，`client.js` 还会自动在 DSH Web 的 **设置 → Tether 手机端** 与侧边栏底部挂载快捷入口。）
 
-## HTTP API v0.1
+Web 控制台只保留用户最常使用的基础操作（全部接口严格限制 loopback 访问）：
+- **扫码配对**：直接展示可扫码的 SVG 二维码（内含多路线与 TLS 指纹）、8 位配对码倒计时、一键刷新配对码与复制配对链接。
+- **基础配置**：设置设备显示名称、配对码有效期（1 / 3 / 5 / 10 分钟）、可选的公网中转 HTTPS 地址，保存后立即生效并持久化。
+- **已配对设备管理**：查看已配对手机列表，随时一键撤销设备权限。
 
-The phone-facing API binds to the configured `listenHost` and `listenPort`. Except `/health` on loopback, requests require `Authorization: Bearer <deviceToken>`. Non-loopback access requires TLS and a private overlay source address.
+---
 
-- `GET /health`: loopback listener health check; hidden on non-loopback listeners.
-- `POST /pair`: exchange a one-use pairing code plus a client-generated `pairingNonce` for a device token and the mobile listener certificate pin; the same triple is idempotently retryable.
-- `GET /instance`: read the instance ID and paired-device inventory without token hashes.
-- `POST /pairing-code/rotate`: a paired device requests a fresh code for another phone.
-- `POST /devices/revoke`: revoke the caller's device; later requests fail authentication.
-- `GET /sessions`: list visible DSH Session summary rows.
-- `POST /session/new`: create a DSH Session; accepts optional client-selected `sessionId` (retry identity), `cwd`, and `agentPreset` fields.
-- `GET /commands?sessionId=...`: list effective Session commands, preserving optional `definitionId` identity.
-- `POST /session/send`: accept exactly one text block; slash commands use `commands.execute` and return `commandId`, other text uses `sessionController.prompt` with a returned `requestId`. Supply an optional UUID `requestId` to deduplicate retries; the Host namespaces it by paired device ID. Omitted values are generated by the Host.
-- `GET /session/follow?sessionId=...&maxMessages=...`: SSE stream; begins with a DSH opening snapshot/cursor, then durable Session events and assistant-stream frames. Closing the HTTP connection aborts `sessionController.follow`; a frame over 2 MiB or sustained 5-second write backpressure closes the stream so the DSH listener buffer is released.
-- `GET /session/messages?sessionId=...&throughSeq=...&beforeSeq=...&maxMessages=...`: read one bounded backwards page at a fixed inclusive log cut. Clients can backfill from the snapshot cursor while following live events.
-- `POST /session/stop`: request cancellation of the active DSH turn.
-- `GET /interactions?sessionId=...`: poll currently open mobile approval/question requests while following the Session.
-- `POST /interactions/respond`: answer one open approval or question request; the first response claims it. If the mobile stream disconnects, the bridge delegates to the next DSH answerer.
-- `POST /question/answer`: answer a timed question that DSH marks `continued`, through `userQuestions.answer(agent, callId, answer)`.
-- `GET /terminals?sessionId=...`: list retained Session-owned PTY terminals.
-- `GET /terminal/env?sessionId=...`: read terminal limits and available shells for the Session.
-- `POST /terminal/new`: create an idempotent PTY terminal (`sessionId`, optional `terminalId`, `cols`, `rows`, `shellPath`).
-- `POST /terminal/rename`: rename an existing terminal (`sessionId`, `terminalId`, `title`).
-- `POST /terminal/close`: close a terminal and terminate its process group.
-- `GET /terminal/follow?sessionId=...&terminalId=...`: SSE stream starting with `attached` (`attachmentId`), then `snapshot`, `output`, `state`, and `ack` frames; disconnecting or revoking the device closes the input uplink without killing the shell.
-- `POST /terminal/input`: send `write` or `resize` commands bound to the caller's `attachmentId` with Host-assigned monotonic `sequence`.
+## 2. 进阶网络与证书配置（直接交给 Agent）
 
-The DSH Web server separately exposes `GET /api/companion/v1/pairing-code` by default. It accepts requests from loopback only; the dedicated phone listener returns 404 for this path.
+TLS 证书生成、IP SAN 绑定、多网卡监听（如局域网 + EasyTier）、443 WSS 反向中转、Cloudflare Quick Tunnel、systemd 服务环境变量管理等细节配置，**不需要用户手动逐项编写**——直接让 DSH / AI Agent 读取本文档和 `../scripts/` 脚本代为完成即可。
 
-Common success shape: `{ "ok": true, ... }`; failure shape: `{ "ok": false, "error": { "code": "...", "message": "..." } }`. Device tokens are stored only as SHA-256 hashes. The native app must verify the actual TLS peer certificate against the pin received during pairing.
+可直接发给 Agent 的提示词示例：
 
-## M0-A local verification
+> 请帮我配置 DSH Tether (`host-plugin/`) 插件：
+> 1. 使用 `scripts/setup-host-bridge.sh` 为当前 DSH 实例生成 `DSH_NATIVE_BRIDGE_PAIRING_PEPPER`、自签名 TLS 证书（包含当前局域网 IP 和可选的 EasyTier IP）以及 `cordis.patch.yml`；
+> 2. 如需公网访问，按需配置 `scripts/wss-relay-client.mjs`（443 WSS 中转）或 `scripts/run-cf-tunnel.sh`（Cloudflare Tunnel）；
+> 3. 重启 DSH 服务并检查 `http://127.0.0.1:<DSH_WEB_PORT>/tether` 与 `/api/companion/v1/web/status` 正常返回。
 
-```sh
+---
+
+## 3. 配置项参考（供 Agent 与高级用户查阅）
+
+在 `cordis.patch.yml` 中配置插件参数：
+
+```yaml
+- insert:
+    - id: dsh-native-bridge
+      name: /absolute/path/to/host-plugin/index.js
+      config:
+        instanceId: dsh-main
+        listenHost: 192.168.1.100
+        extraListenHosts:
+          - 10.91.91.10
+        listenPort: 39841
+        tlsCertFile: /home/user/.config/dsh-native-bridge/dsh-main/bridge.crt
+        tlsKeyFile: /home/user/.config/dsh-native-bridge/dsh-main/bridge.key
+        relayUrl: https://bridge.example.com
+        tunnelUrlFile: /home/user/.config/dsh-native-bridge/dsh-main/tunnel.url
+```
+
+- `instanceId`: 每个 DSH Profile 唯一且稳定的实例标识；留空会在首次启动时自动生成并持久化。
+- `listenHost`: 主监听 IPv4/IPv6 地址（如局域网 IP 或 EasyTier 虚拟 IP）。非 loopback 监听强制要求 TLS。
+- `extraListenHosts`: 可选的额外内网/虚拟组网监听 IP 列表（同端口监听）。
+- `listenPort`: 独立手机桥接端口（默认 `39841`）；同一台机器的多个 DSH 实例须使用不同端口。
+- `tlsCertFile` / `tlsKeyFile`: PEM 证书链与私钥路径；非 loopback 监听必填。私钥不会离开宿主，仅向手机端公开 SHA-256 指纹。
+- `relayUrl` / `relayUrlFile`: 可选的静态或文件动态公网中转 HTTPS 地址（亦可在 Web 控制台的基础配置中直接覆盖）。
+- `tunnelUrlFile`: 可选的公网隧道地址文件（如 Cloudflare Quick Tunnel 输出的 `tunnel.url`）。
+- `pairingCode`: 可选的初始 8 位配对码；留空自动生成。
+- `pairingPepperRef`: 必填的进程环境变量名（默认 `DSH_NATIVE_BRIDGE_PAIRING_PEPPER`），须为 64 位十六进制（32 字节随机密钥，可用 `openssl rand -hex 32` 生成），重启须保持不变。
+- `pairingCodeTtlMs`: 一次性配对码有效期（30,000–600,000 ms，默认 300,000）。
+- `routePrefix`: HTTP API 前缀（默认 `/api/companion/v1`）。
+
+---
+
+## 4. 路由总览
+
+### DSH Web 本机专用路由（仅 loopback 可访问）
+- `GET /tether` / `GET <routePrefix>/ui`: DSH Tether Web 控制台页面
+- `GET <routePrefix>/pairing-code`: 获取当前配对码、多路线与 `pairUri`
+- `GET <routePrefix>/web/status`: 获取控制台状态、二维码 SVG、路线、设备列表与基础配置
+- `POST <routePrefix>/web/pairing-code/rotate`: 立即轮换新的 8 位配对码
+- `POST <routePrefix>/web/config`: 更新基础配置（`displayName` / `pairingCodeTtlMs` / `relayUrl`）
+- `POST <routePrefix>/web/devices/revoke`: 撤销指定 `deviceId` 的访问权限
+
+### 手机端独立桥接路由（`listenHost:listenPort`，除 `/pair` 与本机 `/health` 外均需 Bearer Token）
+- `GET /health`（仅 loopback）、`POST /pair`、`GET /instance`、`POST /pairing-code/rotate`、`POST /devices/revoke`
+- `GET /sessions`、`POST /session/new`、`GET /commands`、`POST /session/send`、`GET /session/follow`（SSE）、`GET /session/messages`、`POST /session/stop`
+- `GET /workspaces`、`POST /workspaces`、`PATCH /workspaces`、`DELETE /workspaces`、`GET /models`、`GET /files`、`GET /file`、`GET /git/status`、`GET /git/diff`
+- `GET /interactions`、`POST /interactions/respond`、`POST /question/answer`
+- `GET /terminals`、`GET /terminal/env`、`POST /terminal/new`、`POST /terminal/rename`、`POST /terminal/close`、`GET /terminal/follow`（SSE）、`POST /terminal/input`
+
+---
+
+## 5. 本地测试
+
+```bash
 npm test
 npm run test:host
 DSH_022_STAGE=/path/to/dsh-0.2.2-stage DSH_030_STAGE=/path/to/dsh-0.3.0-stage npm run test:contracts
 ```
-
-Host integration tests need the two DSH stages' `@deepseek-ai` package directory temporarily resolvable from `host-plugin/node_modules`. The test setup must remove its temporary symlink afterward.

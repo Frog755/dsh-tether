@@ -26,11 +26,14 @@ import {
   routeFor,
   safeTerminalId,
   sendJson,
+  sendText,
   sessionAddress,
   singleTextOf,
   tokenHash,
   writeSseEvent,
 } from './core.js'
+import { renderQrSvg } from './qrcode-svg.js'
+import { renderTetherWebUiHtml } from './web-ui.js'
 
 const RECORD_KEY_SCOPE = ['dsh', 'native', 'bridge'].join('-')
 const RECORD_KEY_ID = 'pairing'
@@ -518,11 +521,35 @@ export async function apply(ctx, rawConfig) {
     pairingQueue = task.catch(() => {})
     return task
   }
+  const storedUiPrefs = stored?.payload?.uiPrefs && typeof stored.payload.uiPrefs === 'object'
+    ? stored.payload.uiPrefs
+    : {}
+  let uiPrefs = {
+    displayName: typeof storedUiPrefs.displayName === 'string' ? storedUiPrefs.displayName.trim().slice(0, 64) : '',
+    pairingCodeTtlMs: Number.isInteger(storedUiPrefs.pairingCodeTtlMs)
+      && storedUiPrefs.pairingCodeTtlMs >= 30_000 && storedUiPrefs.pairingCodeTtlMs <= 600_000
+      ? storedUiPrefs.pairingCodeTtlMs
+      : undefined,
+    relayUrl: typeof storedUiPrefs.relayUrl === 'string'
+      && /^https:\/\/[a-zA-Z0-9.-]+(?::\d+)?$/.test(storedUiPrefs.relayUrl.trim().replace(/\/+$/, ''))
+      ? storedUiPrefs.relayUrl.trim().replace(/\/+$/, '')
+      : '',
+  }
+  const effectivePairingCodeTtlMs = () => uiPrefs.pairingCodeTtlMs ?? rawConfig.pairingCodeTtlMs
+  const serializeUiPrefs = () => {
+    const out = {}
+    if (uiPrefs.displayName) out.displayName = uiPrefs.displayName
+    if (uiPrefs.pairingCodeTtlMs !== undefined) out.pairingCodeTtlMs = uiPrefs.pairingCodeTtlMs
+    if (uiPrefs.relayUrl) out.relayUrl = uiPrefs.relayUrl
+    return Object.keys(out).length > 0 ? out : undefined
+  }
   let persistedRecord = stored
   const currentRecord = () => {
     const record = registry.toRecord()
     record.payload.activePairingCodeHash = pairingCode ? registry.codeHash(pairingCode) : ''
     record.payload.activePairingCodeExpiresAt = pairingCodeExpiresAt
+    const prefs = serializeUiPrefs()
+    if (prefs) record.payload.uiPrefs = prefs
     return record
   }
   const persist = (signal) => {
@@ -541,7 +568,7 @@ export async function apply(ctx, rawConfig) {
     registry.markPairingCodeUsed(pairingCode)
     do { pairingCode = newPairingCode() } while (registry.hasUsedPairingCode(pairingCode))
     registry.setPairingCode(pairingCode)
-    pairingCodeExpiresAt = Date.now() + rawConfig.pairingCodeTtlMs
+    pairingCodeExpiresAt = Date.now() + effectivePairingCodeTtlMs()
     rotateCode = false
   }
   const snapshotState = () => ({
@@ -549,12 +576,14 @@ export async function apply(ctx, rawConfig) {
     pairingCode,
     pairingCodeExpiresAt,
     rotateCode,
+    uiPrefs: { ...uiPrefs },
   })
   const restoreState = snapshot => {
     registry.restore(snapshot.record, snapshot.pairingCode)
     pairingCode = snapshot.pairingCode
     pairingCodeExpiresAt = snapshot.pairingCodeExpiresAt
     rotateCode = snapshot.rotateCode
+    if (snapshot.uiPrefs) uiPrefs = { ...snapshot.uiPrefs }
   }
   expireCode()
   await persist()
@@ -579,6 +608,8 @@ export async function apply(ctx, rawConfig) {
     return undefined
   }
   const readRelayUrl = async () => {
+    const override = String(uiPrefs.relayUrl || '').trim().replace(/\/+$/, '')
+    if (/^https:\/\/[a-zA-Z0-9.-]+(?::\d+)?$/.test(override)) return override
     const direct = String(rawConfig.relayUrl || '').trim().replace(/\/+$/, '')
     if (/^https:\/\/[a-zA-Z0-9.-]+(?::\d+)?$/.test(direct)) return direct
     return readHttpsUrlFile(rawConfig.relayUrlFile)
@@ -600,6 +631,175 @@ export async function apply(ctx, rawConfig) {
     return out
   }
   const routeDisposers = []
+  const buildPairPayload = async () => {
+    const url = hostUrl()
+    const liveRoutes = await currentRoutes()
+    const baseUri = buildPairUri({ hostUrl: url, pairingCode, instanceId: registry.instanceId, certificatePin })
+    const extraParams = []
+    if (liveRoutes.lan) extraParams.push(`lan=${encodeURIComponent(liveRoutes.lan)}`)
+    if (liveRoutes.easytier) extraParams.push(`et=${encodeURIComponent(liveRoutes.easytier)}`)
+    if (liveRoutes.relay) extraParams.push(`relay=${encodeURIComponent(liveRoutes.relay)}`)
+    if (liveRoutes.tunnel) extraParams.push(`cf=${encodeURIComponent(liveRoutes.tunnel)}`)
+    const pairUri = extraParams.length > 0 ? `${baseUri}&${extraParams.join('&')}` : baseUri
+    return {
+      instanceId: registry.instanceId,
+      pairingCode,
+      expiresAt: pairingCodeExpiresAt,
+      certificatePin,
+      hostUrl: url,
+      routes: liveRoutes,
+      pairUri,
+    }
+  }
+  const buildWebStatusPayload = async () => {
+    const pair = await buildPairPayload()
+    const addr = listener.address()
+    const port = addr && typeof addr === 'object' ? addr.port : rawConfig.listenPort
+    let qrSvg = ''
+    try {
+      qrSvg = renderQrSvg(pair.pairUri)
+    } catch {
+      qrSvg = ''
+    }
+    return {
+      ok: true,
+      ...pair,
+      qrSvg,
+      tlsEnabled: Boolean(cert && key),
+      listenHost: rawConfig.listenHost,
+      extraListenHosts: boundHosts.filter(h => h !== rawConfig.listenHost),
+      listenPort: port,
+      devices: registry.publicInfo().pairedDevices,
+      basicConfig: {
+        displayName: uiPrefs.displayName || '',
+        pairingCodeTtlMs: effectivePairingCodeTtlMs(),
+        relayUrl: uiPrefs.relayUrl || '',
+      },
+    }
+  }
+  const webUiHtml = renderTetherWebUiHtml({ apiPrefix: prefix })
+  const webUiPageHandler = async (req, res) => {
+    if (req.method !== 'GET') return sendError(res, 405, 'method-not-allowed', 'GET is required')
+    if (!isLoopbackRequest(req)) return sendError(res, 403, 'loopback-required', 'DSH Tether web console is only accessible on the Host machine')
+    return sendText(res, 200, webUiHtml, 'text/html; charset=utf-8')
+  }
+  const webStatusHandler = async (req, res) => {
+    if (req.method !== 'GET') return sendError(res, 405, 'method-not-allowed', 'GET is required')
+    if (!isLoopbackRequest(req)) return sendError(res, 403, 'loopback-required', 'web status can only be read on the Host machine')
+    try {
+      return await serializePairing(async () => {
+        const snapshot = snapshotState()
+        expireCode()
+        if (snapshot.pairingCode !== pairingCode || snapshot.pairingCodeExpiresAt !== pairingCodeExpiresAt) {
+          try {
+            await persist()
+          } catch (error) {
+            restoreState(snapshot)
+            throw error
+          }
+        }
+        return sendJson(res, 200, await buildWebStatusPayload())
+      })
+    } catch (error) {
+      return handleFailure(ctx, res, error)
+    }
+  }
+  const webRotateHandler = async (req, res) => {
+    if (req.method !== 'POST') return sendError(res, 405, 'method-not-allowed', 'POST is required')
+    if (!isLoopbackRequest(req)) return sendError(res, 403, 'loopback-required', 'pairing code can only be rotated on the Host machine')
+    try {
+      return await serializePairing(async () => {
+        const snapshot = snapshotState()
+        registry.markPairingCodeUsed(pairingCode)
+        do { pairingCode = newPairingCode() } while (registry.hasUsedPairingCode(pairingCode))
+        registry.setPairingCode(pairingCode)
+        pairingCodeExpiresAt = Date.now() + effectivePairingCodeTtlMs()
+        rotateCode = false
+        try {
+          await persist()
+        } catch (error) {
+          restoreState(snapshot)
+          throw error
+        }
+        return sendJson(res, 200, await buildWebStatusPayload())
+      })
+    } catch (error) {
+      return handleFailure(ctx, res, error)
+    }
+  }
+  const webRevokeDeviceHandler = async (req, res) => {
+    if (req.method !== 'POST') return sendError(res, 405, 'method-not-allowed', 'POST is required')
+    if (!isLoopbackRequest(req)) return sendError(res, 403, 'loopback-required', 'devices can only be managed on the Host machine')
+    try {
+      const body = await readJsonBody(req, MAX_BODY_BYTES)
+      const targetId = typeof body.deviceId === 'string' ? body.deviceId.trim() : ''
+      if (!targetId) return sendError(res, 400, 'bad-request', 'deviceId is required')
+      const revoked = await serializePairing(async () => {
+        const snapshot = snapshotState()
+        if (!registry.revoke(targetId)) return false
+        try {
+          await persist()
+          return true
+        } catch (error) {
+          restoreState(snapshot)
+          throw error
+        }
+      })
+      if (!revoked) return sendError(res, 404, 'device-not-found', 'device was not found')
+      for (const [controller, deviceId] of activeRequests) {
+        if (deviceId === targetId) controller.abort()
+      }
+      for (const [attachmentId, attachment] of terminalAttachments) {
+        if (attachment.deviceId === targetId) {
+          attachment.queue.close()
+          terminalAttachments.delete(attachmentId)
+        }
+      }
+      return sendJson(res, 200, await buildWebStatusPayload())
+    } catch (error) {
+      return handleFailure(ctx, res, error)
+    }
+  }
+  const webConfigHandler = async (req, res) => {
+    if (req.method !== 'POST') return sendError(res, 405, 'method-not-allowed', 'POST is required')
+    if (!isLoopbackRequest(req)) return sendError(res, 403, 'loopback-required', 'basic configuration can only be updated on the Host machine')
+    try {
+      const body = await readJsonBody(req, MAX_BODY_BYTES)
+      const nextPrefs = { ...uiPrefs }
+      if (body.displayName !== undefined) {
+        if (typeof body.displayName !== 'string') return sendError(res, 400, 'bad-request', 'displayName must be a string')
+        nextPrefs.displayName = body.displayName.trim().slice(0, 64)
+      }
+      if (body.pairingCodeTtlMs !== undefined) {
+        const ttl = Number(body.pairingCodeTtlMs)
+        if (!Number.isInteger(ttl) || ttl < 30_000 || ttl > 600_000) {
+          return sendError(res, 400, 'bad-request', 'pairingCodeTtlMs must be an integer between 30000 and 600000')
+        }
+        nextPrefs.pairingCodeTtlMs = ttl
+      }
+      if (body.relayUrl !== undefined) {
+        if (typeof body.relayUrl !== 'string') return sendError(res, 400, 'bad-request', 'relayUrl must be a string')
+        const normalized = body.relayUrl.trim().replace(/\/+$/, '')
+        if (normalized && !/^https:\/\/[a-zA-Z0-9.-]+(?::\d+)?$/.test(normalized)) {
+          return sendError(res, 400, 'bad-request', 'relayUrl must be an HTTPS origin such as https://bridge.example.com')
+        }
+        nextPrefs.relayUrl = normalized
+      }
+      return await serializePairing(async () => {
+        const snapshot = snapshotState()
+        uiPrefs = nextPrefs
+        try {
+          await persist()
+        } catch (error) {
+          restoreState(snapshot)
+          throw error
+        }
+        return sendJson(res, 200, await buildWebStatusPayload())
+      })
+    } catch (error) {
+      return handleFailure(ctx, res, error)
+    }
+  }
   const pairingCodeHandler = async (req, res) => {
     if (req.method !== 'GET') return sendError(res, 405, 'method-not-allowed', 'GET is required')
     if (!isLoopbackRequest(req)) return sendError(res, 403, 'loopback-required', 'pairing code can only be read on the Host machine')
@@ -615,25 +815,7 @@ export async function apply(ctx, rawConfig) {
             throw error
           }
         }
-        const url = hostUrl()
-        const liveRoutes = await currentRoutes()
-        const baseUri = buildPairUri({ hostUrl: url, pairingCode, instanceId: registry.instanceId, certificatePin })
-        const extraParams = []
-        if (liveRoutes.lan) extraParams.push(`lan=${encodeURIComponent(liveRoutes.lan)}`)
-        if (liveRoutes.easytier) extraParams.push(`et=${encodeURIComponent(liveRoutes.easytier)}`)
-        if (liveRoutes.relay) extraParams.push(`relay=${encodeURIComponent(liveRoutes.relay)}`)
-        if (liveRoutes.tunnel) extraParams.push(`cf=${encodeURIComponent(liveRoutes.tunnel)}`)
-        const pairUri = extraParams.length > 0 ? `${baseUri}&${extraParams.join('&')}` : baseUri
-        return sendJson(res, 200, {
-          ok: true,
-          instanceId: registry.instanceId,
-          pairingCode,
-          expiresAt: pairingCodeExpiresAt,
-          certificatePin,
-          hostUrl: url,
-          routes: liveRoutes,
-          pairUri,
-        })
+        return sendJson(res, 200, { ok: true, ...(await buildPairPayload()) })
       })
     } catch (error) {
       return handleFailure(ctx, res, error)
@@ -2255,6 +2437,42 @@ export async function apply(ctx, rawConfig) {
       path: route('pairing-code'),
       auth: 'anonymous',
       handler: pairingCodeHandler,
+    }))
+    routeDisposers.push(webServer.register({
+      kind: 'exact',
+      path: '/tether',
+      auth: 'anonymous',
+      handler: webUiPageHandler,
+    }))
+    routeDisposers.push(webServer.register({
+      kind: 'exact',
+      path: route('ui'),
+      auth: 'anonymous',
+      handler: webUiPageHandler,
+    }))
+    routeDisposers.push(webServer.register({
+      kind: 'exact',
+      path: route('web/status'),
+      auth: 'anonymous',
+      handler: webStatusHandler,
+    }))
+    routeDisposers.push(webServer.register({
+      kind: 'exact',
+      path: route('web/pairing-code/rotate'),
+      auth: 'anonymous',
+      handler: webRotateHandler,
+    }))
+    routeDisposers.push(webServer.register({
+      kind: 'exact',
+      path: route('web/devices/revoke'),
+      auth: 'anonymous',
+      handler: webRevokeDeviceHandler,
+    }))
+    routeDisposers.push(webServer.register({
+      kind: 'exact',
+      path: route('web/config'),
+      auth: 'anonymous',
+      handler: webConfigHandler,
     }))
     await new Promise((resolve, reject) => {
       const onError = error => { listener.off('listening', onListening); reject(error) }
