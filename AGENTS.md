@@ -21,6 +21,7 @@
   ./gradlew assembleRelease
   adb -s "$TARGET" install -r app/build/outputs/apk/release/app-release.apk
   ```
+- **打包后默认自动装机（无线调试优先）**：每次改完问题并编译好新 APK 后，**不要等待用户再次提醒**，默认立即自动查找无线调试设备（先检查 `adb devices -l` 中 `model:2407FRK8EC|device:rothko`；若未在线则尝试 `adb mdns services` 发现 `_adb-tls-connect._tcp` 并 `adb connect`）。只要检测到真机，直接执行 `adb -s "$TARGET" install -r` 覆盖安装（保留配对数据）并拉起 Tether；若确实未检测到真机在线再告知用户。（注意：破坏性压测/Monkey 仍仅限模拟器，不触碰真机。）
 - **ABI 防护**：`arm64-v8a` 单架构包禁止装入 `x86_64` 模拟器（会崩溃）。安装后优先用 `install -r` 覆盖安装以保留配对数据。
 
 ## 3. 宿主兼容与网络协议

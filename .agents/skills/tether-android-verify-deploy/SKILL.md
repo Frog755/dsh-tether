@@ -82,10 +82,15 @@ APK=app/build/outputs/apk/release/app-release.apk
      `adb -s emulator-5554 shell dumpsys gfxinfo com.frog755.dshnative`
    - Screenshots: capture via `adb -s emulator-5554 exec-out screencap -p > <scratch>/shot.png` and delegate multi-screenshot inspection to a read-only `research` subagent (text-only report).
 
-## 5. Install to Physical Phone (No QQ)
-Always pass `-s "$TARGET"` (do **not** send APKs via QQ unless explicitly requested):
+## 5. Auto-Install to Physical Phone via Wireless ADB (Default After Build, No QQ)
+After fixing issues and building a new APK, **automatically** check for the user's wireless-ADB phone and install without waiting for a follow-up prompt (do **not** send APKs via QQ unless explicitly requested):
 ```bash
 TARGET="$(adb devices -l | awk '/model:2407FRK8EC|device:rothko/{print $1; exit}')"
+if [ -z "$TARGET" ]; then
+  ADDR="$(adb mdns services 2>/dev/null | awk '/_adb-tls-connect\._tcp/{print $NF; exit}')"
+  [ -n "$ADDR" ] && adb connect "$ADDR" >/dev/null 2>&1 || true
+  TARGET="$(adb devices -l | awk '/model:2407FRK8EC|device:rothko/{print $1; exit}')"
+fi
 if [ -n "$TARGET" ]; then
   adb -s "$TARGET" install -r "$APK"
   adb -s "$TARGET" shell monkey -p com.frog755.dshnative -c android.intent.category.LAUNCHER 1
