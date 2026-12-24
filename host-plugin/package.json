@@ -1,9 +1,22 @@
 {
   "name": "dsh-native-bridge",
   "version": "0.1.0",
-  "private": true,
-  "description": "DSH Tether — Host bridge plugin for the Tether mobile client.",
+  "description": "DSH Tether — Host bridge plugin and Web pairing console for the Tether mobile client.",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Frog755/dsh-tether.git",
+    "directory": "host-plugin"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "cordis-plugin",
+    "mobile",
+    "remote",
+    "tether"
+  ],
   "type": "module",
   "main": "index.js",
   "exports": {

@@ -30,8 +30,8 @@
 克隆仓库到本机（或单独拷贝 `host-plugin/` 目录）：
 
 ```bash
-git clone https://github.com/Frog755/tether.git
-cd tether
+git clone https://github.com/Frog755/dsh-tether.git
+cd dsh-tether
 ```
 
 #### 方式 A：快速初始化（推荐）
@@ -83,7 +83,7 @@ Web 控制台专为日常简单操作设计（仅限本机 loopback 访问）：
 ## 二、手机端 App（Tether）下载、安装与使用
 
 ### 1. 下载与安装
-1. 前往本仓库的 **[GitHub Releases](https://github.com/Frog755/tether/releases/latest)** 页面。
+1. 前往本仓库的 **[GitHub Releases](https://github.com/Frog755/dsh-tether/releases/latest)** 页面。
 2. 下载最新的 Android 安装包 `tether-v*-android.apk`（通用架构包，支持 `arm64-v8a` 真机与 `x86_64` 模拟器）。
 3. 在手机上安装 APK（首次安装需允许「安装未知来源应用」；后续版本直接覆盖安装即可，**不会丢失已配对设备与本地配置**）。
 
