@@ -540,10 +540,7 @@ export function deriveTurnActivity(
   if (opts.sending) {
     return { active: true, phase: 'sending', label: '正在发送…' };
   }
-  // Once assistant text is actively streaming on screen, the streaming cursor takes over.
-  if (state.streamingText) {
-    return { active: false, phase: 'thinking', label: '' };
-  }
+  // Always surface active tool calls even if the same turn already streamed preceding text.
   if (state.streamingToolName) {
     return {
       active: true,
@@ -551,6 +548,10 @@ export function deriveTurnActivity(
       label: `正在调用 ${state.streamingToolName}…`,
       toolName: state.streamingToolName,
     };
+  }
+  // Once assistant text is actively streaming on screen (with no active tool call), the cursor takes over.
+  if (state.streamingText) {
+    return { active: false, phase: 'thinking', label: '' };
   }
   if (state.streamingThinking || state.streamingActive) {
     return { active: true, phase: 'thinking', label: '思考中' };

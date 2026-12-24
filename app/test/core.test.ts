@@ -434,6 +434,23 @@ test('deriveTurnActivity reflects sending, thinking, streaming tool calls, and c
   });
   assert.equal(deriveTurnActivity(state).active, false);
 
+  // If a tool call starts after preceding text in the same turn, the tool pill must still appear.
+  ingestFollowFrame(state, {
+    type: 'assistant-stream',
+    frame: { type: 'chunk', chunk: { type: 'tool-call-start', name: 'grep_search' } },
+  });
+  const midTurnTool = deriveTurnActivity(state);
+  assert.equal(midTurnTool.active, true);
+  assert.equal(midTurnTool.phase, 'tool');
+  assert.ok(midTurnTool.label.includes('grep_search'));
+
+  // Subsequent text delta clears the active tool pill and returns to the streaming cursor.
+  ingestFollowFrame(state, {
+    type: 'assistant-stream',
+    frame: { type: 'chunk', chunk: { type: 'text-delta', text: '补充说明' } },
+  });
+  assert.equal(deriveTurnActivity(state).active, false);
+
   ingestFollowFrame(state, {
     type: 'event',
     event: { type: 'assistant/message', seq: 4, data: { text: '结果如下' } },
