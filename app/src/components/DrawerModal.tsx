@@ -1,10 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Animated,
   BackHandler,
   Dimensions,
-  PanResponder,
   ScrollView,
   StyleSheet,
   Text,
@@ -12,6 +10,12 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import Animated, {
+  Extrapolation,
+  interpolate,
+  useAnimatedStyle,
+  type SharedValue,
+} from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import type { DshBridgeClient } from '../core/client.ts';
 import { formatRelativeTime, getSessionTitle, pathBasename } from '../core/sync.ts';
@@ -36,7 +40,7 @@ export interface DrawerCacheData {
 
 interface Props {
   open: boolean;
-  progress: Animated.Value;
+  progress: SharedValue<number>;
   theme: AppTheme;
   activeProfile: HostProfile;
   profiles?: HostProfile[];
@@ -53,7 +57,6 @@ interface Props {
   onToggleTheme: () => void;
   onOpenSettings: () => void;
   onClose: () => void;
-  onAnimateTo: (target: 0 | 1, velocity?: number) => void;
 }
 
 type DrawerTab = 'workspaces' | 'archived';
@@ -77,7 +80,6 @@ export const DrawerModal = React.memo(function DrawerModal({
   onToggleTheme,
   onOpenSettings,
   onClose,
-  onAnimateTo,
 }: Props) {
   const insets = useSafeAreaInsets();
   const [tab, setTab] = useState<DrawerTab>('workspaces');
@@ -101,7 +103,6 @@ export const DrawerModal = React.memo(function DrawerModal({
   const [menuWorkspace, setMenuWorkspace] = useState<WorkspaceView | null>(null);
   const [renameWsTarget, setRenameWsTarget] = useState<WorkspaceView | null>(null);
   const scrollRef = useRef<ScrollView>(null);
-  const closeStartDxRef = useRef(0);
 
   // Android hardware back button closes drawer smoothly
   useEffect(() => {
@@ -112,41 +113,6 @@ export const DrawerModal = React.memo(function DrawerModal({
     });
     return () => sub.remove();
   }, [open, onClose]);
-
-  // Smooth drag-left-to-close gesture anywhere on the drawer or backdrop
-  const panResponder = useMemo(
-    () =>
-      PanResponder.create({
-        onMoveShouldSetPanResponder: (_evt, g) =>
-          open &&
-          g.numberActiveTouches === 1 &&
-          g.dx < -12 &&
-          Math.abs(g.dx) > Math.abs(g.dy) * 1.25,
-        onPanResponderTerminationRequest: () => false,
-        onPanResponderGrant: (_evt, g) => {
-          closeStartDxRef.current = Math.max(g.dx, -14);
-        },
-        onPanResponderMove: (_evt, g) => {
-          const pulled = g.dx - closeStartDxRef.current * 0.5;
-          const next = Math.max(0, Math.min(1, 1 + pulled / DRAWER_WIDTH));
-          progress.setValue(next);
-        },
-        onPanResponderRelease: (_evt, g) => {
-          const pulled = Math.max(0, -(g.dx - closeStartDxRef.current * 0.5));
-          if (g.vx > 0.35) {
-            onAnimateTo(1, g.vx);
-          } else if ((g.vx < -0.28 && pulled > 18) || pulled > DRAWER_WIDTH * 0.25) {
-            onAnimateTo(0, g.vx);
-          } else {
-            onAnimateTo(1, g.vx);
-          }
-        },
-        onPanResponderTerminate: () => {
-          onAnimateTo(1);
-        },
-      }),
-    [onAnimateTo, open, progress],
-  );
 
   const archivedSet = useMemo(() => new Set(cache.archivedIds), [cache.archivedIds]);
   const pinnedOrder = useMemo(() => new Map(cache.pinnedIds.map((id, i) => [id, i])), [cache.pinnedIds]);
@@ -443,23 +409,28 @@ export const DrawerModal = React.memo(function DrawerModal({
     );
   };
 
-  const panelTranslateX = progress.interpolate({
-    inputRange: [0, 1],
-    outputRange: [-DRAWER_WIDTH, 0],
-    extrapolate: 'clamp',
-  });
+  const panelAnimStyle = useAnimatedStyle(() => ({
+    transform: [
+      {
+        translateX: interpolate(
+          progress.value,
+          [0, 1],
+          [-DRAWER_WIDTH, 0],
+          Extrapolation.CLAMP,
+        ),
+      },
+    ],
+  }));
 
-  const backdropOpacity = progress.interpolate({
-    inputRange: [0, 1],
-    outputRange: [0, 0.45],
-    extrapolate: 'clamp',
-  });
+  const backdropAnimStyle = useAnimatedStyle(() => ({
+    opacity: interpolate(progress.value, [0, 1], [0, 0.45], Extrapolation.CLAMP),
+  }));
 
   return (
-    <View style={styles.overlayRoot} pointerEvents={open ? 'auto' : 'none'} {...panResponder.panHandlers}>
-      {/* Smooth native-driver backdrop */}
+    <View style={styles.overlayRoot} pointerEvents={open ? 'auto' : 'none'}>
+      {/* Smooth UI-thread backdrop */}
       <Animated.View
-        style={[styles.backdrop, { opacity: backdropOpacity }]}
+        style={[styles.backdrop, backdropAnimStyle]}
         pointerEvents={open ? 'auto' : 'none'}
       >
         <TouchableOpacity style={StyleSheet.absoluteFill} activeOpacity={1} onPress={onClose} />
@@ -474,8 +445,8 @@ export const DrawerModal = React.memo(function DrawerModal({
             backgroundColor: theme.surface,
             borderRightColor: theme.divider,
             paddingTop: insets.top + 6,
-            transform: [{ translateX: panelTranslateX }],
           },
+          panelAnimStyle,
         ]}
       >
         {/* 1. 关注会话 (Attention) */}

@@ -5,6 +5,7 @@ import {
   backfillFromCut,
   buildDisplayMessages,
   createSessionSyncState,
+  deriveTurnActivity,
   filterSlashCommands,
   ingestFollowFrame,
 } from '../src/core/sync.ts';
@@ -397,4 +398,45 @@ test('buildDisplayMessages collapses consecutive thinking, tool calls, and resul
   assert.ok(display[1].text.includes('调用 1 次工具'));
   assert.equal(display[2].role, 'assistant');
   assert.equal(display[2].text, '已经查完，一切正常。');
+});
+
+test('deriveTurnActivity reflects sending, thinking, streaming tool calls, and completion cleanly', () => {
+  const state = createSessionSyncState('dsh-9292', 's-act');
+  assert.equal(deriveTurnActivity(state).active, false);
+  assert.equal(deriveTurnActivity(state, { sending: true }).phase, 'sending');
+
+  ingestFollowFrame(state, {
+    type: 'event',
+    event: { type: 'user/message', seq: 1, data: { source: { kind: 'user' }, text: 'hi' } },
+  });
+  const afterUser = deriveTurnActivity(state);
+  assert.equal(afterUser.active, true);
+  assert.equal(afterUser.phase, 'thinking');
+
+  ingestFollowFrame(state, {
+    type: 'event',
+    event: { type: 'tool/call', seq: 2, data: { callId: 'c9', name: 'read_file' } },
+  });
+  const inTool = deriveTurnActivity(state);
+  assert.equal(inTool.active, true);
+  assert.equal(inTool.phase, 'tool');
+  assert.ok(inTool.label.includes('read_file'));
+
+  ingestFollowFrame(state, {
+    type: 'event',
+    event: { type: 'tool/result', seq: 3, data: { callId: 'c9', name: 'read_file', text: 'done' } },
+  });
+  assert.equal(deriveTurnActivity(state).phase, 'thinking');
+
+  ingestFollowFrame(state, {
+    type: 'assistant-stream',
+    frame: { type: 'chunk', chunk: { type: 'text-delta', text: '结果如下' } },
+  });
+  assert.equal(deriveTurnActivity(state).active, false);
+
+  ingestFollowFrame(state, {
+    type: 'event',
+    event: { type: 'assistant/message', seq: 4, data: { text: '结果如下' } },
+  });
+  assert.equal(deriveTurnActivity(state).active, false);
 });

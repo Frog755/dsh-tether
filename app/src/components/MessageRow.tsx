@@ -82,11 +82,15 @@ export const MessageRow = React.memo(function MessageRow({
           ]}
           onPress={() => onToggleTool(item.id)}
         >
-          <DshIcon
-            name={item.streaming ? 'Clock' : item.isError ? 'CloseBold' : 'CheckCircle'}
-            size={13}
-            color={item.isError ? theme.danger : item.streaming ? theme.accent : theme.textMuted}
-          />
+          {item.streaming ? (
+            <View style={{ width: 7, height: 7, borderRadius: 3.5, backgroundColor: theme.accent }} />
+          ) : (
+            <DshIcon
+              name={item.isError ? 'CloseBold' : 'CheckCircle'}
+              size={13}
+              color={item.isError ? theme.danger : theme.textMuted}
+            />
+          )}
           <Text style={{ color: accent, fontSize: 12, fontWeight: '500', flexShrink: 1 }} numberOfLines={1}>
             {item.text}
           </Text>

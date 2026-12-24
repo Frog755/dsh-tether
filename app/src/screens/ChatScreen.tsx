@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Animated,
   AppState,
   BackHandler,
   Dimensions,
@@ -10,7 +9,6 @@ import {
   Image,
   InteractionManager,
   KeyboardAvoidingView,
-  PanResponder,
   Platform,
   Pressable,
   ScrollView,
@@ -20,6 +18,18 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
+import Animated, {
+  Easing as ReEasing,
+  Extrapolation,
+  cancelAnimation,
+  interpolate,
+  runOnJS,
+  useAnimatedStyle,
+  useSharedValue,
+  withSpring,
+  withTiming,
+} from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Clipboard from 'expo-clipboard';
 import * as ImagePicker from 'expo-image-picker';
@@ -30,12 +40,14 @@ import {
   backfillFromCut,
   buildDisplayMessages,
   createSessionSyncState,
+  deriveTurnActivity,
   filterSlashCommands,
   getSessionPreset,
   getSessionTitle,
   ingestFollowFrame,
   pathBasename,
   prependOlderPage,
+  type TurnActivityState,
 } from '../core/sync.ts';
 import { NotificationDeduplicator } from '../core/notifications.ts';
 import { FONT_SCALE_PX } from '../core/storage.ts';
@@ -58,6 +70,7 @@ import type { AppTheme } from '../theme.ts';
 import { generateUuid, loadDrafts, saveDraft } from '../services/secureStore.ts';
 import { presentLocalNotification } from '../services/notifications.ts';
 import { MessageRow } from '../components/MessageRow.tsx';
+import { ChatActivityRow, ChatSkeleton } from '../components/ChatActivityRow.tsx';
 import { CommandPanel } from '../components/CommandPanel.tsx';
 import { ModelPickerModal, formatEffortLabel, getEffortColor } from '../components/ModelPickerModal.tsx';
 import { ActionSheetModal, TextPromptModal, type SheetAction } from '../components/ActionSheet.tsx';
@@ -134,6 +147,17 @@ export function ChatScreen({
   const [messages, setMessages] = useState<ChatDisplayMessage[]>(
     () => SESSION_MESSAGES_CACHE.get(initialDraftKey) ?? [],
   );
+  const [historyLoading, setHistoryLoading] = useState<boolean>(
+    () => !initialSession.isDraft && (SESSION_MESSAGES_CACHE.get(initialDraftKey)?.length ?? 0) === 0,
+  );
+  const [turnActivity, setTurnActivity] = useState<TurnActivityState>({
+    active: false,
+    phase: 'thinking',
+    label: '',
+  });
+  const [turnStartedAt, setTurnStartedAt] = useState<number>(Date.now());
+  const turnActiveRef = useRef(false);
+  const sendingRef = useRef(false);
   const [hasMoreHistory, setHasMoreHistory] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [commands, setCommands] = useState<CommandEntry[]>([]);
@@ -166,15 +190,28 @@ export function ChatScreen({
   const menuOpenRef = useRef(false);
   const cmdOpenRef = useRef(false);
 
-  const onModelVisibilityChange = useCallback((open: boolean) => {
-    modelOpenRef.current = open;
-  }, []);
-  const onMenuVisibilityChange = useCallback((open: boolean) => {
-    menuOpenRef.current = open;
-  }, []);
-  const onCmdVisibilityChange = useCallback((open: boolean) => {
-    cmdOpenRef.current = open;
-  }, []);
+  const modalOpenSV = useSharedValue(0);
+  const onModelVisibilityChange = useCallback(
+    (open: boolean) => {
+      modelOpenRef.current = open;
+      modalOpenSV.value = open || menuOpenRef.current || cmdOpenRef.current ? 1 : 0;
+    },
+    [modalOpenSV],
+  );
+  const onMenuVisibilityChange = useCallback(
+    (open: boolean) => {
+      menuOpenRef.current = open;
+      modalOpenSV.value = open || modelOpenRef.current || cmdOpenRef.current ? 1 : 0;
+    },
+    [modalOpenSV],
+  );
+  const onCmdVisibilityChange = useCallback(
+    (open: boolean) => {
+      cmdOpenRef.current = open;
+      modalOpenSV.value = open || modelOpenRef.current || menuOpenRef.current ? 1 : 0;
+    },
+    [modalOpenSV],
+  );
 
   const openModelPicker = useCallback(() => {
     menuRef.current?.close();
@@ -193,8 +230,11 @@ export function ChatScreen({
   }, []);
   const [showRename, setShowRename] = useState(false);
   const [showDrawer, setShowDrawer] = useState(false);
-  const drawerProgress = useRef(new Animated.Value(0)).current;
-  const dragStartDxRef = useRef(0);
+  const drawerProgress = useSharedValue(0);
+  const startProgressSV = useSharedValue(0);
+  const gestureActiveSV = useSharedValue(0);
+  const screenWidthSV = useSharedValue(Dimensions.get('window').width);
+  const contentOpacity = useSharedValue(1);
   const modelSelectSeqRef = useRef(0);
   const prevSessionMetaRef = useRef({
     id: initialSession.sessionId,
@@ -206,20 +246,32 @@ export function ChatScreen({
         setShowDrawer(true);
         void onRefreshDrawer();
       }
-      Animated.spring(drawerProgress, {
-        toValue: target,
-        tension: 74,
-        friction: 13,
-        ...(velocity !== undefined ? { velocity } : {}),
-        useNativeDriver: true,
-      }).start(({ finished }) => {
-        if (finished && target === 0) setShowDrawer(false);
-      });
+      drawerProgress.value = withSpring(
+        target,
+        {
+          velocity: velocity !== undefined ? velocity : 0,
+          damping: 26,
+          stiffness: 320,
+          mass: 0.82,
+          overshootClamping: true,
+          restDisplacementThreshold: 0.002,
+          restSpeedThreshold: 0.01,
+        },
+        finished => {
+          if (finished && target === 0) {
+            runOnJS(setShowDrawer)(false);
+          }
+        },
+      );
     },
     [drawerProgress, onRefreshDrawer],
   );
   const openDrawer = useCallback(() => animateDrawer(1), [animateDrawer]);
   const closeDrawer = useCallback(() => animateDrawer(0), [animateDrawer]);
+  const onDrawerDragStart = useCallback(() => {
+    setShowDrawer(true);
+    void onRefreshDrawer();
+  }, [onRefreshDrawer]);
 
   const [showSearch, setShowSearch] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -249,52 +301,82 @@ export function ChatScreen({
     return () => sub.remove();
   }, [bubbleMenuText, showDrawer, showRename, showSearch]);
 
-  // Ergonomic swipe-right anywhere in the left 86% of the screen opens the Drawer smoothly.
-  // Accepts natural thumb arcs (~38 deg) without fighting vertical FlatList scrolling or right-edge
-  // Android system Back gestures (left-swipe from far right).
-  const fullSwipeResponder = useMemo(
+  useEffect(() => {
+    modalOpenSV.value =
+      showRename || Boolean(bubbleMenuText) || menuOpenRef.current || modelOpenRef.current || cmdOpenRef.current
+        ? 1
+        : 0;
+  }, [bubbleMenuText, modalOpenSV, showRename]);
+
+  // Unified 120Hz/144Hz UI-thread drawer gesture: scrubs continuously back-and-forth across
+  // closed <-> opening <-> open <-> closing in one finger drag or rapid repeated swipes.
+  const drawerPan = useMemo(
     () =>
-      PanResponder.create({
-        onMoveShouldSetPanResponder: (_evt, g) => {
-          if (
-            showDrawer ||
-            showRename ||
-            Boolean(bubbleMenuText) ||
-            menuOpenRef.current ||
-            modelOpenRef.current ||
-            cmdOpenRef.current ||
-            g.numberActiveTouches !== 1
-          ) {
-            return false;
+      Gesture.Pan()
+        .activeOffsetX([-10, 10])
+        .failOffsetY([-18, 18])
+        .onStart(e => {
+          if (modalOpenSV.value === 1) {
+            gestureActiveSV.value = 0;
+            return;
           }
-          const screenWidth = Dimensions.get('window').width;
-          if (g.x0 > screenWidth * 0.86) return false;
-          return g.dx > 12 && g.dx > Math.abs(g.dy) * 1.25;
-        },
-        onPanResponderTerminationRequest: () => false,
-        onPanResponderGrant: (_evt, g) => {
-          dragStartDxRef.current = Math.min(g.dx, 14);
-          setShowDrawer(true);
-          void onRefreshDrawer();
-        },
-        onPanResponderMove: (_evt, g) => {
-          const pulled = g.dx - dragStartDxRef.current * 0.5;
-          const next = Math.max(0, Math.min(1, pulled / DRAWER_WIDTH));
-          drawerProgress.setValue(next);
-        },
-        onPanResponderRelease: (_evt, g) => {
-          const pulled = Math.max(0, g.dx - dragStartDxRef.current * 0.5);
-          if (g.vx < -0.35) {
-            animateDrawer(0, g.vx);
-          } else if ((g.vx > 0.28 && pulled > 18) || pulled > DRAWER_WIDTH * 0.24) {
-            animateDrawer(1, g.vx);
-          } else {
-            animateDrawer(0, g.vx);
+          const current = drawerProgress.value;
+          const originX = e.x - e.translationX;
+          // When closed, keep the rightmost 12% free for Android system back swipe-left.
+          if (current < 0.02 && (originX > screenWidthSV.value * 0.88 || e.translationX < 0)) {
+            gestureActiveSV.value = 0;
+            return;
           }
-        },
-        onPanResponderTerminate: () => animateDrawer(0),
-      }),
-    [animateDrawer, bubbleMenuText, drawerProgress, onRefreshDrawer, showDrawer, showRename],
+          gestureActiveSV.value = 1;
+          cancelAnimation(drawerProgress);
+          startProgressSV.value = current;
+          if (current < 0.02) {
+            runOnJS(onDrawerDragStart)();
+          }
+        })
+        .onUpdate(e => {
+          if (gestureActiveSV.value !== 1) return;
+          const next = startProgressSV.value + e.translationX / DRAWER_WIDTH;
+          drawerProgress.value = Math.max(0, Math.min(1, next));
+        })
+        .onEnd(e => {
+          if (gestureActiveSV.value !== 1) return;
+          gestureActiveSV.value = 0;
+          const vx = e.velocityX;
+          const target: 0 | 1 = vx > 360 ? 1 : vx < -360 ? 0 : drawerProgress.value > 0.34 ? 1 : 0;
+          drawerProgress.value = withSpring(
+            target,
+            {
+              velocity: vx / DRAWER_WIDTH,
+              damping: 26,
+              stiffness: 320,
+              mass: 0.82,
+              overshootClamping: true,
+              restDisplacementThreshold: 0.002,
+              restSpeedThreshold: 0.01,
+            },
+            finished => {
+              if (finished && target === 0) {
+                runOnJS(setShowDrawer)(false);
+              }
+            },
+          );
+        })
+        .onFinalize(() => {
+          if (gestureActiveSV.value !== 1) return;
+          gestureActiveSV.value = 0;
+          const target: 0 | 1 = drawerProgress.value > 0.4 ? 1 : 0;
+          drawerProgress.value = withSpring(
+            target,
+            { damping: 26, stiffness: 320, mass: 0.82, overshootClamping: true },
+            finished => {
+              if (finished && target === 0) {
+                runOnJS(setShowDrawer)(false);
+              }
+            },
+          );
+        }),
+    [drawerProgress, gestureActiveSV, modalOpenSV, onDrawerDragStart, screenWidthSV, startProgressSV],
   );
   const fontSize = FONT_SCALE_PX[preferences.fontScale] ?? 15;
   const draftKey = `${profile.instanceId}:${session.sessionId}`;
@@ -396,6 +478,23 @@ export function ChatScreen({
     }
     setMessages(merged);
     setHasMoreHistory(syncRef.current.hasMoreHistory);
+    const nextActivity = deriveTurnActivity(syncRef.current, {
+      sending: sendingRef.current,
+      hasPendingOptimistic: pendingOptimisticRef.current.length > 0,
+    });
+    if (nextActivity.active && !turnActiveRef.current) {
+      turnActiveRef.current = true;
+      setTurnStartedAt(Date.now());
+    } else if (!nextActivity.active && turnActiveRef.current) {
+      turnActiveRef.current = false;
+    }
+    setTurnActivity(prev =>
+      prev.active === nextActivity.active &&
+      prev.phase === nextActivity.phase &&
+      prev.label === nextActivity.label
+        ? prev
+        : nextActivity,
+    );
   }, [draftKey, session.isDraft]);
 
   const scheduleFlushUi = useCallback(() => {
@@ -410,11 +509,16 @@ export function ChatScreen({
     syncRef.current = createSessionSyncState(profile.instanceId, session.sessionId);
     if (session.isDraft) {
       pendingOptimisticRef.current = [];
+      turnActiveRef.current = false;
+      setTurnActivity({ active: false, phase: 'thinking', label: '' });
       setMessages([]);
+      setHistoryLoading(false);
       setHasMoreHistory(false);
       setInteractions([]);
       setConnState('live');
       setStatusNote('新对话草稿');
+      contentOpacity.value = 0;
+      contentOpacity.value = withTiming(1, { duration: 220, easing: ReEasing.out(ReEasing.cubic) });
       let cancelled = false;
       void client
         .agentPresets()
@@ -449,10 +553,20 @@ export function ChatScreen({
           timestamp: opt.timestamp,
         })),
       );
+      setHistoryLoading(false);
     } else {
       pendingOptimisticRef.current = [];
       setMessages(cached);
+      setHistoryLoading(cached.length === 0);
+      if (cached.length === 0) {
+        contentOpacity.value = 0.01;
+      } else {
+        contentOpacity.value = 0.4;
+        contentOpacity.value = withTiming(1, { duration: 180, easing: ReEasing.out(ReEasing.cubic) });
+      }
     }
+    turnActiveRef.current = false;
+    setTurnActivity({ active: false, phase: 'thinking', label: '' });
     setHasMoreHistory(false);
     let cancelled = false;
     let attempt = 0;
@@ -461,6 +575,12 @@ export function ChatScreen({
     let pollTimer: ReturnType<typeof setInterval> | null = null;
     let fallbackPollTimer: ReturnType<typeof setInterval> | null = null;
     let fallbackInFlight = false;
+    const loadingSafetyTimer = setTimeout(() => {
+      if (!cancelled) {
+        setHistoryLoading(false);
+        contentOpacity.value = withTiming(1, { duration: 180 });
+      }
+    }, 5_000);
 
     // Fast HTTP history/reply sync: loads old sessions immediately AND acts as a seamless
     // fallback whenever SSE is buffering or reconnecting on cellular/VPN/HTTP2 proxies.
@@ -488,6 +608,10 @@ export function ChatScreen({
         // Keep current messages; SSE or next fallback poll will retry.
       } finally {
         fallbackInFlight = false;
+        if (!cancelled) {
+          setHistoryLoading(false);
+          contentOpacity.value = withTiming(1, { duration: 200, easing: ReEasing.out(ReEasing.cubic) });
+        }
       }
     };
     void syncViaHttp();
@@ -611,6 +735,7 @@ export function ChatScreen({
       interactionHandle.cancel();
       if (pollTimer) clearInterval(pollTimer);
       if (fallbackPollTimer) clearInterval(fallbackPollTimer);
+      clearTimeout(loadingSafetyTimer);
       activeAbort?.abort();
     };
   }, [client, draftKey, flushUi, notificationSettings, profile.instanceId, reconnectTick, scheduleFlushUi, session.isDraft, session.sessionId]);
@@ -884,6 +1009,7 @@ export function ChatScreen({
     const pendingImages = attachments;
     if ((!text && pendingImages.length === 0) || sending) return;
     setSending(true);
+    sendingRef.current = true;
     setError('');
     const optimisticId = `optimistic:${Date.now()}`;
     const previewText = text || `[图片 × ${pendingImages.length}]`;
@@ -891,6 +1017,9 @@ export function ChatScreen({
       const optEntry = { id: optimisticId, text: previewText, timestamp: Date.now() };
       pendingOptimisticRef.current = [...pendingOptimisticRef.current, optEntry];
       setMessages(prev => [...prev, { id: optimisticId, role: 'user', text: previewText, timestamp: optEntry.timestamp }]);
+      turnActiveRef.current = true;
+      setTurnStartedAt(Date.now());
+      setTurnActivity({ active: true, phase: 'sending', label: '正在发送…' });
     }
     setInput('');
     setAttachments([]);
@@ -937,14 +1066,21 @@ export function ChatScreen({
       });
       if (res.kind === 'command') {
         showToast(`命令已执行 (${res.commandId || 'ok'})`);
+        turnActiveRef.current = false;
+        setTurnActivity({ active: false, phase: 'thinking', label: '' });
+      } else {
+        setTurnActivity({ active: true, phase: 'thinking', label: '思考中' });
       }
     } catch (err) {
       pendingOptimisticRef.current = pendingOptimisticRef.current.filter(o => o.id !== optimisticId);
       setMessages(prev => prev.filter(m => m.id !== optimisticId));
+      turnActiveRef.current = false;
+      setTurnActivity({ active: false, phase: 'thinking', label: '' });
       setInput(text);
       setAttachments(pendingImages);
       setError(err instanceof Error ? err.message : '发送失败');
     } finally {
+      sendingRef.current = false;
       setSending(false);
     }
   };
@@ -1084,19 +1220,34 @@ export function ChatScreen({
 
   const preset = getSessionPreset(session);
   const folder = pathBasename(session.cwd);
-  const chatParallaxX = drawerProgress.interpolate({
-    inputRange: [0, 1],
-    outputRange: [0, 42],
-    extrapolate: 'clamp',
-  });
+  const chatParallaxStyle = useAnimatedStyle(() => ({
+    transform: [
+      {
+        translateX: interpolate(
+          drawerProgress.value,
+          [0, 1],
+          [0, Math.round(DRAWER_WIDTH * 0.16)],
+          Extrapolation.CLAMP,
+        ),
+      },
+    ],
+  }));
+  const contentFadeStyle = useAnimatedStyle(() => ({
+    opacity: contentOpacity.value,
+    transform: [{ translateY: interpolate(contentOpacity.value, [0, 1], [6, 0], Extrapolation.CLAMP) }],
+  }));
   const floatingBg = theme.mode === 'dark' ? 'rgba(29,29,31,0.82)' : 'rgba(255,255,255,0.86)';
 
   return (
-    <View style={[styles.container, { backgroundColor: theme.bg }]}>
-      <Animated.View
-        style={[styles.container, { transform: [{ translateX: chatParallaxX }] }]}
-        {...fullSwipeResponder.panHandlers}
+    <GestureDetector gesture={drawerPan}>
+      <View
+        style={[styles.container, { backgroundColor: theme.bg }]}
+        onLayout={e => {
+          const w = e.nativeEvent.layout.width;
+          if (w > 0) screenWidthSV.value = w;
+        }}
       >
+        <Animated.View style={[styles.container, chatParallaxStyle]}>
         <KeyboardAvoidingView
           style={[styles.container, { backgroundColor: theme.bg }]}
           behavior={Platform.OS === 'ios' ? 'padding' : undefined}
@@ -1195,8 +1346,10 @@ export function ChatScreen({
       ) : null}
 
       {/* Message List (Inverted: 0ms instant bottom-anchoring on cold start & session switch) */}
-      {reversedMessages.length === 0 ? (
-        <View style={[styles.emptyWrap, { flex: 1, paddingTop: insets.top + 58 }]}>
+      {!session.isDraft && historyLoading && reversedMessages.length === 0 ? (
+        <ChatSkeleton theme={theme} paddingTop={insets.top + 58} />
+      ) : reversedMessages.length === 0 ? (
+        <Animated.View style={[styles.emptyWrap, { flex: 1, paddingTop: insets.top + 58 }, contentFadeStyle]}>
           <Image
             source={require('../../assets/icon.png')}
             style={styles.brandLogoLg}
@@ -1258,38 +1411,49 @@ export function ChatScreen({
           <Text style={{ color: theme.textMuted, fontSize: 13, textAlign: 'center', marginTop: 12 }}>
             发消息或创建任务，点 + 或输入 / 调用指令与 Skill
           </Text>
-        </View>
+        </Animated.View>
       ) : (
-        <FlatList
-          ref={listRef}
-          inverted
-          data={reversedMessages}
-          keyExtractor={item => item.id}
-          renderItem={renderMessageItem}
-          contentContainerStyle={[styles.listContent, { paddingBottom: insets.top + 58 }]}
-          initialNumToRender={12}
-          maxToRenderPerBatch={8}
-          windowSize={7}
-          updateCellsBatchingPeriod={30}
-          removeClippedSubviews={Platform.OS === 'android'}
-          keyboardDismissMode="on-drag"
-          keyboardShouldPersistTaps="handled"
-          ListFooterComponent={
-            hasMoreHistory ? (
-              <TouchableOpacity
-                style={[styles.loadOlderBtn, { backgroundColor: theme.surface, borderColor: theme.border }]}
-                onPress={() => void handleLoadOlder()}
-                disabled={loadingOlder}
-              >
-                {loadingOlder ? (
-                  <ActivityIndicator size="small" color={theme.accent} />
-                ) : (
-                  <Text style={{ color: theme.accent, fontSize: 12.5, fontWeight: '600' }}>加载更早消息</Text>
-                )}
-              </TouchableOpacity>
-            ) : null
-          }
-        />
+        <Animated.View style={[styles.container, contentFadeStyle]}>
+          <FlatList
+            ref={listRef}
+            inverted
+            data={reversedMessages}
+            keyExtractor={item => item.id}
+            renderItem={renderMessageItem}
+            contentContainerStyle={[styles.listContent, { paddingBottom: insets.top + 58 }]}
+            initialNumToRender={12}
+            maxToRenderPerBatch={8}
+            windowSize={7}
+            updateCellsBatchingPeriod={30}
+            removeClippedSubviews={Platform.OS === 'android'}
+            keyboardDismissMode="on-drag"
+            keyboardShouldPersistTaps="handled"
+            ListHeaderComponent={
+              <ChatActivityRow
+                visible={turnActivity.active}
+                phase={turnActivity.phase}
+                label={turnActivity.label}
+                startedAt={turnStartedAt}
+                theme={theme}
+              />
+            }
+            ListFooterComponent={
+              hasMoreHistory ? (
+                <TouchableOpacity
+                  style={[styles.loadOlderBtn, { backgroundColor: theme.surface, borderColor: theme.border }]}
+                  onPress={() => void handleLoadOlder()}
+                  disabled={loadingOlder}
+                >
+                  {loadingOlder ? (
+                    <ActivityIndicator size="small" color={theme.accent} />
+                  ) : (
+                    <Text style={{ color: theme.accent, fontSize: 12.5, fontWeight: '600' }}>加载更早消息</Text>
+                  )}
+                </TouchableOpacity>
+              ) : null
+            }
+          />
+        </Animated.View>
       )}
 
       {/* Interaction Cards */}
@@ -1651,9 +1815,9 @@ export function ChatScreen({
         onToggleTheme={onToggleTheme}
         onOpenSettings={onOpenSettings}
         onClose={closeDrawer}
-        onAnimateTo={animateDrawer}
       />
-    </View>
+      </View>
+    </GestureDetector>
   );
 }
 

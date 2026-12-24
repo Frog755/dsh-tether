@@ -34,6 +34,10 @@ export interface SessionSyncState {
   streamingText: string;
   /** Latest assistant streaming reasoning delta text. */
   streamingThinking: string;
+  /** True while an assistant-stream turn has started but not yet ended/committed. */
+  streamingActive?: boolean;
+  /** Active tool call name currently being streamed/executed, if known. */
+  streamingToolName?: string;
   /** Detected gaps where durable seq jumped without backfill covering them. */
   gaps: SequenceGap[];
 }
@@ -60,6 +64,8 @@ export function createSessionSyncState(instanceId: string, sessionId: string, co
     liveBuffer: [],
     streamingText: '',
     streamingThinking: '',
+    streamingActive: false,
+    streamingToolName: '',
     gaps: [],
   };
 }
@@ -88,6 +94,8 @@ function insertRecord(state: SessionSyncState, record: SessionEventRecord, isBac
 function clearStreaming(state: SessionSyncState) {
   state.streamingText = '';
   state.streamingThinking = '';
+  state.streamingActive = false;
+  state.streamingToolName = '';
 }
 
 /**
@@ -136,16 +144,24 @@ export function ingestFollowFrame(
       const inner = frame.frame;
       if (inner.type === 'start') {
         clearStreaming(state);
+        state.streamingActive = true;
       } else if (inner.type === 'chunk' && inner.chunk && typeof inner.chunk === 'object') {
         const chunk = inner.chunk;
+        state.streamingActive = true;
         if (chunk.type === 'text-delta' && typeof chunk.text === 'string') {
           state.streamingText += chunk.text;
+          state.streamingToolName = '';
         } else if (chunk.type === 'reasoning-delta' && typeof chunk.text === 'string') {
           state.streamingThinking += chunk.text;
+        } else if ((chunk.type === 'tool-call-start' || chunk.type === 'tool-call') && typeof chunk.name === 'string' && chunk.name.trim()) {
+          state.streamingToolName = chunk.name.trim();
         }
       } else if (inner.type === 'end') {
         if (inner.outcome?.kind === 'abandoned') {
           clearStreaming(state);
+        } else {
+          state.streamingActive = false;
+          state.streamingToolName = '';
         }
       }
       return { needsBackfill: false, throughSeq: state.snapshotCut ?? state.confirmedCursor, afterSeq: state.confirmedCursor, inserted: false };
@@ -504,6 +520,96 @@ export function buildDisplayMessages(state: SessionSyncState): ChatDisplayMessag
     flushTrace(true);
   }
   return messages;
+}
+
+export interface TurnActivityState {
+  active: boolean;
+  phase: 'sending' | 'thinking' | 'tool';
+  label: string;
+  toolName?: string;
+}
+
+/**
+ * Derive the real-time turn indicator shown beneath the latest user message
+ * so users always see immediate feedback (sending / thinking / active tool call).
+ */
+export function deriveTurnActivity(
+  state: SessionSyncState,
+  opts: { sending?: boolean; hasPendingOptimistic?: boolean; sessionRunning?: boolean } = {},
+): TurnActivityState {
+  if (opts.sending) {
+    return { active: true, phase: 'sending', label: '正在发送…' };
+  }
+  // Once assistant text is actively streaming on screen, the streaming cursor takes over.
+  if (state.streamingText) {
+    return { active: false, phase: 'thinking', label: '' };
+  }
+  if (state.streamingToolName) {
+    return {
+      active: true,
+      phase: 'tool',
+      label: `正在调用 ${state.streamingToolName}…`,
+      toolName: state.streamingToolName,
+    };
+  }
+  if (state.streamingThinking || state.streamingActive) {
+    return { active: true, phase: 'thinking', label: '思考中' };
+  }
+
+  // Inspect trailing durable events for an unfinished turn or pending tool call.
+  const openTools = new Map<string, string>();
+  let awaitingModel = Boolean(opts.hasPendingOptimistic);
+  let lastTurnStart = false;
+  for (const rec of state.records) {
+    const ev = rec.event;
+    if (!ev) continue;
+    const data = ev.data;
+    if (ev.type === 'user/message') {
+      const src = data?.source && typeof data.source === 'object' ? (data.source as Record<string, unknown>) : null;
+      if (!src || src.kind === 'user') {
+        openTools.clear();
+        awaitingModel = true;
+        lastTurnStart = true;
+      }
+    } else if (ev.type === 'tool/call') {
+      const callId = typeof data?.callId === 'string' ? data.callId : String(ev.seq);
+      const name = typeof data?.name === 'string' ? data.name : typeof data?.toolName === 'string' ? data.toolName : '工具';
+      openTools.set(callId, name);
+      awaitingModel = true;
+    } else if (ev.type === 'tool/result') {
+      const msgObj = data?.message && typeof data.message === 'object' ? (data.message as Record<string, unknown>) : undefined;
+      const callId = typeof msgObj?.callId === 'string' ? msgObj.callId : typeof data?.callId === 'string' ? data.callId : '';
+      if (callId) openTools.delete(callId);
+      awaitingModel = true;
+    } else if (ev.type === 'assistant/message') {
+      const text = extractText(data);
+      const msgObj = data?.message && typeof data.message === 'object' ? (data.message as Record<string, unknown>) : undefined;
+      const blocks = readBlocks(msgObj?.content ?? data?.content);
+      const hasToolCalls = blocks.some(b => b.type === 'tool-call');
+      if (text && !hasToolCalls && openTools.size === 0) {
+        awaitingModel = false;
+        lastTurnStart = false;
+      }
+    } else if (ev.type === 'turn/end') {
+      openTools.clear();
+      awaitingModel = false;
+      lastTurnStart = false;
+    }
+  }
+
+  if (openTools.size > 0) {
+    const activeTool = [...openTools.values()][openTools.size - 1];
+    return {
+      active: true,
+      phase: 'tool',
+      label: `正在调用 ${activeTool}…`,
+      toolName: activeTool,
+    };
+  }
+  if (awaitingModel || lastTurnStart || opts.sessionRunning) {
+    return { active: true, phase: 'thinking', label: '思考中' };
+  }
+  return { active: false, phase: 'thinking', label: '' };
 }
 
 /** Fuzzy filter slash commands by query (without leading '/'). */
