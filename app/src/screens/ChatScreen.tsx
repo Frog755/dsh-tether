@@ -598,6 +598,8 @@ export function ChatScreen({
     let cancelled = false;
     let attempt = 0;
     let sseLive = false;
+    let httpHealthy = false;
+    const isActivelySynced = () => httpHealthy || sseLive || Date.now() - lastFrameAtRef.current < 10_000;
     let activeAbort: AbortController | null = null;
     let pollTimer: ReturnType<typeof setInterval> | null = null;
     let fallbackPollTimer: ReturnType<typeof setInterval> | null = null;
@@ -617,6 +619,8 @@ export function ChatScreen({
       try {
         const page = await client.messages({ sessionId: session.sessionId, maxMessages: 50 });
         if (cancelled || !Array.isArray(page.records)) return;
+        httpHealthy = true;
+        lastFrameAtRef.current = Date.now();
         let insertedAny = false;
         for (const rec of page.records) {
           const info = ingestFollowFrame(syncRef.current, { type: 'event', event: rec.event });
@@ -626,12 +630,14 @@ export function ChatScreen({
         if (insertedAny) {
           flushUi();
         }
-        // Only mark live if SSE isn't already running; if SSE is down, HTTP sync keeps chat usable.
-        if (!cancelled && page.records.length > 0 && !sseLive) {
-          setError('');
-          setStatusNote('同步中...');
+        // Keep header clean while HTTP fallback sync is healthy (do not falsely show "重连中").
+        if (!cancelled && !sseLive) {
+          setConnState('live');
+          setStatusNote('实时同步');
+          if (page.records.length > 0) setError('');
         }
       } catch {
+        httpHealthy = false;
         // Keep current messages; SSE or next fallback poll will retry.
       } finally {
         fallbackInFlight = false;
@@ -683,8 +689,10 @@ export function ChatScreen({
       const runFollow = async () => {
         while (!cancelled) {
           activeAbort = new AbortController();
-          setConnState(attempt === 0 ? 'connecting' : 'reconnecting');
-          setStatusNote(attempt === 0 ? '连接中...' : `重连中 (#${attempt})`);
+          if (!isActivelySynced()) {
+            setConnState(attempt === 0 ? 'connecting' : 'reconnecting');
+            setStatusNote(attempt === 0 ? '连接中...' : `重连中 (#${attempt})`);
+          }
           try {
             await client.followSession(
               { sessionId: session.sessionId, maxMessages: 50, signal: activeAbort.signal },
@@ -737,18 +745,22 @@ export function ChatScreen({
             if (!cancelled) {
               sseLive = false;
               attempt++;
-              setConnState('reconnecting');
-              setStatusNote('流已断开，重连中...');
+              if (!isActivelySynced()) {
+                setConnState('reconnecting');
+                setStatusNote('流已断开，重连中...');
+              }
               await new Promise(resolve => setTimeout(resolve, Math.min(8_000, 800 * attempt)));
             }
           } catch (err) {
             if (cancelled) break;
             sseLive = false;
             attempt++;
-            setConnState('reconnecting');
-            const msg = err instanceof Error ? err.message : '连接断开';
-            setStatusNote(attempt <= 2 ? '重连中...' : `已断开 · 点此重连`);
-            if (attempt >= 3) setError(msg);
+            if (!isActivelySynced()) {
+              setConnState('reconnecting');
+              const msg = err instanceof Error ? err.message : '连接断开';
+              setStatusNote(attempt <= 2 ? '重连中...' : `已断开 · 点此重连`);
+              if (attempt >= 3) setError(msg);
+            }
             const delayMs = Math.min(15_000, 1000 * 2 ** Math.min(attempt, 4));
             await new Promise(resolve => setTimeout(resolve, delayMs));
           }
@@ -1337,7 +1349,7 @@ export function ChatScreen({
                   ? session.title.trim()
                   : `${folder || '新对话'} · ${profile.label}`}
               </Text>
-              {connState !== 'live' ? (
+              {connState !== 'live' && !turnActivity.active && !messages.some(m => m.streaming) ? (
                 <View style={[styles.connChip, { backgroundColor: theme.surfaceAlt, borderColor: theme.divider }]}>
                   <Text style={{ color: theme.textMuted, fontSize: 10.5, fontWeight: '600' }}>
                     {connState === 'connecting' ? '连接中' : '重连中'}
