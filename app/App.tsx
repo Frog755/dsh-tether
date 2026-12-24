@@ -76,8 +76,6 @@ import { FilesScreen } from './src/screens/FilesScreen.tsx';
 import { BookmarksScreen } from './src/screens/BookmarksScreen.tsx';
 import { DevicesScreen } from './src/screens/DevicesScreen.tsx';
 import { NotesScreen } from './src/screens/NotesScreen.tsx';
-import { StatsScreen } from './src/screens/StatsScreen.tsx';
-import { BrowserScreen } from './src/screens/BrowserScreen.tsx';
 import type { DrawerCacheData } from './src/components/DrawerModal.tsx';
 import type { ProviderModels } from './src/core/types.ts';
 
@@ -90,8 +88,6 @@ type Route =
   | { name: 'bookmarks'; returnSession?: SessionSummary }
   | { name: 'devices' }
   | { name: 'notes' }
-  | { name: 'stats' }
-  | { name: 'browser'; initialUrl?: string }
   | { name: 'settings' };
 
 export default function App() {
@@ -599,12 +595,7 @@ function AppShell() {
         else setRoute({ name: 'sessions' });
         return true;
       }
-      if (
-        route.name === 'devices' ||
-        route.name === 'notes' ||
-        route.name === 'stats' ||
-        route.name === 'browser'
-      ) {
+      if (route.name === 'devices' || route.name === 'notes') {
         setRoute({ name: 'settings' });
         return true;
       }
@@ -1074,14 +1065,6 @@ function AppShell() {
             onChange={handleChangeNotes}
             onBack={() => setRoute({ name: 'settings' })}
           />
-        ) : route.name === 'stats' ? (
-          <StatsScreen theme={theme} client={client} onBack={() => setRoute({ name: 'settings' })} />
-        ) : route.name === 'browser' ? (
-          <BrowserScreen
-            theme={theme}
-            initialUrl={route.initialUrl}
-            onBack={() => setRoute({ name: 'settings' })}
-          />
         ) : route.name === 'bookmarks' ? (
           <BookmarksScreen
             theme={theme}
@@ -1115,8 +1098,6 @@ function AppShell() {
             onOpenBookmarks={() => setRoute({ name: 'bookmarks' })}
             onOpenDevices={() => setRoute({ name: 'devices' })}
             onOpenNotes={() => setRoute({ name: 'notes' })}
-            onOpenStats={() => setRoute({ name: 'stats' })}
-            onOpenBrowser={() => setRoute({ name: 'browser', initialUrl: activeProfile.baseUrl })}
             onAddHost={() => {
               setPendingInvite(null);
               setRoute({ name: 'pairing' });

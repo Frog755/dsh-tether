@@ -34,7 +34,6 @@ import {
   getChannelBudgets,
   shouldRerankChannels,
 } from '../src/core/channelHealth.ts';
-import { computeSessionStats } from '../src/core/sessionStats.ts';
 import {
   buildBreadcrumbs,
   classifyFileEntry,
@@ -294,32 +293,6 @@ test('DshBridgeClient sends auth header and surfaces structured BridgeApiError',
     client.sendMessage({ sessionId: 's1', text: '/nope' }),
     error => error instanceof BridgeApiError && error.status === 404 && error.code === 'command-not-found',
   );
-});
-
-test('computeSessionStats aggregates totals, windows, workspaces and 7-day histogram', () => {
-  const now = Date.UTC(2026, 5, 10, 12, 0, 0);
-  const sessions = [
-    { sessionId: 'a', updatedAt: now - 3600_000, running: true },
-    { sessionId: 'b', updatedAt: now - 2 * 86_400_000 },
-    { sessionId: 'c', updatedAt: now - 20 * 86_400_000 },
-    { sessionId: 'd' },
-  ];
-  const workspaces = [
-    { workspaceId: 'w1', path: '/x', title: 'X', sessionIds: ['a', 'b'] },
-    { workspaceId: 'w2', path: '/y', title: '', sessionIds: [] },
-  ];
-  const stats = computeSessionStats(sessions, workspaces, ['c'], now);
-  assert.equal(stats.total, 4);
-  assert.equal(stats.active24h, 1);
-  assert.equal(stats.active7d, 2);
-  assert.equal(stats.running, 1);
-  assert.equal(stats.archived, 1);
-  assert.equal(stats.withWorkspace, 2);
-  assert.equal(stats.perWorkspace[0].workspaceId, 'w1');
-  assert.equal(stats.perWorkspace[0].count, 2);
-  assert.equal(stats.perWorkspace[1].title, '/y');
-  assert.equal(stats.byDay.length, 7);
-  assert.equal(stats.byDay.reduce((sum, d) => sum + d.count, 0), 2);
 });
 
 test('buildDisplayMessages skips plugin-injected context user/message records', () => {

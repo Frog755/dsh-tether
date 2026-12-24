@@ -43,8 +43,6 @@ interface Props {
   onOpenBookmarks: () => void;
   onOpenDevices: () => void;
   onOpenNotes: () => void;
-  onOpenStats: () => void;
-  onOpenBrowser: () => void;
   onAddHost: () => void;
   onSelectHost: (instanceId: string) => void;
   onRenameHost: (instanceId: string, label: string) => void;
@@ -66,8 +64,6 @@ export function SettingsScreen({
   onOpenBookmarks,
   onOpenDevices,
   onOpenNotes,
-  onOpenStats,
-  onOpenBrowser,
   onAddHost,
   onBack,
 }: Props) {
@@ -481,13 +477,6 @@ export function SettingsScreen({
             </View>
             <DshIcon name="ChevronRight" size={16} color={theme.textMuted} />
           </TouchableOpacity>
-        </View>
-
-        {/* 5. 效率工具 */}
-        <Text style={[styles.section, { color: theme.textMuted }]}>效率工具</Text>
-        <View style={[styles.card, { backgroundColor: theme.surface, borderColor: theme.border }]}>
-          {renderNavRow('Clock', '会话统计', '工作区与会话数量概览', onOpenStats)}
-          {renderNavRow('GlobeRealTimeSearch', '内置浏览器', '快速打开宿主 Web 面板或任意网址', onOpenBrowser, true)}
         </View>
 
         {message ? <Text style={{ color: theme.danger, marginTop: 12, fontSize: 13 }}>{message}</Text> : null}
