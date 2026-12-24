@@ -67,6 +67,7 @@ import {
   setBackgroundMonitorRunning,
   subscribeNotificationTap,
 } from './src/services/notifications.ts';
+import { runThemeTransition, type ThemeToggleOrigin } from './src/services/themeTransition.ts';
 import { PairingScreen } from './src/screens/PairingScreen.tsx';
 import { SessionsScreen } from './src/screens/SessionsScreen.tsx';
 import { ChatScreen } from './src/screens/ChatScreen.tsx';
@@ -104,6 +105,7 @@ function AppShell() {
   const insets = useSafeAreaInsets();
   const [booting, setBooting] = useState(true);
   const [themeMode, setThemeMode] = useState<ThemeMode>('dark');
+  const [statusBarThemeMode, setStatusBarThemeMode] = useState<ThemeMode>('dark');
   const [profiles, setProfiles] = useState<HostProfile[]>([]);
   const [activeInstanceId, setActiveInstanceId] = useState<string | null>(null);
   const [activeToken, setActiveToken] = useState<string>('');
@@ -430,6 +432,7 @@ function AppShell() {
       ]);
       if (!mounted) return;
       setThemeMode(loadedTheme);
+      setStatusBarThemeMode(loadedTheme);
       setNotificationSettings(loadedNotifs);
       setPreferences(loadedPrefs);
       setBookmarks(loadedBookmarks);
@@ -778,9 +781,18 @@ function AppShell() {
     void saveNotificationSettings(next);
   }, []);
 
-  const handleUpdateTheme = useCallback((mode: ThemeMode) => {
-    setThemeMode(mode);
-    void saveTheme(mode);
+  const handleUpdateTheme = useCallback((mode: ThemeMode, origin?: ThemeToggleOrigin) => {
+    void runThemeTransition(
+      mode,
+      () => {
+        setThemeMode(mode);
+        void saveTheme(mode);
+      },
+      origin,
+      () => {
+        setStatusBarThemeMode(mode);
+      },
+    );
   }, []);
 
   const handleUpdatePreferences = useCallback((next: AppPreferences) => {
@@ -957,7 +969,7 @@ function AppShell() {
 
   return (
     <View style={[subPageInsetStyle, { backgroundColor: theme.bg }]}>
-      <StatusBar style={theme.mode === 'dark' ? 'light' : 'dark'} translucent backgroundColor="transparent" />
+      <StatusBar style={statusBarThemeMode === 'dark' ? 'light' : 'dark'} translucent backgroundColor="transparent" />
         {route.name === 'pairing' || !activeProfile || !client ? (
           <PairingScreen
             theme={theme}
@@ -1009,7 +1021,7 @@ function AppShell() {
             onQuickNewChatOnHost={handleQuickNewChatOnHost}
             onQuickNewChat={handleQuickNewChat}
             onMaterializeDraft={handleMaterializeDraft}
-            onToggleTheme={() => handleUpdateTheme(themeMode === 'dark' ? 'light' : 'dark')}
+            onToggleTheme={origin => handleUpdateTheme(themeMode === 'dark' ? 'light' : 'dark', origin)}
             onBack={() => setRoute({ name: 'sessions' })}
             onOpenTerminal={() => setRoute({ name: 'terminal', session: route.session })}
             onOpenFiles={() => setRoute({ name: 'files', session: route.session })}

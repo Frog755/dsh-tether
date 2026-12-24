@@ -19,6 +19,7 @@ import Animated, {
   runOnJS,
   useAnimatedStyle,
   useSharedValue,
+  withSpring,
   withTiming,
   type SharedValue,
 } from 'react-native-reanimated';
@@ -27,6 +28,7 @@ import type { DshBridgeClient } from '../core/client.ts';
 import { formatRelativeTime, getSessionTitle, pathBasename, resolveSessionStatus } from '../core/sync.ts';
 import type { HostProfile, SessionSummary, WorkspaceView } from '../core/types.ts';
 import type { AppTheme } from '../theme.ts';
+import type { ThemeToggleOrigin } from '../services/themeTransition.ts';
 import { ActionSheetModal, TextPromptModal, type SheetAction } from './ActionSheet.tsx';
 import { DshIcon } from './DshIcon.tsx';
 import { StatusDot } from './StatusIndicator.tsx';
@@ -62,7 +64,7 @@ interface Props {
   onSelectHostSession?: (instanceId: string, session: SessionSummary) => void;
   onQuickNewChat: (cwd?: string, workspaceId?: string) => Promise<void>;
   onQuickNewChatOnHost?: (instanceId: string, cwd?: string, workspaceId?: string) => Promise<void>;
-  onToggleTheme: () => void;
+  onToggleTheme: (origin?: ThemeToggleOrigin) => void;
   onOpenSettings: () => void;
   onClose: () => void;
 }
@@ -303,6 +305,38 @@ export const DrawerModal = React.memo(function DrawerModal({
   const hostLayoutsRef = useRef<HostSectionLayout[]>([]);
   const hostLayoutsSV = useSharedValue<HostSectionLayout[]>([]);
   const isDraggingRef = useRef(false);
+  const themeBtnRef = useRef<View>(null);
+  const themeIconSpinSV = useSharedValue(0);
+  const prevThemeModeRef = useRef(theme.mode);
+
+  useEffect(() => {
+    if (prevThemeModeRef.current === theme.mode) return;
+    prevThemeModeRef.current = theme.mode;
+    themeIconSpinSV.value = -90;
+    themeIconSpinSV.value = withSpring(0, { damping: 16, stiffness: 260, mass: 0.7 });
+  }, [theme.mode, themeIconSpinSV]);
+
+  const themeIconAnimStyle = useAnimatedStyle(() => ({
+    transform: [
+      { rotate: `${themeIconSpinSV.value}deg` },
+      { scale: interpolate(Math.abs(themeIconSpinSV.value), [0, 90], [1, 0.78], Extrapolation.CLAMP) },
+    ],
+  }));
+
+  const handlePressThemeToggle = useCallback(() => {
+    const node = themeBtnRef.current;
+    if (node && typeof node.measureInWindow === 'function') {
+      node.measureInWindow((x, y, width, height) => {
+        if (width > 0 && height > 0) {
+          onToggleTheme({ x: x + width / 2, y: y + height / 2 });
+        } else {
+          onToggleTheme();
+        }
+      });
+    } else {
+      onToggleTheme();
+    }
+  }, [onToggleTheme]);
 
   // Android hardware back button closes drawer smoothly
   useEffect(() => {
@@ -1155,14 +1189,18 @@ export const DrawerModal = React.memo(function DrawerModal({
             </Text>
           </View>
           <View style={{ flex: 1 }} />
-          <TouchableOpacity
-            accessibilityLabel="切换深浅色主题"
-            style={[styles.footerCircleBtn, { backgroundColor: theme.surfaceAlt }]}
-            onPress={onToggleTheme}
-            activeOpacity={0.7}
-          >
-            <DshIcon name={theme.mode === 'dark' ? 'Sun' : 'Moon'} size={17} color={theme.text} />
-          </TouchableOpacity>
+          <View ref={themeBtnRef} collapsable={false}>
+            <TouchableOpacity
+              accessibilityLabel="切换深浅色主题"
+              style={[styles.footerCircleBtn, { backgroundColor: theme.surfaceAlt }]}
+              onPress={handlePressThemeToggle}
+              activeOpacity={0.7}
+            >
+              <Animated.View style={themeIconAnimStyle}>
+                <DshIcon name={theme.mode === 'dark' ? 'Sun' : 'Moon'} size={17} color={theme.text} />
+              </Animated.View>
+            </TouchableOpacity>
+          </View>
           <TouchableOpacity
             accessibilityLabel="设置"
             style={[styles.footerCircleBtn, { backgroundColor: theme.surfaceAlt }]}

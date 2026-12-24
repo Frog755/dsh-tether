@@ -73,6 +73,7 @@ import type {
 import type { AppTheme } from '../theme.ts';
 import { generateUuid, loadDrafts, saveDraft } from '../services/secureStore.ts';
 import { presentLocalNotification } from '../services/notifications.ts';
+import type { ThemeToggleOrigin } from '../services/themeTransition.ts';
 import { MessageRow } from '../components/MessageRow.tsx';
 import { ChatActivityRow, ChatSkeleton } from '../components/ChatActivityRow.tsx';
 import { StatusDot } from '../components/StatusIndicator.tsx';
@@ -107,7 +108,7 @@ interface Props {
   onQuickNewChatOnHost?: (instanceId: string, cwd?: string, workspaceId?: string) => Promise<void>;
   onQuickNewChat: (cwd?: string, workspaceId?: string) => Promise<void>;
   onMaterializeDraft?: (created: SessionSummary) => void;
-  onToggleTheme: () => void;
+  onToggleTheme: (origin?: ThemeToggleOrigin) => void;
   onBack: () => void;
   onOpenTerminal: () => void;
   onOpenFiles: () => void;

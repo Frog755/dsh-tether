@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   AppState,
@@ -28,6 +28,7 @@ import {
 } from '../services/notifications.ts';
 import { DshIcon } from '../components/DshIcon.tsx';
 import type { DshIconName } from '../components/dshIconsData.ts';
+import type { ThemeToggleOrigin } from '../services/themeTransition.ts';
 
 interface Props {
   theme: AppTheme;
@@ -38,7 +39,7 @@ interface Props {
   preferences: AppPreferences;
   bookmarkCount: number;
   onUpdateNotifications: (next: NotificationSettings) => void;
-  onUpdateTheme: (mode: ThemeMode) => void;
+  onUpdateTheme: (mode: ThemeMode, origin?: ThemeToggleOrigin) => void;
   onUpdatePreferences: (next: AppPreferences) => void;
   onOpenBookmarks: () => void;
   onOpenDevices: () => void;
@@ -74,6 +75,23 @@ export function SettingsScreen({
   const [testNotifStatus, setTestNotifStatus] = useState<{ ok: boolean; text: string } | null>(null);
   const [sendingTestNotif, setSendingTestNotif] = useState(false);
   const [message, setMessage] = useState('');
+  const themeSwitchRef = useRef<View>(null);
+
+  const handleToggleDarkSwitch = (val: boolean) => {
+    const nextMode: ThemeMode = val ? 'dark' : 'light';
+    const node = themeSwitchRef.current;
+    if (node && typeof node.measureInWindow === 'function') {
+      node.measureInWindow((x, y, width, height) => {
+        if (width > 0 && height > 0) {
+          onUpdateTheme(nextMode, { x: x + width / 2, y: y + height / 2 });
+        } else {
+          onUpdateTheme(nextMode);
+        }
+      });
+    } else {
+      onUpdateTheme(nextMode);
+    }
+  };
 
   useEffect(() => {
     void getNotificationPermissionGranted().then(setPermissionOk);
@@ -171,6 +189,7 @@ export function SettingsScreen({
     value: boolean,
     onValueChange: (val: boolean) => void,
     isLast = false,
+    switchContainerRef?: React.RefObject<View>,
   ) => (
     <View
       style={[
@@ -186,12 +205,14 @@ export function SettingsScreen({
           </Text>
         ) : null}
       </View>
-      <Switch
-        value={value}
-        onValueChange={onValueChange}
-        trackColor={{ false: theme.surfaceAlt, true: theme.accent }}
-        thumbColor="#FFFFFF"
-      />
+      <View ref={switchContainerRef} collapsable={false}>
+        <Switch
+          value={value}
+          onValueChange={onValueChange}
+          trackColor={{ false: theme.surfaceAlt, true: theme.accent }}
+          thumbColor="#FFFFFF"
+        />
+      </View>
     </View>
   );
 
@@ -282,7 +303,9 @@ export function SettingsScreen({
             '深色模式',
             theme.mode === 'dark' ? '当前为深色主题' : '当前为浅色主题',
             theme.mode === 'dark',
-            val => onUpdateTheme(val ? 'dark' : 'light'),
+            handleToggleDarkSwitch,
+            false,
+            themeSwitchRef,
           )}
           <View style={styles.row}>
             <View style={styles.rowTextWrap}>
