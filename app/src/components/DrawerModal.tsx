@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   BackHandler,
@@ -9,12 +9,17 @@ import {
   Text,
   TextInput,
   TouchableOpacity,
+  Vibration,
   View,
 } from 'react-native';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import Animated, {
   Extrapolation,
   interpolate,
+  runOnJS,
   useAnimatedStyle,
+  useSharedValue,
+  withTiming,
   type SharedValue,
 } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -51,6 +56,8 @@ interface Props {
   cache: DrawerCacheData;
   onRefreshCache: () => Promise<void>;
   onRefreshHost?: (instanceId: string) => Promise<void>;
+  onReorderHosts?: (fromIndex: number, toIndex: number) => void;
+  hostDragActiveSV?: SharedValue<number>;
   onSelectSession: (session: SessionSummary) => void;
   onSelectHostSession?: (instanceId: string, session: SessionSummary) => void;
   onQuickNewChat: (cwd?: string, workspaceId?: string) => Promise<void>;
@@ -61,6 +68,190 @@ interface Props {
 }
 
 type DrawerTab = 'workspaces' | 'archived';
+
+interface HostSectionLayout {
+  y: number;
+  height: number;
+}
+
+interface DraggableHostSectionProps {
+  hostIdx: number;
+  hostCount: number;
+  dragEnabled: boolean;
+  isDraggingThis: boolean;
+  showTopDivider: boolean;
+  theme: AppTheme;
+  dragFromIdxSV: SharedValue<number>;
+  dragToIdxSV: SharedValue<number>;
+  dragTranslateYSV: SharedValue<number>;
+  hostLayoutsSV: SharedValue<HostSectionLayout[]>;
+  hostDragActiveSV?: SharedValue<number>;
+  onLayoutSection: (idx: number, y: number, height: number) => void;
+  onDragStart: (idx: number) => void;
+  onDragStepHaptic: () => void;
+  onDragCommit: (fromIdx: number, toIdx: number) => void;
+  onDragEndCleanup: () => void;
+  header: React.ReactNode;
+  children?: React.ReactNode;
+}
+
+const DraggableHostSection = React.memo(function DraggableHostSection({
+  hostIdx,
+  hostCount,
+  dragEnabled,
+  isDraggingThis,
+  showTopDivider,
+  theme,
+  dragFromIdxSV,
+  dragToIdxSV,
+  dragTranslateYSV,
+  hostLayoutsSV,
+  hostDragActiveSV,
+  onLayoutSection,
+  onDragStart,
+  onDragStepHaptic,
+  onDragCommit,
+  onDragEndCleanup,
+  header,
+  children,
+}: DraggableHostSectionProps) {
+  const panGesture = useMemo(
+    () =>
+      Gesture.Pan()
+        .enabled(dragEnabled)
+        .activateAfterLongPress(260)
+        .onStart(() => {
+          dragFromIdxSV.value = hostIdx;
+          dragToIdxSV.value = hostIdx;
+          dragTranslateYSV.value = 0;
+          if (hostDragActiveSV) hostDragActiveSV.value = 1;
+          runOnJS(onDragStart)(hostIdx);
+        })
+        .onUpdate(e => {
+          if (dragFromIdxSV.value !== hostIdx) return;
+          dragTranslateYSV.value = e.translationY;
+          const layouts = hostLayoutsSV.value;
+          const fromLayout = layouts[hostIdx];
+          if (!fromLayout) return;
+          const dragTop = fromLayout.y + e.translationY;
+          const dragBottom = dragTop + fromLayout.height;
+          let nextTarget = hostIdx;
+          if (e.translationY < 0) {
+            for (let k = hostIdx - 1; k >= 0; k -= 1) {
+              const item = layouts[k];
+              if (item && dragTop < item.y + item.height * 0.5) {
+                nextTarget = k;
+              }
+            }
+          } else if (e.translationY > 0) {
+            for (let k = hostIdx + 1; k < hostCount; k += 1) {
+              const item = layouts[k];
+              if (item && dragBottom > item.y + item.height * 0.5) {
+                nextTarget = k;
+              }
+            }
+          }
+          if (nextTarget !== dragToIdxSV.value) {
+            dragToIdxSV.value = nextTarget;
+            runOnJS(onDragStepHaptic)();
+          }
+        })
+        .onEnd(() => {
+          if (dragFromIdxSV.value !== hostIdx) return;
+          const from = dragFromIdxSV.value;
+          const to = dragToIdxSV.value;
+          dragFromIdxSV.value = -1;
+          dragToIdxSV.value = -1;
+          dragTranslateYSV.value = 0;
+          if (hostDragActiveSV) hostDragActiveSV.value = 0;
+          if (from !== to && to >= 0) {
+            runOnJS(onDragCommit)(from, to);
+          }
+        })
+        .onFinalize(() => {
+          if (dragFromIdxSV.value === hostIdx) {
+            dragFromIdxSV.value = -1;
+            dragToIdxSV.value = -1;
+            dragTranslateYSV.value = 0;
+          }
+          if (hostDragActiveSV) hostDragActiveSV.value = 0;
+          runOnJS(onDragEndCleanup)();
+        }),
+    [
+      dragEnabled,
+      dragFromIdxSV,
+      dragToIdxSV,
+      dragTranslateYSV,
+      hostCount,
+      hostDragActiveSV,
+      hostIdx,
+      hostLayoutsSV,
+      onDragCommit,
+      onDragEndCleanup,
+      onDragStart,
+      onDragStepHaptic,
+    ],
+  );
+
+  const sectionAnimStyle = useAnimatedStyle(() => {
+    const from = dragFromIdxSV.value;
+    const to = dragToIdxSV.value;
+    if (from < 0) {
+      return {
+        transform: [{ translateY: 0 }, { scale: 1 }],
+        zIndex: 0,
+      };
+    }
+    if (hostIdx === from) {
+      return {
+        transform: [{ translateY: dragTranslateYSV.value }, { scale: 1.02 }],
+        zIndex: 30,
+      };
+    }
+    const fromLayout = hostLayoutsSV.value[from];
+    const shift = fromLayout ? fromLayout.height : 48;
+    let targetOffset = 0;
+    if (from < to && hostIdx > from && hostIdx <= to) {
+      targetOffset = -shift;
+    } else if (from > to && hostIdx >= to && hostIdx < from) {
+      targetOffset = shift;
+    }
+    return {
+      transform: [{ translateY: withTiming(targetOffset, { duration: 150 }) }, { scale: 1 }],
+      zIndex: 1,
+    };
+  });
+
+  return (
+    <Animated.View
+      onLayout={e => {
+        const { y, height } = e.nativeEvent.layout;
+        onLayoutSection(hostIdx, y, height);
+      }}
+      style={[
+        styles.peerHostSection,
+        showTopDivider
+          ? { borderTopColor: theme.divider, borderTopWidth: StyleSheet.hairlineWidth, paddingTop: 10 }
+          : null,
+        isDraggingThis
+          ? [
+              styles.peerHostSectionDragging,
+              {
+                backgroundColor: theme.elevated,
+                borderColor: theme.accent,
+              },
+            ]
+          : null,
+        sectionAnimStyle,
+      ]}
+    >
+      <GestureDetector gesture={panGesture}>
+        <View collapsable={false}>{header}</View>
+      </GestureDetector>
+      {children}
+    </Animated.View>
+  );
+});
 
 export const DrawerModal = React.memo(function DrawerModal({
   open,
@@ -74,6 +265,8 @@ export const DrawerModal = React.memo(function DrawerModal({
   cache,
   onRefreshCache,
   onRefreshHost,
+  onReorderHosts,
+  hostDragActiveSV,
   onSelectSession,
   onSelectHostSession,
   onQuickNewChat,
@@ -102,7 +295,14 @@ export const DrawerModal = React.memo(function DrawerModal({
   const [renameTarget, setRenameTarget] = useState<SessionSummary | null>(null);
   const [menuWorkspace, setMenuWorkspace] = useState<WorkspaceView | null>(null);
   const [renameWsTarget, setRenameWsTarget] = useState<WorkspaceView | null>(null);
+  const [draggingHostIdx, setDraggingHostIdx] = useState<number | null>(null);
   const scrollRef = useRef<ScrollView>(null);
+  const dragFromIdxSV = useSharedValue(-1);
+  const dragToIdxSV = useSharedValue(-1);
+  const dragTranslateYSV = useSharedValue(0);
+  const hostLayoutsRef = useRef<HostSectionLayout[]>([]);
+  const hostLayoutsSV = useSharedValue<HostSectionLayout[]>([]);
+  const isDraggingRef = useRef(false);
 
   // Android hardware back button closes drawer smoothly
   useEffect(() => {
@@ -154,6 +354,43 @@ export const DrawerModal = React.memo(function DrawerModal({
     () => (profiles && profiles.length > 0 ? profiles : [activeProfile]),
     [activeProfile, profiles],
   );
+
+  useEffect(() => {
+    hostLayoutsRef.current = hostLayoutsRef.current.slice(0, allHosts.length);
+  }, [allHosts.length]);
+
+  const handleLayoutHostSection = useCallback(
+    (idx: number, y: number, height: number) => {
+      if (isDraggingRef.current) return;
+      const next = hostLayoutsRef.current.slice();
+      next[idx] = { y, height };
+      hostLayoutsRef.current = next;
+      hostLayoutsSV.value = next;
+    },
+    [hostLayoutsSV],
+  );
+
+  const handleHostDragStart = useCallback((idx: number) => {
+    isDraggingRef.current = true;
+    setDraggingHostIdx(idx);
+    Vibration.vibrate(14);
+  }, []);
+
+  const handleHostDragStepHaptic = useCallback(() => {
+    Vibration.vibrate(8);
+  }, []);
+
+  const handleHostDragCommit = useCallback(
+    (fromIdx: number, toIdx: number) => {
+      onReorderHosts?.(fromIdx, toIdx);
+    },
+    [onReorderHosts],
+  );
+
+  const handleHostDragEndCleanup = useCallback(() => {
+    isDraggingRef.current = false;
+    setDraggingHostIdx(null);
+  }, []);
 
   // Detect running -> completed transitions across all paired devices.
   useEffect(() => {
@@ -610,7 +847,12 @@ export const DrawerModal = React.memo(function DrawerModal({
             <ActivityIndicator color={theme.accent} />
           </View>
         ) : (
-          <ScrollView ref={scrollRef} contentContainerStyle={styles.treeBody} showsVerticalScrollIndicator={false}>
+          <ScrollView
+            ref={scrollRef}
+            scrollEnabled={draggingHostIdx === null}
+            contentContainerStyle={styles.treeBody}
+            showsVerticalScrollIndicator={false}
+          >
             {tab === 'workspaces' ? (
               <>
                 {allHosts.map((host, hostIdx) => {
@@ -663,65 +905,81 @@ export const DrawerModal = React.memo(function DrawerModal({
                     );
                   };
 
-                  return (
-                    <View
-                      key={host.instanceId}
-                      style={[
-                        styles.peerHostSection,
-                        hostIdx > 0 ? { borderTopColor: theme.divider, borderTopWidth: StyleSheet.hairlineWidth, paddingTop: 10 } : null,
-                      ]}
-                    >
-                      {/* Unified peer device header (identical for 9292, 19292, and any future server) */}
-                      <View style={styles.peerHostHeader}>
-                        <TouchableOpacity
-                          style={styles.peerHostHit}
-                          activeOpacity={0.65}
-                          onPress={() => {
-                            const nextOpen = !isHostExpanded;
-                            setHostExpanded(prev => ({ ...prev, [host.instanceId]: nextOpen }));
-                            if (nextOpen && onRefreshHost) void onRefreshHost(host.instanceId);
-                          }}
-                        >
-                          <DshIcon
-                            name={isHostExpanded ? 'ChevronDown' : 'ChevronRight'}
-                            size={14}
-                            color={theme.textMuted}
-                          />
-                          <View
-                            style={[
-                              styles.deviceStatusDot,
-                              {
-                                backgroundColor:
-                                  hostCache?.online === false
-                                    ? theme.warning
-                                    : hostCache?.online === true
-                                      ? theme.success
-                                      : theme.textMuted,
-                              },
-                            ]}
-                          />
-                          <Text style={[styles.deviceName, { color: theme.text }]} numberOfLines={1}>
-                            {host.label}
-                          </Text>
-                          {isActiveHost && allHosts.length > 1 ? (
-                            <View style={[styles.currentHostBadge, { backgroundColor: theme.accentSoft }]}>
-                              <Text style={{ color: theme.accent, fontSize: 10, fontWeight: '700' }}>当前</Text>
-                            </View>
-                          ) : null}
-                        </TouchableOpacity>
-                        {hostCache?.pingMs !== null && hostCache?.pingMs !== undefined ? (
-                          <View style={styles.latencyBox}>
-                            <Text style={{ color: theme.textSecondary, fontSize: 11.5, fontWeight: '600' }}>
-                              {hostCache.pingMs} ms
-                            </Text>
-                            <View style={styles.signalBars}>
-                              <View style={[styles.bar, { height: 4, backgroundColor: theme.success }]} />
-                              <View style={[styles.bar, { height: 7, backgroundColor: theme.success }]} />
-                              <View style={[styles.bar, { height: 10, backgroundColor: theme.success }]} />
-                            </View>
+                  const hostHeader = (
+                    <View style={styles.peerHostHeader}>
+                      <TouchableOpacity
+                        style={styles.peerHostHit}
+                        activeOpacity={0.65}
+                        onPress={() => {
+                          if (draggingHostIdx !== null) return;
+                          const nextOpen = !isHostExpanded;
+                          setHostExpanded(prev => ({ ...prev, [host.instanceId]: nextOpen }));
+                          if (nextOpen && onRefreshHost) void onRefreshHost(host.instanceId);
+                        }}
+                      >
+                        <DshIcon
+                          name={isHostExpanded ? 'ChevronDown' : 'ChevronRight'}
+                          size={14}
+                          color={theme.textMuted}
+                        />
+                        <View
+                          style={[
+                            styles.deviceStatusDot,
+                            {
+                              backgroundColor:
+                                hostCache?.online === false
+                                  ? theme.warning
+                                  : hostCache?.online === true
+                                    ? theme.success
+                                    : theme.textMuted,
+                            },
+                          ]}
+                        />
+                        <Text style={[styles.deviceName, { color: theme.text }]} numberOfLines={1}>
+                          {host.label}
+                        </Text>
+                        {isActiveHost && allHosts.length > 1 ? (
+                          <View style={[styles.currentHostBadge, { backgroundColor: theme.accentSoft }]}>
+                            <Text style={{ color: theme.accent, fontSize: 10, fontWeight: '700' }}>当前</Text>
                           </View>
                         ) : null}
-                      </View>
+                      </TouchableOpacity>
+                      {hostCache?.pingMs !== null && hostCache?.pingMs !== undefined ? (
+                        <View style={styles.latencyBox}>
+                          <Text style={{ color: theme.textSecondary, fontSize: 11.5, fontWeight: '600' }}>
+                            {hostCache.pingMs} ms
+                          </Text>
+                          <View style={styles.signalBars}>
+                            <View style={[styles.bar, { height: 4, backgroundColor: theme.success }]} />
+                            <View style={[styles.bar, { height: 7, backgroundColor: theme.success }]} />
+                            <View style={[styles.bar, { height: 10, backgroundColor: theme.success }]} />
+                          </View>
+                        </View>
+                      ) : null}
+                    </View>
+                  );
+
+                  return (
+                    <DraggableHostSection
+                      key={host.instanceId}
+                      hostIdx={hostIdx}
+                      hostCount={allHosts.length}
+                      dragEnabled={allHosts.length > 1 && Boolean(onReorderHosts) && !q}
+                      isDraggingThis={draggingHostIdx === hostIdx}
+                      showTopDivider={hostIdx > 0 && draggingHostIdx !== hostIdx}
+                      theme={theme}
+                      dragFromIdxSV={dragFromIdxSV}
+                      dragToIdxSV={dragToIdxSV}
+                      dragTranslateYSV={dragTranslateYSV}
+                      hostLayoutsSV={hostLayoutsSV}
+                      hostDragActiveSV={hostDragActiveSV}
+                      onLayoutSection={handleLayoutHostSection}
+                      onDragStart={handleHostDragStart}
+                      onDragStepHaptic={handleHostDragStepHaptic}
+                      onDragCommit={handleHostDragCommit}
+                      onDragEndCleanup={handleHostDragEndCleanup}
+                      header={hostHeader}
+                    >
 
                       {isHostExpanded ? (
                         <View style={styles.peerHostBody}>
@@ -857,7 +1115,7 @@ export const DrawerModal = React.memo(function DrawerModal({
                           )}
                         </View>
                       ) : null}
-                    </View>
+                    </DraggableHostSection>
                   );
                 })}
               </>
@@ -1138,6 +1396,16 @@ const styles = StyleSheet.create({
   },
   peerHostSection: {
     marginBottom: 8,
+  },
+  peerHostSectionDragging: {
+    borderRadius: 10,
+    borderWidth: 1,
+    paddingHorizontal: 6,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 6 },
+    shadowOpacity: 0.22,
+    shadowRadius: 12,
+    elevation: 10,
   },
   peerHostHeader: {
     flexDirection: 'row',

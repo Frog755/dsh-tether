@@ -125,3 +125,25 @@ export function sanitizeNotes(raw: unknown): NoteItem[] {
     Boolean(item && typeof item === 'object' && typeof (item as NoteItem).id === 'string' && typeof (item as NoteItem).body === 'string'),
   );
 }
+
+export function reorderProfiles(
+  profiles: HostProfile[],
+  fromIndex: number,
+  toIndex: number,
+): HostProfile[] {
+  if (
+    !Array.isArray(profiles) ||
+    profiles.length < 2 ||
+    fromIndex === toIndex ||
+    fromIndex < 0 ||
+    toIndex < 0 ||
+    fromIndex >= profiles.length ||
+    toIndex >= profiles.length
+  ) {
+    return profiles;
+  }
+  const next = [...profiles];
+  const [moved] = next.splice(fromIndex, 1);
+  next.splice(toIndex, 0, moved);
+  return next;
+}

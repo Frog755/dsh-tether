@@ -19,7 +19,7 @@ import {
 import { ChannelHealthLedger, shouldRerankChannels } from './src/core/channelHealth.ts';
 import { DEFAULT_NOTIFICATION_SETTINGS, NotificationDeduplicator } from './src/core/notifications.ts';
 import { getSessionTitle } from './src/core/sync.ts';
-import { DEFAULT_APP_PREFERENCES } from './src/core/storage.ts';
+import { DEFAULT_APP_PREFERENCES, reorderProfiles } from './src/core/storage.ts';
 import type {
   AppPreferences,
   BookmarkItem,
@@ -664,6 +664,15 @@ function AppShell() {
     [],
   );
 
+  const handleReorderHosts = useCallback((fromIndex: number, toIndex: number) => {
+    setProfiles(prev => {
+      const next = reorderProfiles(prev, fromIndex, toIndex);
+      if (next === prev) return prev;
+      void saveProfiles(next);
+      return next;
+    });
+  }, []);
+
   // Auto-sync discovered endpoints (preserving user labels/order/enabled flags) and
   // select lowest-latency endpoint in 'auto' mode or failover in priority order in 'manual' mode.
   useEffect(() => {
@@ -1004,6 +1013,7 @@ function AppShell() {
             cachedDefaultModel={cachedDefaultModel}
             onRefreshDrawer={refreshDrawerCache}
             onRefreshHostDrawer={refreshHostDrawerCache}
+            onReorderHosts={handleReorderHosts}
             onOpenHostSession={(instanceId, next) => void handleSelectHostSession(instanceId, next)}
             onQuickNewChatOnHost={handleQuickNewChatOnHost}
             onQuickNewChat={handleQuickNewChat}
@@ -1047,6 +1057,7 @@ function AppShell() {
             getHealthLedger={getHealthLedger}
             onSelectHost={id => void handleSelectHost(id)}
             onRenameHost={handleRenameHost}
+            onReorderHosts={handleReorderHosts}
             onUpdateHostNetwork={handleUpdateHostNetwork}
             onRevokeHost={p => void handleRevokeHost(p)}
             onAddHost={() => {

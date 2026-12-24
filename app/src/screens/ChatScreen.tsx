@@ -102,6 +102,7 @@ interface Props {
   cachedDefaultModel: ModelSelection | null;
   onRefreshDrawer: () => Promise<void>;
   onRefreshHostDrawer?: (instanceId: string) => Promise<void>;
+  onReorderHosts?: (fromIndex: number, toIndex: number) => void;
   onOpenHostSession?: (instanceId: string, session: SessionSummary) => void;
   onQuickNewChatOnHost?: (instanceId: string, cwd?: string, workspaceId?: string) => Promise<void>;
   onQuickNewChat: (cwd?: string, workspaceId?: string) => Promise<void>;
@@ -133,6 +134,7 @@ export function ChatScreen({
   cachedDefaultModel,
   onRefreshDrawer,
   onRefreshHostDrawer,
+  onReorderHosts,
   onOpenHostSession,
   onQuickNewChatOnHost,
   onQuickNewChat,
@@ -317,6 +319,8 @@ export function ChatScreen({
         : 0;
   }, [bubbleMenuText, modalOpenSV, showRename]);
 
+  const hostDragActiveSV = useSharedValue(0);
+
   // Unified 120Hz/144Hz UI-thread drawer gesture: scrubs continuously back-and-forth across
   // closed <-> opening <-> open <-> closing in one finger drag or rapid repeated swipes.
   const drawerPan = useMemo(
@@ -325,7 +329,7 @@ export function ChatScreen({
         .activeOffsetX([-10, 10])
         .failOffsetY([-18, 18])
         .onStart(e => {
-          if (modalOpenSV.value === 1) {
+          if (modalOpenSV.value === 1 || hostDragActiveSV.value === 1) {
             gestureActiveSV.value = 0;
             return;
           }
@@ -1884,36 +1888,6 @@ export function ChatScreen({
         </View>
       </View>
 
-      <TextPromptModal
-        visible={showRename}
-        title="重命名会话"
-        initialValue={getSessionTitle(session)}
-        placeholder="输入新标题"
-        theme={theme}
-        onConfirm={val => void handleRename(val)}
-        onClose={() => setShowRename(false)}
-      />
-
-      <ActionSheetModal
-        visible={Boolean(bubbleMenuText)}
-        title="消息操作"
-        actions={
-          bubbleMenuText
-            ? [
-                {
-                  label: '复制全文',
-                  onPress: () => {
-                    void Clipboard.setStringAsync(bubbleMenuText);
-                    showToast('已复制回复');
-                  },
-                },
-              ]
-            : []
-        }
-        theme={theme}
-        onClose={() => setBubbleMenuText(null)}
-      />
-
         </KeyboardAvoidingView>
       </Animated.View>
 
@@ -1960,6 +1934,8 @@ export function ChatScreen({
         cache={drawerCache}
         onRefreshCache={onRefreshDrawer}
         onRefreshHost={onRefreshHostDrawer}
+        onReorderHosts={onReorderHosts}
+        hostDragActiveSV={hostDragActiveSV}
         onSelectSession={next => onOpenSession?.(next)}
         onSelectHostSession={onOpenHostSession}
         onQuickNewChat={onQuickNewChat}
@@ -1967,6 +1943,36 @@ export function ChatScreen({
         onToggleTheme={onToggleTheme}
         onOpenSettings={onOpenSettings}
         onClose={closeDrawer}
+      />
+
+      <TextPromptModal
+        visible={showRename}
+        title="重命名会话"
+        initialValue={getSessionTitle(session)}
+        placeholder="输入新标题"
+        theme={theme}
+        onConfirm={val => void handleRename(val)}
+        onClose={() => setShowRename(false)}
+      />
+
+      <ActionSheetModal
+        visible={Boolean(bubbleMenuText)}
+        title="消息操作"
+        actions={
+          bubbleMenuText
+            ? [
+                {
+                  label: '复制全文',
+                  onPress: () => {
+                    void Clipboard.setStringAsync(bubbleMenuText);
+                    showToast('已复制回复');
+                  },
+                },
+              ]
+            : []
+        }
+        theme={theme}
+        onClose={() => setBubbleMenuText(null)}
       />
       </View>
     </GestureDetector>

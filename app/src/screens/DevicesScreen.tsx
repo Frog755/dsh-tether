@@ -48,6 +48,7 @@ interface Props {
   getHealthLedger?: (instanceId: string) => ChannelHealthLedger;
   onSelectHost: (instanceId: string) => void;
   onRenameHost: (instanceId: string, label: string) => void;
+  onReorderHosts?: (fromIndex: number, toIndex: number) => void;
   onUpdateHostNetwork: (
     instanceId: string,
     patch: {
@@ -76,6 +77,7 @@ export function DevicesScreen({
   getHealthLedger,
   onSelectHost,
   onRenameHost,
+  onReorderHosts,
   onUpdateHostNetwork,
   onRevokeHost,
   onAddHost,
@@ -383,7 +385,7 @@ export function DevicesScreen({
       </View>
 
       <ScrollView contentContainerStyle={{ padding: 14, paddingBottom: 44, gap: 14 }}>
-        {profiles.map(p => {
+        {profiles.map((p, hostIdx) => {
           const isActive = p.instanceId === activeProfile.instanceId;
           const endpoints = getProfileEndpoints(p);
           const mode = normalizeRouteMode(p.routeMode);
@@ -705,6 +707,33 @@ export function DevicesScreen({
                       切换为当前
                     </Text>
                   </TouchableOpacity>
+                ) : null}
+                {profiles.length > 1 && onReorderHosts ? (
+                  <>
+                    <TouchableOpacity
+                      style={[
+                        styles.btn,
+                        { backgroundColor: theme.surfaceAlt, opacity: hostIdx === 0 ? 0.35 : 1 },
+                      ]}
+                      disabled={hostIdx === 0}
+                      onPress={() => onReorderHosts(hostIdx, hostIdx - 1)}
+                    >
+                      <Text style={{ color: theme.textSecondary, fontSize: 12.5 }}>↑ 上移</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={[
+                        styles.btn,
+                        {
+                          backgroundColor: theme.surfaceAlt,
+                          opacity: hostIdx === profiles.length - 1 ? 0.35 : 1,
+                        },
+                      ]}
+                      disabled={hostIdx === profiles.length - 1}
+                      onPress={() => onReorderHosts(hostIdx, hostIdx + 1)}
+                    >
+                      <Text style={{ color: theme.textSecondary, fontSize: 12.5 }}>↓ 下移</Text>
+                    </TouchableOpacity>
+                  </>
                 ) : null}
                 <TouchableOpacity
                   style={[styles.btn, { backgroundColor: theme.surfaceAlt }]}

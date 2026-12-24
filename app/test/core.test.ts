@@ -53,6 +53,8 @@ import {
   resolveTerminalStatusDot,
 } from '../src/core/terminalKeys.ts';
 import { buildTerminalHtml, getTerminalPalette } from '../src/services/terminalHtml.ts';
+import { reorderProfiles } from '../src/core/storage.ts';
+import type { HostProfile } from '../src/core/types.ts';
 
 test('SseParser handles chunk splits, CRLF, comments, and multiline data', () => {
   const parser = new SseParser();
@@ -709,4 +711,31 @@ test('parsePairingInvite rejects non-HTTPS non-loopback deep-links and code-only
   const loopback = parsePairingInvite('dshnative://pair?code=12345678&url=http://127.0.0.1:39841');
   assert.equal(loopback?.baseUrl, 'http://127.0.0.1:39841');
   assert.equal(loopback?.pairingCode, '12345678');
+});
+
+test('reorderProfiles moves host profiles immutably and ignores invalid indices', () => {
+  const makeHost = (id: string): HostProfile => ({
+    instanceId: id,
+    label: id,
+    baseUrl: `https://${id}.example.com`,
+    routePrefix: '/dsh-bridge',
+    certificatePin: null,
+    deviceId: `dev-${id}`,
+    deviceName: 'phone',
+    pairedAt: 1,
+  });
+  const list = [makeHost('a'), makeHost('b'), makeHost('c')];
+
+  const down = reorderProfiles(list, 0, 2);
+  assert.deepEqual(down.map(h => h.instanceId), ['b', 'c', 'a']);
+  assert.deepEqual(list.map(h => h.instanceId), ['a', 'b', 'c']);
+
+  const up = reorderProfiles(list, 2, 0);
+  assert.deepEqual(up.map(h => h.instanceId), ['c', 'a', 'b']);
+
+  assert.equal(reorderProfiles(list, 1, 1), list);
+  assert.equal(reorderProfiles(list, -1, 1), list);
+  assert.equal(reorderProfiles(list, 0, 5), list);
+  const single = [makeHost('only')];
+  assert.equal(reorderProfiles(single, 0, 0), single);
 });
