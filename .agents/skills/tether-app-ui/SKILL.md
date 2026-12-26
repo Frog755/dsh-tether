@@ -1,11 +1,6 @@
 ---
 name: tether-app-ui
-description: >-
-  React Native / Android UI invariants for Tether (dsh-native-client): brand
-  icons, semantic status dots, DrawerModal symmetry and touch-lock prevention,
-  Reanimated gestures, inverted FlatList performance, edge-to-edge/back-press,
-  and feature boundaries. Use whenever modifying app/src/ screens, components,
-  navigation, styles, or Android MainActivity/resources.
+description: Tether App UI 不变量：图标/状态点、DrawerModal 防锁死、Reanimated 手势、FlatList、返回键与功能边界。改 app/ 界面、导航、样式或 MainActivity 前加载。
 ---
 
 # Tether App UI, Animation & Anti-Freeze Invariants

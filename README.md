@@ -2,7 +2,7 @@
 
 **Tether** 是面向 **DSH (DeepSeek Harness)** 的开源原生手机伴侣客户端（Android / React Native）与配套宿主桥接插件（**DSH Tether**）。
 
-无需把 DSH Web 直接暴露到公网：通过独立桥接监听、TLS 证书固定（Certificate Pinning）与一次性 8 位配对码，你可以用手机在 **局域网 / 虚拟组网（EasyTier）/ 服务器中转（443 WSS）/ 公网隧道（Cloudflare Tunnel）** 下随时连接电脑上的多个 DSH 实例，流畅对话、审批工具调用、查看文件与 Git Diff，以及直接操作远程 PTY 终端。
+无需把 DSH Web 直接暴露到公网：通过独立桥接监听、TLS 证书验证与一次性 8 位配对码，你可以用手机在 **局域网 / 虚拟组网（EasyTier）/ 服务器中转（443 WSS）/ 公网隧道（Cloudflare Tunnel）** 下随时连接电脑上的多个 DSH 实例，流畅对话、审批工具调用、查看文件与 Git Diff，以及直接操作远程 PTY 终端。
 
 ---
 
@@ -12,7 +12,7 @@
 - **多路线自动测速与无缝切换**：同一宿主同时支持 **局域网（LAN）**、**虚拟组网（EasyTier）**、**443 WSS 二进制多路复用中转** 与 **Cloudflare 隧道**，Wi-Fi 与蜂窝网络切换时自动优选低延迟路线，无需重复配对。
 - **宿主插件零外部依赖**：`host-plugin/` 不依赖任何第三方 npm 包（内置纯 JS 二维码 SVG 生成器与自包含前端控制台），免 `allowBuilds` 构建授权，同时兼容 DSH `0.2.2+` 与 `0.3.0+`。
 - **日常极简操作，进阶交给 Agent**：本机 Web 控制台（`/tether`）只保留扫码配对、基础配置与设备撤销等高频操作；TLS 证书签发、虚拟组网、443 中转与 systemd 托管等细节配置，直接把内置提示词发给 DSH / AI Agent 即可全自动完成。
-- **端到端安全设计**：非本机监听强制 TLS 证书固定（Pinning），8 位一次性配对码使用加盐 HMAC 校验，设备 Token 仅存 SHA-256 哈希，Web 控制台严格限定本机 loopback 访问，不暴露 DSH Web 原生入口。
+- **端到端安全设计**：非本机监听要求 TLS，8 位一次性配对码使用加盐 HMAC 校验，设备 Token 仅存 SHA-256 哈希，Web 控制台严格限定本机 loopback 访问，不暴露 DSH Web 原生入口。
 
 ---
 
@@ -73,6 +73,8 @@ cd dsh-tether
 - `bridge.crt` / `bridge.key`（绑定 IP SAN 的自签名 TLS 证书）
 - `cordis.patch.yml`（Cordis 插件叠加层配置）
 
+公开 APK 不内置任何开发机的证书。使用自签名证书的旧连接可能需要重新配置信任。请为桥接地址配置与域名或 IP 匹配的有效证书链，或在手机上核实并安装自己管理的签发 CA。
+
 然后加载环境变量并以 `--patch` 启动 DSH Web：
 
 ```bash
@@ -111,7 +113,7 @@ Web 控制台专为日常简单操作设计（仅限本机 loopback 访问）：
 ### 1. 下载与安装
 1. 前往本仓库的 **[GitHub Releases](https://github.com/Frog755/dsh-tether/releases/latest)** 页面。
 2. 下载最新的 Android 安装包 `tether-v*-android.apk`（通用架构包，支持 `arm64-v8a` 真机与 `x86_64` 模拟器）。
-3. 在手机上安装 APK（首次安装需允许「安装未知来源应用」；后续版本直接覆盖安装即可，**不会丢失已配对设备与本地配置**）。
+3. 对照同一版本的 `SHA256SUMS` 校验文件。v0.1.1 沿用 v0.1.0 的 Android Debug 签名，供测试使用。仅从本仓库下载。签名相同可尝试覆盖安装，签名冲突时请先备份数据。
 
 ### 2. 扫码配对与开始使用
 1. 确保电脑端 DSH 与 **DSH Tether** 插件已启动，并在电脑浏览器打开 `http://127.0.0.1:<DSH_WEB_PORT>/tether`。
@@ -124,14 +126,15 @@ Web 控制台专为日常简单操作设计（仅限本机 loopback 访问）：
    - **工具审批与交互提问**：实时接收并响应 DSH 工具审批请求与多选/自由输入问题。
    - **工作区、文件与终端**：浏览工作区文件与 Git Diff，直接开启与操作远程 PTY 终端。
 
+手机工具访问默认关闭。如需让已配对的宿主操作手机，请在「设置 → 高级 → 手机远程访问」中手动开启，按需授予通知与文件权限。新配置默认逐次确认，已有明确设置会保留。
+
 ### 3. 从源码自行构建 APK（可选）
 
-构建环境需要 **JDK 17**（AGP 8.6 不兼容 JDK 11）与 Android SDK：
+使用 Node.js 22.13+、JDK 17、Android SDK 35 和 NDK 26.1.10909125。仓库已包含定制的 Android 工程，直接运行 Gradle。重新生成原生工程会覆盖窗口、通知和手机工具模块。
 
 ```bash
 cd app
-npm install
-npx expo prebuild --platform android
+npm ci
 
 export JAVA_HOME="/path/to/jdk17"
 export ANDROID_HOME="$HOME/Android/Sdk"
@@ -144,7 +147,7 @@ cd android
 
 ## 三、安全机制
 
-- **TLS 证书固定（Certificate Pinning）**：非本机监听强制要求 TLS，配对二维码内嵌证书 SHA-256 指纹，App 仅信任匹配指纹的宿主证书。
+- **TLS 证书验证**：非本机监听强制要求 TLS，配对二维码内嵌证书 SHA-256 指纹，Android 使用系统及用户信任的证书颁发机构验证连接。二维码中的指纹不能替代系统信任，也不提供原生证书固定。
 - **一次性配对码与 Pepper HMAC**：8 位配对码仅可使用一次并带过期时间，宿主仅持久化加盐 HMAC 摘要，不落盘明文配对码。
 - **Token 哈希存储**：设备 Bearer Token 在宿主侧仅保存 SHA-256 哈希，支持按设备随时撤销。
 - **控制面仅限本机**：`/tether` 控制台、配对码读取与设备撤销接口均严格校验 loopback 来源，不对外网暴露。

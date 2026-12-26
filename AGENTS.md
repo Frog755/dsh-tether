@@ -8,7 +8,7 @@
 - **隔离边界**：严禁修改 AI Hub 的 `/opt/dsh-relay` 或 `relay-direct.frog755.cc.cd`。
 
 ## 2. 开发与交付不变量
-- **分支策略**：默认在 `main` 开发、验证并提交；若用 worktree/分支，验证后必须 fast-forward 合并回 `main` 再打包。
+- **分支策略**：默认在 `main` 开发、验证并提交；若在 worktree/分支开工，动代码前必须先检查主目录 `main` 的未提交改动与最新分支提交，发现 `main` 有更新或未提交功能时先与用户对齐基线；严禁基于落后于 `main` 的 worktree 直接打包并覆盖装机。
 - **提交前检查**：改 `app/` 跑 `npm --prefix app run typecheck && npm --prefix app test`；改 `host-plugin/` 跑 `npm --prefix host-plugin test`。
 - **默认自动装机**：编译出新 APK 后无需等用户提醒，自动查找无线调试真机（`model:2407FRK8EC|device:rothko`）执行 `adb -s "$TARGET" install -r` 覆盖安装并拉起；压测/Monkey 仅限模拟器。
 - **ABI 防护**：`arm64-v8a` 单架构包禁止装入 `x86_64` 模拟器。

@@ -1,10 +1,6 @@
 ---
 name: tether-host-protocol
-description: >-
-  Host-plugin compatibility, DSH 0.2.2/0.3.0 protocol constraints, 443 WSS
-  reverse relay, channel latency measurement, SSE streaming, and Android
-  SecureStore limits for Tether (dsh-native-client). Use whenever modifying
-  host-plugin/, scripts/wss-relay-*, app/src/api/, sse.ts, or storage code.
+description: Tether host-plugin 兼容（DSH 0.2.2/0.3.0）、443 WSS 中继、渠道延迟、SSE 与 SecureStore 约束。改 host-plugin/、中继脚本、API/存储前加载。
 ---
 
 # Tether Host Protocol, Relay & Streaming Rules

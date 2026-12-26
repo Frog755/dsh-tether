@@ -123,3 +123,10 @@
   4. 在模型行与提供方分组标题前放置图标，保留搜索、选中态、默认模型和推理参数行为。
 - **影响/结果**: `tsc --noEmit` 通过，Android Metro bundle 导出成功，Temurin 17 环境下 `assembleRelease` 成功，产出 `app/android/app/build/outputs/apk/release/app-release.apk`（约 101 MB）；已通过无线 ADB 覆盖安装并启动 `com.frog755.dshnative`，进程日志未出现崩溃，现有 9 项核心测试全部通过。
 - **关联文件**: `app/src/components/ReasoningEffortSlider.tsx`, `app/src/components/ModelPickerModal.tsx`, `app/src/components/ProviderIcon.tsx`。
+
+## 2026-12-26 · Tether 0.1.1
+
+- **背景**　手机端、宿主和 Web 控制台需要同步交付。早期 Android 构建依赖工作区内的定制原生工程。
+- **核心操作**　整合多宿主同步、消息恢复、抽屉与输入面板、分档推理滑杆、审批、阅读器、Git 和终端改动。补齐原生模块和插件包，移除旧收藏与笔记入口。公开构建使用 Android 信任链，手机工具默认关闭，首次启用默认询问。
+- **结果**　类型检查及 69 项 App、24 项插件、28 项路由和 2 项 DSH 合同测试通过。四架构 APK 在 Android 15 模拟器从版本码 1 覆盖安装到 2 并启动。沿用 Android Debug 签名，供测试使用。
+- **关联文件**　`app/android/`、`app/src/`、`host-plugin/`、`README.md`。

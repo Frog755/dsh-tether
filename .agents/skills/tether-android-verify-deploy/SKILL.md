@@ -1,12 +1,6 @@
 ---
 name: tether-android-verify-deploy
-description: >-
-  Build, verify, and install the Tether (dsh-native-client) Android release APK
-  using JDK 17, reload the DSH Tether host bridges (9292 and 19292) when
-  host-plugin changes, run headless KVM emulator E2E/visual QA, verify the
-  Tether launcher label and network routes (LAN, EasyTier, 443 WSS relay,
-  Cloudflare tunnel), and install onto connected Android devices. Use whenever
-  the user asks to build, package, test, verify, pair, or install Tether.
+description: Tether（dsh-native-client）APK 打包/校验/安装、宿主服务重载、模拟器 E2E 与网络路由验证。打包、测试、配对或安装 Tether 时加载。
 ---
 
 # Tether Android Build, QA & Deploy Runbook
