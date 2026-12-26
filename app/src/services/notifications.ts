@@ -3,6 +3,7 @@ import * as Notifications from 'expo-notifications';
 import {
   CHANNEL_EVENTS,
   CHANNEL_INTERACTIONS,
+  finishNotification,
   type NotificationDescriptor,
 } from '../core/notifications.ts';
 
@@ -33,7 +34,7 @@ export async function configureAndroidNotificationChannels(): Promise<boolean> {
       sound: 'default',
       enableVibrate: true,
       vibrationPattern: [0, 180, 100, 180],
-      lockscreenVisibility: Notifications.AndroidNotificationVisibility.PUBLIC,
+      lockscreenVisibility: Notifications.AndroidNotificationVisibility.PRIVATE,
     });
     await Notifications.setNotificationChannelAsync(CHANNEL_INTERACTIONS, {
       name: 'Tether 审批与提问',
@@ -41,9 +42,9 @@ export async function configureAndroidNotificationChannels(): Promise<boolean> {
       sound: 'default',
       enableVibrate: true,
       vibrationPattern: [0, 220, 120, 220],
-      lockscreenVisibility: Notifications.AndroidNotificationVisibility.PUBLIC,
+      lockscreenVisibility: Notifications.AndroidNotificationVisibility.PRIVATE,
     });
-    // Clean up legacy v1 channels so Android settings only show current v2 channels.
+    // Clean up legacy v1 channels so Android settings only show current channels.
     await Promise.allSettled([
       Notifications.deleteNotificationChannelAsync('dsh-events'),
       Notifications.deleteNotificationChannelAsync('dsh-interactions'),
@@ -65,8 +66,19 @@ export async function openSystemNotificationSettings(): Promise<void> {
 }
 
 export async function presentLocalNotification(descriptor: NotificationDescriptor): Promise<string> {
+  try {
+    const id = await scheduleLocal(descriptor);
+    finishNotification(descriptor, true);
+    return id;
+  } catch (error) {
+    finishNotification(descriptor, false);
+    throw error;
+  }
+}
+
+function scheduleLocal(descriptor: NotificationDescriptor) {
   const isUrgent = descriptor.channelId === CHANNEL_INTERACTIONS;
-  return await Notifications.scheduleNotificationAsync({
+  return Notifications.scheduleNotificationAsync({
     content: {
       title: descriptor.title,
       body: descriptor.body,

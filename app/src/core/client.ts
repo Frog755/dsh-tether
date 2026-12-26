@@ -54,6 +54,7 @@ export function normalizeBaseUrl(raw: string): string {
   if (!/^https?:\/\/[^/\s]+$/i.test(trimmed)) {
     throw new Error('请输入有效的 Host 地址，例如 https://10.126.126.8:39841');
   }
+  if (!sanitizeInviteUrl(trimmed)) throw new Error('请使用 HTTPS 或本机地址');
   return trimmed;
 }
 
@@ -67,23 +68,16 @@ export function buildEndpoint(baseUrl: string, routePrefix: string, suffix: stri
  * Parse a pasted pairing URI (`dshnative://pair?...`), JSON response from
  * `/api/companion/v1/pairing-code`, or plain 8-digit pairing code.
  */
-function sanitizeInviteUrl(raw: string | null | undefined): string | undefined {
+export function sanitizeInviteUrl(raw: string | null | undefined): string | undefined {
   if (typeof raw !== 'string') return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol === 'https:') return trimmed;
-    if (parsed.protocol === 'http:') {
-      const host = parsed.hostname.toLowerCase();
-      if (host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1') {
-        return trimmed;
-      }
-    }
-  } catch {
-    // Reject malformed URLs.
-  }
-  return undefined;
+  // RN 0.76's URL shim throws for hostname, username and protocol. The bridge
+  // accepts origins only. Paths and credentials never belong in an endpoint.
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  const match = /^(https?):\/\/(\[[a-f0-9:]+\]|[a-z0-9.-]+)(?::(\d{1,5}))?$/i.exec(trimmed);
+  if (!match || (match[3] && (+match[3] < 1 || +match[3] > 65535))) return undefined;
+  if (match[1].toLowerCase() === 'http' &&
+      !['127.0.0.1', 'localhost', '[::1]'].includes(match[2].toLowerCase())) return undefined;
+  return trimmed;
 }
 
 export function parsePairingInvite(raw: string): ParsedPairingInvite | null {
@@ -91,11 +85,15 @@ export function parsePairingInvite(raw: string): ParsedPairingInvite | null {
   if (!text) return null;
 
   // 1. Deep-link URI: dshnative://pair?v=1&url=...&code=...&id=...&pin=...
-  if (/^dshnative:\/\/pair\b/i.test(text)) {
+  // Also supports extracting an embedded pairing URI copied inside a longer chat/terminal snippet.
+  const uriCandidate = /^dshnative:\/\/pair\b/i.test(text)
+    ? text
+    : text.match(/dshnative:\/\/pair\?[^\s"'<>]+/i)?.[0];
+  if (uriCandidate) {
     try {
-      const qIndex = text.indexOf('?');
+      const qIndex = uriCandidate.indexOf('?');
       if (qIndex === -1) return null;
-      const params = new URLSearchParams(text.slice(qIndex + 1));
+      const params = new URLSearchParams(uriCandidate.slice(qIndex + 1));
       const url = sanitizeInviteUrl(params.get('url'));
       const code = params.get('code') || undefined;
       const id = params.get('id') || undefined;
@@ -130,7 +128,9 @@ export function parsePairingInvite(raw: string): ParsedPairingInvite | null {
   if (text.startsWith('{') && text.endsWith('}')) {
     try {
       const obj = JSON.parse(text) as Record<string, unknown>;
-      const url = typeof obj.hostUrl === 'string' ? obj.hostUrl : typeof obj.url === 'string' ? obj.url : undefined;
+      const rawUrl = typeof obj.hostUrl === 'string' ? obj.hostUrl : typeof obj.url === 'string' ? obj.url : undefined;
+      const url = sanitizeInviteUrl(rawUrl);
+      if (rawUrl && !url) return null;
       const code = typeof obj.pairingCode === 'string' ? obj.pairingCode : typeof obj.code === 'string' ? obj.code : undefined;
       const id = typeof obj.instanceId === 'string' ? obj.instanceId : undefined;
       const pin = typeof obj.certificatePin === 'string' ? obj.certificatePin : undefined;
@@ -139,9 +139,9 @@ export function parsePairingInvite(raw: string): ParsedPairingInvite | null {
         return {
           ...pairUri,
           ...(url ? { baseUrl: url } : {}),
-          ...(code ? { pairingCode: code } : {}),
+          ...(code && /^\d{8}$/.test(code) ? { pairingCode: code } : {}),
           ...(id ? { instanceId: id } : {}),
-          ...(pin ? { certificatePin: pin } : {}),
+          ...(pin ? { certificatePin: pin.replaceAll(':', '').toLowerCase() } : {}),
         };
       }
       if (!url && !code && !pin) return null;
@@ -162,6 +162,174 @@ export function parsePairingInvite(raw: string): ParsedPairingInvite | null {
   }
 
   return null;
+}
+
+export interface PairRaceResult {
+  result: {
+    ok: true;
+    instanceId: string;
+    deviceId: string;
+    deviceToken: string;
+    certificatePin: string | null;
+  };
+  winningUrl: string;
+  triedUrls: string[];
+}
+
+export function collectPairingCandidateUrls(
+  primaryUrl?: string | null,
+  routes?: HostRoutes | null,
+): string[] {
+  const ordered: Array<{ url: string; priority: number }> = [];
+  const push = (raw: string | undefined | null, priority: number) => {
+    if (!raw) return;
+    try {
+      const normalized = normalizeBaseUrl(raw);
+      ordered.push({ url: normalized, priority });
+    } catch {
+      // Skip invalid candidate URLs.
+    }
+  };
+  if (routes) {
+    push(routes.lan, 0);
+    push(routes.easytier, 1);
+    push(routes.relay, 2);
+    push(routes.tunnel, 3);
+  }
+  if (primaryUrl) {
+    const kind = inferRouteKind(primaryUrl);
+    const prio = kind === 'lan' ? 0 : kind === 'easytier' ? 1 : kind === 'relay' ? 2 : 3;
+    push(primaryUrl, prio);
+  }
+  ordered.sort((a, b) => a.priority - b.priority);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of ordered) {
+    if (seen.has(item.url)) continue;
+    seen.add(item.url);
+    out.push(item.url);
+  }
+  return out;
+}
+
+export async function racePairAcrossRoutes(opts: {
+  primaryUrl?: string | null;
+  routes?: HostRoutes | null;
+  routePrefix?: string;
+  pairingCode: string;
+  pairingNonce: string;
+  deviceName: string;
+  timeoutMs?: number;
+  staggerMs?: number;
+  fetchImpl?: typeof fetch;
+}): Promise<PairRaceResult> {
+  const candidates = collectPairingCandidateUrls(opts.primaryUrl, opts.routes);
+  if (candidates.length === 0) {
+    throw new Error('未找到可用的 Host 地址');
+  }
+  const routePrefix = opts.routePrefix || DEFAULT_ROUTE_PREFIX;
+  const timeoutMs = opts.timeoutMs ?? 10_000;
+  const staggerMs = opts.staggerMs ?? 180;
+  const controllers = candidates.map(() => new AbortController());
+  const errors: Array<{ url: string; err: unknown }> = [];
+
+  const hasLocal = candidates.some(u => {
+    const k = inferRouteKind(u);
+    return k === 'lan' || k === 'easytier';
+  });
+
+  const abortAllExcept = (winnerIdx: number) => {
+    controllers.forEach((ctrl, idx) => {
+      if (idx !== winnerIdx && !ctrl.signal.aborted) {
+        ctrl.abort();
+      }
+    });
+  };
+
+  return await new Promise<PairRaceResult>((resolve, reject) => {
+    let settled = false;
+    let remaining = candidates.length;
+    const timers: Array<ReturnType<typeof setTimeout>> = [];
+
+    const clearTimers = () => {
+      for (const t of timers) clearTimeout(t);
+    };
+
+    const onAttemptFail = (url: string, err: unknown) => {
+      errors.push({ url, err });
+      remaining -= 1;
+      if (remaining > 0 || settled) return;
+      settled = true;
+      clearTimers();
+      const authErr = errors.find(
+        e => e.err instanceof BridgeApiError && e.err.status >= 400 && e.err.status < 500,
+      );
+      if (authErr && authErr.err instanceof Error) {
+        reject(authErr.err);
+        return;
+      }
+      if (candidates.length === 1 && errors[0]?.err instanceof Error) {
+        reject(errors[0].err);
+        return;
+      }
+      const nonTimeoutErr = errors.find(
+        e => e.err instanceof BridgeApiError && e.err.code !== 'timeout',
+      );
+      if (nonTimeoutErr && nonTimeoutErr.err instanceof BridgeApiError) {
+        reject(nonTimeoutErr.err);
+        return;
+      }
+      reject(
+        new BridgeApiError(
+          0,
+          'timeout',
+          `已并发尝试 ${candidates.length} 条连接通道均超时或不可达，请确认电脑端 DSH Tether 服务与中继在线`,
+        ),
+      );
+    };
+
+    candidates.forEach((url, idx) => {
+      const kind = inferRouteKind(url);
+      const isRemote = kind === 'relay' || kind === 'tunnel';
+      const delay = hasLocal && isRemote ? staggerMs : 0;
+
+      const launch = () => {
+        if (settled || controllers[idx].signal.aborted) {
+          remaining -= 1;
+          return;
+        }
+        const client = new DshBridgeClient({
+          baseUrl: url,
+          routePrefix,
+          ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
+        });
+        void client
+          .pair({
+            pairingCode: opts.pairingCode,
+            pairingNonce: opts.pairingNonce,
+            deviceName: opts.deviceName,
+            signal: controllers[idx].signal,
+            timeoutMs,
+          })
+          .then(result => {
+            if (settled) return;
+            settled = true;
+            clearTimers();
+            abortAllExcept(idx);
+            resolve({ result, winningUrl: url, triedUrls: candidates });
+          })
+          .catch(err => {
+            onAttemptFail(url, err);
+          });
+      };
+
+      if (delay > 0) {
+        timers.push(setTimeout(launch, delay));
+      } else {
+        launch();
+      }
+    });
+  });
 }
 
 export function normalizeRouteMode(mode: unknown): RouteMode {
@@ -455,7 +623,7 @@ export async function probeAllEndpoints(
       if (!ep.enabled || !candidateIds.has(ep.id)) {
         return { endpointId: ep.id, url: ep.url, ok: false, skipped: true, latencyMs: 0 };
       }
-      const perTimeout = opts?.ledger ? Math.max(timeoutMs, opts.ledger.getBudgets(ep.url).probeMs) : timeoutMs;
+      const perTimeout = opts?.ledger ? Math.min(timeoutMs, opts.ledger.getBudgets(ep.url).probeMs) : timeoutMs;
       const result = await probeSingleEndpoint(profile.routePrefix, ep, token, perTimeout);
       if (opts?.ledger) {
         if (result.ok) {
@@ -630,9 +798,10 @@ export class DshBridgeClient {
     const isWrite = method === 'POST' && suffix !== 'pair';
     const budgets = this.getBudgets?.(this.baseUrl);
     const effectiveTimeoutMs = timeoutMs ?? (isWrite ? (budgets?.writeGraceMs ?? 30_000) : (budgets?.requestMs ?? 15_000));
-    const maxAttempts = !isWrite && suffix !== 'instance' ? 2 : 1;
+    const maxAttempts = !isWrite && suffix !== 'instance' && suffix !== 'pair' ? 2 : 1;
 
     let response!: Response;
+    let text = '';
     let latencyMs = 0;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       const ctrl = new AbortController();
@@ -657,6 +826,8 @@ export class DshBridgeClient {
           ...(body === undefined ? {} : { body: JSON.stringify(body) }),
           signal: ctrl.signal,
         });
+        text = await response.text();
+        if (ctrl.signal.aborted) throw new Error('请求已取消');
         latencyMs = Date.now() - startedAt;
         if (response.status >= 502 && response.status <= 504 && attempt + 1 < maxAttempts && !signal?.aborted) {
           await new Promise(resolve => setTimeout(resolve, 250));
@@ -687,16 +858,15 @@ export class DshBridgeClient {
 
     if (response.status >= 500) {
       this.onNetworkResult?.({ baseUrl: this.baseUrl, ok: false, latencyMs, isWrite, error: `HTTP ${response.status}` });
-    } else if (response.ok) {
-      this.onNetworkResult?.({ baseUrl: this.baseUrl, ok: true, latencyMs, isWrite });
     }
 
-    const text = await response.text();
     let json: Record<string, unknown> = {};
-    if (text) {
+    if (text || response.ok) {
       try {
         json = JSON.parse(text) as Record<string, unknown>;
+        if (!json || typeof json !== 'object' || Array.isArray(json)) throw new Error('invalid response');
       } catch {
+        if (response.ok) this.onNetworkResult?.({ baseUrl: this.baseUrl, ok: false, latencyMs, isWrite, error: 'invalid-response' });
         throw new BridgeApiError(response.status, 'invalid-response', `服务器返回非 JSON 响应 (${response.status})`);
       }
     }
@@ -708,10 +878,17 @@ export class DshBridgeClient {
         error.message || `请求失败 (${response.status})`,
       );
     }
+    this.onNetworkResult?.({ baseUrl: this.baseUrl, ok: true, latencyMs, isWrite });
     return json as T;
   }
 
-  pair(params: { pairingCode: string; pairingNonce: string; deviceName: string; signal?: AbortSignal }) {
+  pair(params: {
+    pairingCode: string;
+    pairingNonce: string;
+    deviceName: string;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }) {
     return this.request<{
       ok: true;
       instanceId: string;
@@ -727,6 +904,7 @@ export class DshBridgeClient {
         deviceName: params.deviceName.trim() || 'android-client',
       },
       signal: params.signal,
+      timeoutMs: params.timeoutMs,
     });
   }
 
@@ -749,17 +927,17 @@ export class DshBridgeClient {
       const firstMs = Date.now() - start;
       // On high-RTT WAN/relay links, the first call includes cold TCP + TLS 1.3 handshake (~2 RTT extra).
       // Run one immediate follow-up on the pooled keep-alive socket to report true steady-state RTT.
-      if (firstMs >= 450 && timeoutMs - firstMs >= 800 && !ctrl.signal.aborted) {
+      if (!ctrl.signal.aborted) {
         const warmStart = Date.now();
         try {
           await this.instance(ctrl.signal);
           const warmMs = Date.now() - warmStart;
-          return { ok: true, latencyMs: Math.min(firstMs, warmMs), coldMs: firstMs };
+          return { ok: true, latencyMs: warmMs, coldMs: firstMs };
         } catch {
-          return { ok: true, latencyMs: firstMs };
+          return { ok: false, latencyMs: Date.now() - start, coldMs: firstMs, error: '稳态测速失败' };
         }
       }
-      return { ok: true, latencyMs: firstMs };
+      return { ok: false, latencyMs: firstMs, coldMs: firstMs, error: '连接超时' };
     } catch (err) {
       const isAbort = err instanceof Error && err.name === 'AbortError';
       const error = isAbort
@@ -1160,6 +1338,41 @@ export class DshBridgeClient {
     });
   }
 
+  getContextLimit(
+    sessionId: string,
+    selection?: { provider?: string; model?: string } | null,
+    signal?: AbortSignal,
+  ) {
+    const qs = new URLSearchParams({ sessionId });
+    if (selection?.provider && selection?.model) {
+      qs.set('provider', selection.provider);
+      qs.set('model', selection.model);
+    }
+    return this.request<import('./types.ts').ContextLimitState>(`context-limit?${qs.toString()}`, {
+      method: 'GET',
+      signal,
+    });
+  }
+
+  setContextLimit(params: {
+    sessionId: string;
+    provider?: string;
+    model?: string;
+    limit: number | null;
+    signal?: AbortSignal;
+  }) {
+    return this.request<import('./types.ts').ContextLimitState>('context-limit', {
+      method: 'POST',
+      body: {
+        sessionId: params.sessionId,
+        ...(params.provider ? { provider: params.provider } : {}),
+        ...(params.model ? { model: params.model } : {}),
+        limit: params.limit,
+      },
+      signal: params.signal,
+    });
+  }
+
   private async openSse(
     url: string,
     signal: AbortSignal,
@@ -1187,15 +1400,18 @@ export class DshBridgeClient {
       // prefer XHR incremental delivery unless caller injected a mock fetchImpl.
       if (!this.hasCustomFetch && typeof XMLHttpRequest === 'function') {
         const budgets = this.getBudgets?.(this.baseUrl);
-        await consumeSseWithXhr(
-          url,
-          headers,
-          msg => handleMessage(msg.event, msg.data),
-          signal,
-          status => new BridgeApiError(status, errorCode, `${errorLabel} (${status})`),
-          budgets?.sseSilentMs ?? 35_000,
-          budgets?.sseConnectMs ?? 8_000,
-        );
+        while (!signal.aborted) {
+          const reason = await consumeSseWithXhr(
+            url,
+            headers,
+            msg => handleMessage(msg.event, msg.data),
+            signal,
+            status => new BridgeApiError(status, errorCode, `${errorLabel} (${status})`),
+            budgets?.sseSilentMs ?? 35_000,
+            budgets?.sseConnectMs ?? 8_000,
+          );
+          if (reason !== 'rotated') break;
+        }
         return;
       }
       const response = await this.fetchImpl(url, { method: 'GET', headers, signal });
@@ -1238,11 +1454,16 @@ export class DshBridgeClient {
       url,
       params.signal,
       (event, data) => {
-        try {
-          const parsed = JSON.parse(data) as SessionFollowFrame;
-          onFrame({ ...parsed, type: parsed.type || event });
-        } catch {
-          // Ignore malformed frame lines to keep the stream alive.
+        let parsed: Record<string, unknown>;
+        try { parsed = JSON.parse(data); } catch { return; }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+        const type = typeof parsed.type === 'string' ? parsed.type : event;
+        if (type === 'snapshot' || type === 'assistant-stream' || type === 'event' || type === 'session/heartbeat') {
+          if (type === 'snapshot' && !Number.isSafeInteger(parsed.cursor)) return;
+          if (type === 'event' && !Number.isSafeInteger((parsed.event as { seq?: number })?.seq)) return;
+          onFrame({ ...parsed, type } as SessionFollowFrame);
+        } else {
+          onFrame({ type: 'unknown', wireType: type });
         }
       },
       'follow-failed',

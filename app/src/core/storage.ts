@@ -1,13 +1,11 @@
 import type {
   AppPreferences,
-  BookmarkItem,
   FontScalePreset,
   HostProfile,
-  NoteItem,
   NotificationSettings,
   ThemeMode,
 } from './types.ts';
-import { getProfileEndpoints, mergeDiscoveredEndpoints, normalizeRouteMode } from './client.ts';
+import { sanitizeInviteUrl, getProfileEndpoints, mergeDiscoveredEndpoints, normalizeRouteMode } from './client.ts';
 import { getBootstrapEndpoints } from './hostDefaults.ts';
 import { DEFAULT_NOTIFICATION_SETTINGS } from './notifications.ts';
 
@@ -19,10 +17,10 @@ export const DEFAULT_APP_PREFERENCES: AppPreferences = {
 };
 
 export const FONT_SCALE_PX: Record<FontScalePreset, number> = {
-  small: 13.5,
-  standard: 15,
-  large: 16.5,
-  xlarge: 18,
+  small: 14,
+  standard: 16,
+  large: 18,
+  xlarge: 20,
 };
 
 export const STORAGE_KEYS = {
@@ -33,8 +31,6 @@ export const STORAGE_KEYS = {
   theme: 'dsh.theme.v1',
   preferences: 'dsh.preferences.v1',
   lastChat: 'dsh.lastChat.v1',
-  bookmarks: 'dsh.bookmarks.v1',
-  notes: 'dsh.notes.v1',
   drafts: 'dsh.drafts.v1',
 } as const;
 
@@ -54,12 +50,13 @@ export function sanitizeProfiles(raw: unknown): HostProfile[] {
         Boolean(item)
         && typeof item === 'object'
         && typeof (item as HostProfile).instanceId === 'string'
-        && typeof (item as HostProfile).baseUrl === 'string'
+        && Boolean((item as HostProfile).instanceId.trim())
+        && Boolean(sanitizeInviteUrl((item as HostProfile).baseUrl))
         && typeof (item as HostProfile).deviceId === 'string'
       );
     })
     .map(profile => {
-      const rawEndpoints = getProfileEndpoints(profile);
+      const rawEndpoints = getProfileEndpoints(profile).filter(ep => sanitizeInviteUrl(ep.url));
       const bootstrap = getBootstrapEndpoints(profile.instanceId);
       const endpoints =
         bootstrap.length > 0
@@ -69,6 +66,8 @@ export function sanitizeProfiles(raw: unknown): HostProfile[] {
       const matched = endpoints.find(ep => ep.url === profile.baseUrl);
       return {
         ...profile,
+        label: typeof profile.label === 'string' ? profile.label : profile.instanceId,
+        routePrefix: typeof profile.routePrefix === 'string' && profile.routePrefix.startsWith('/') ? profile.routePrefix : '/api/companion/v1',
         endpoints,
         routeMode,
         ...(matched ? { activeEndpointId: matched.id } : {}),
@@ -110,20 +109,6 @@ export function mergeAppPreferences(raw: unknown): AppPreferences {
     restoreLastChat: typeof input.restoreLastChat === 'boolean' ? input.restoreLastChat : DEFAULT_APP_PREFERENCES.restoreLastChat,
     defaultSendMode: input.defaultSendMode === 'steer' ? 'steer' : 'queue',
   };
-}
-
-export function sanitizeBookmarks(raw: unknown): BookmarkItem[] {
-  if (!Array.isArray(raw)) return [];
-  return raw.filter((item): item is BookmarkItem =>
-    Boolean(item && typeof item === 'object' && typeof (item as BookmarkItem).id === 'string' && typeof (item as BookmarkItem).text === 'string'),
-  );
-}
-
-export function sanitizeNotes(raw: unknown): NoteItem[] {
-  if (!Array.isArray(raw)) return [];
-  return raw.filter((item): item is NoteItem =>
-    Boolean(item && typeof item === 'object' && typeof (item as NoteItem).id === 'string' && typeof (item as NoteItem).body === 'string'),
-  );
 }
 
 export function reorderProfiles(

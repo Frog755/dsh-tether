@@ -99,8 +99,8 @@ export function shouldRerankChannels(opts: {
   const now = opts.now ?? Date.now();
   if (opts.lastRankAt <= 0) return true;
   const baseInterval = opts.onLan ? HOME_RANK_MIN_INTERVAL_MS : OUTDOOR_RANK_MIN_INTERVAL_MS;
-  const mult = opts.stress === 'dead' ? 9 : opts.stress === 'shaky' ? 3 : 1;
-  return now - opts.lastRankAt >= baseInterval * mult;
+  const interval = opts.stress === 'dead' ? 5_000 : opts.stress === 'shaky' ? 12_000 : baseInterval;
+  return now - opts.lastRankAt >= interval;
 }
 
 export function formatRelativeTime(epochMs: number, now = Date.now()): string {
@@ -156,7 +156,8 @@ export class ChannelHealthLedger {
   }
 
   get(url: string): ChannelHealthEntry | undefined {
-    return this.entries.get(url);
+    const entry = this.entries.get(url);
+    return entry && { ...entry, samples: [...entry.samples] };
   }
 
   getSnapshot(): {

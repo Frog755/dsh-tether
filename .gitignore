@@ -8,7 +8,6 @@ node_modules/
 
 # Build / Expo / native generated artifacts
 .expo/
-app/android/
 app/ios/
 dist/
 web-build/
@@ -29,3 +28,9 @@ web-build/
 *.log
 .DS_Store
 Thumbs.db
+
+# Local review material, reference files and Python caches
+/.review/
+/reverse-apk/
+__pycache__/
+*.py[cod]

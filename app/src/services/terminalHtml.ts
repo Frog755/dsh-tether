@@ -1,3 +1,9 @@
+import {
+  clampTerminalFontSize,
+  DEFAULT_TERMINAL_FONT_SIZE,
+  MAX_TERMINAL_FONT_SIZE,
+  MIN_TERMINAL_FONT_SIZE,
+} from '../core/terminalKeys.ts';
 import type { ThemeMode } from '../core/types.ts';
 import { XTERM_CSS, XTERM_FIT_JS, XTERM_JS } from './xtermVendor.ts';
 
@@ -80,15 +86,21 @@ export function getTerminalPalette(mode: ThemeMode): TerminalPalette {
 
 /**
  * Self-contained 100% offline VT100/xterm.js terminal WebView HTML.
- * Embeds @xterm/xterm + @xterm/addon-fit locally (zero CDN requests) so it works
- * seamlessly across LAN, EasyTier private meshes, and 443 WSS relays.
+ * Embeds @xterm/xterm + @xterm/addon-fit locally with a strict offline CSP
+ * (zero CDN or external network requests) so it works reliably across LAN,
+ * private meshes, and 443 WSS relays.
  */
-export function buildTerminalHtml(initialFontSize = 13, initialMode: ThemeMode = 'dark'): string {
+export function buildTerminalHtml(
+  initialFontSize = DEFAULT_TERMINAL_FONT_SIZE,
+  initialMode: ThemeMode = 'dark',
+): string {
+  const safeFontSize = clampTerminalFontSize(initialFontSize);
   const initialPalette = getTerminalPalette(initialMode);
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';" />
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover" />
 <style>
 ${XTERM_CSS}
@@ -105,7 +117,7 @@ ${XTERM_CSS}
   #terminal-root {
     width: 100%;
     height: 100%;
-    padding: 6px 8px 4px 8px;
+    padding: 6px 10px 4px 10px;
     overflow: hidden;
   }
   .xterm {
@@ -136,6 +148,11 @@ ${XTERM_FIT_JS}
 </script>
 <script>
 (function() {
+  const MIN_FONT = ${MIN_TERMINAL_FONT_SIZE};
+  const MAX_FONT = ${MAX_TERMINAL_FONT_SIZE};
+  const PINCH_RESIZE_THROTTLE_MS = 100;
+  const POST_PINCH_FOCUS_COOLDOWN_MS = 260;
+
   const PALETTES = {
     dark: ${JSON.stringify(TERMINAL_DARK_PALETTE)},
     light: ${JSON.stringify(TERMINAL_LIGHT_PALETTE)},
@@ -147,25 +164,36 @@ ${XTERM_FIT_JS}
     }
   }
 
+  function countLines(text) {
+    if (!text) return 0;
+    const normalized = text.replace(/\\r\\n/g, '\\n').replace(/\\r/g, '\\n');
+    const trimmed = normalized.endsWith('\\n') ? normalized.slice(0, -1) : normalized;
+    if (!trimmed) return 1;
+    return trimmed.split('\\n').length;
+  }
+
   const root = document.getElementById('terminal-root');
   const TerminalCtor = window.Terminal;
   const FitAddonCtor = window.FitAddon && (window.FitAddon.FitAddon || window.FitAddon);
 
-  let currentFontSize = ${Math.max(10, Math.min(22, initialFontSize))};
+  let currentFontSize = ${safeFontSize};
   let currentMode = ${JSON.stringify(initialMode)};
+  let inputEnabled = false;
   let lastSizeKey = '';
   let lastScrollKey = '';
+  let lastHasSelection = false;
   let fitTimer = null;
 
   const term = new TerminalCtor({
     fontSize: currentFontSize,
     fontFamily: "ui-monospace, 'JetBrains Mono', 'SFMono-Regular', Menlo, Monaco, Consolas, monospace",
-    lineHeight: 1.28,
+    lineHeight: 1.35,
     letterSpacing: 0,
     cursorBlink: true,
     cursorStyle: 'bar',
     scrollback: 5000,
     convertEol: false,
+    disableStdin: true,
     macOptionIsMeta: true,
     allowProposedApi: false,
     theme: PALETTES[currentMode] || PALETTES.dark,
@@ -185,6 +213,16 @@ ${XTERM_FIT_JS}
       if (key !== lastScrollKey) {
         lastScrollKey = key;
         send({ type: 'scroll', atBottom: atBottom, isAlternate: isAlternate });
+      }
+    } catch (_) {}
+  }
+
+  function reportSelectionState() {
+    try {
+      const hasSel = Boolean(term.hasSelection() && term.getSelection().length > 0);
+      if (hasSel !== lastHasSelection) {
+        lastHasSelection = hasSel;
+        send({ type: 'selectionState', hasSelection: hasSel });
       }
     } catch (_) {}
   }
@@ -213,61 +251,136 @@ ${XTERM_FIT_JS}
   }
 
   term.onData(function(data) {
+    if (!inputEnabled) return;
     if (data) send({ type: 'input', data: data });
   });
 
   term.onScroll(reportScrollState);
   term.onWriteParsed(reportScrollState);
+  term.onSelectionChange(reportSelectionState);
   if (term.buffer && typeof term.buffer.onBufferChange === 'function') {
     term.buffer.onBufferChange(reportScrollState);
   }
 
-  // Smooth pinch-to-zoom font scaling inside the terminal viewport.
+  // Pinch-to-zoom font scaling with gesture ownership lock, rAF coalescing,
+  // 100ms throttled resize commits, touchcancel cleanup, and focus suppression.
+  let isPinching = false;
   let pinchStartDist = 0;
   let pinchStartFont = currentFontSize;
+  let pendingPinchFont = null;
+  let pinchRafId = 0;
+  let lastPinchResizeAt = 0;
+  let pinchResizeTimer = null;
+  let suppressFocusUntil = 0;
+
   function touchDist(touches) {
     const dx = touches[0].clientX - touches[1].clientX;
     const dy = touches[0].clientY - touches[1].clientY;
     return Math.sqrt(dx * dx + dy * dy);
   }
 
+  function scheduleThrottledPinchResize() {
+    const now = Date.now();
+    const elapsed = now - lastPinchResizeAt;
+    if (elapsed >= PINCH_RESIZE_THROTTLE_MS) {
+      lastPinchResizeAt = now;
+      if (pinchResizeTimer) {
+        clearTimeout(pinchResizeTimer);
+        pinchResizeTimer = null;
+      }
+      runFit(false);
+    } else if (!pinchResizeTimer) {
+      pinchResizeTimer = setTimeout(function() {
+        pinchResizeTimer = null;
+        lastPinchResizeAt = Date.now();
+        runFit(false);
+      }, PINCH_RESIZE_THROTTLE_MS - elapsed);
+    }
+  }
+
+  function flushPinchFont() {
+    pinchRafId = 0;
+    if (pendingPinchFont === null) return;
+    const next = pendingPinchFont;
+    pendingPinchFont = null;
+    if (next !== currentFontSize) {
+      currentFontSize = next;
+      term.options.fontSize = next;
+      send({ type: 'fontSize', fontSize: next, source: 'pinch' });
+      scheduleThrottledPinchResize();
+    }
+  }
+
+  function endPinchGesture() {
+    if (!isPinching) return;
+    isPinching = false;
+    pinchStartDist = 0;
+    suppressFocusUntil = Date.now() + POST_PINCH_FOCUS_COOLDOWN_MS;
+    if (pinchRafId) {
+      cancelAnimationFrame(pinchRafId);
+      flushPinchFont();
+    }
+    if (pinchResizeTimer) {
+      clearTimeout(pinchResizeTimer);
+      pinchResizeTimer = null;
+    }
+    requestAnimationFrame(function() {
+      runFit(false);
+    });
+  }
+
   root.addEventListener('touchstart', function(e) {
     if (e.touches && e.touches.length === 2) {
+      isPinching = true;
       pinchStartDist = touchDist(e.touches);
       pinchStartFont = currentFontSize;
+      lastPinchResizeAt = Date.now();
     }
   }, { passive: true });
 
   root.addEventListener('touchmove', function(e) {
-    if (e.touches && e.touches.length === 2 && pinchStartDist > 0) {
+    if (isPinching && e.touches && e.touches.length === 2 && pinchStartDist > 0) {
+      if (e.cancelable) e.preventDefault();
       const dist = touchDist(e.touches);
       const ratio = dist / pinchStartDist;
-      const next = Math.max(10, Math.min(22, Math.round(pinchStartFont * ratio)));
-      if (next !== currentFontSize) {
-        currentFontSize = next;
-        term.options.fontSize = next;
-        scheduleFit(30, false);
-        send({ type: 'fontSize', fontSize: next });
+      const next = Math.max(MIN_FONT, Math.min(MAX_FONT, Math.round(pinchStartFont * ratio)));
+      if (next !== currentFontSize && next !== pendingPinchFont) {
+        pendingPinchFont = next;
+        if (!pinchRafId) {
+          pinchRafId = requestAnimationFrame(flushPinchFont);
+        }
       }
+    }
+  }, { passive: false });
+
+  root.addEventListener('touchend', function(e) {
+    if (!e.touches || e.touches.length < 2) {
+      endPinchGesture();
     }
   }, { passive: true });
 
-  root.addEventListener('touchend', function(e) {
-    if (!e.touches || e.touches.length < 2) pinchStartDist = 0;
+  root.addEventListener('touchcancel', function() {
+    endPinchGesture();
   }, { passive: true });
 
-  // Tap to focus keyboard unless user has an active selection.
+  // Tap to focus keyboard only when input is enabled, not pinching, and no selection is active.
   root.addEventListener('click', function() {
+    if (!inputEnabled) return;
+    if (isPinching || Date.now() < suppressFocusUntil) return;
     if (!term.hasSelection()) {
       term.focus();
     }
   });
 
   if (typeof ResizeObserver === 'function') {
-    const ro = new ResizeObserver(function() { scheduleFit(45, false); });
+    const ro = new ResizeObserver(function() {
+      if (!isPinching) scheduleFit(45, false);
+    });
     ro.observe(root);
   }
-  window.addEventListener('resize', function() { scheduleFit(45, false); });
+  window.addEventListener('resize', function() {
+    if (!isPinching) scheduleFit(45, false);
+  });
 
   function getVisibleBufferText() {
     try {
@@ -288,6 +401,8 @@ ${XTERM_FIT_JS}
   window.__dshTerm = {
     reset: function(screenText) {
       term.reset();
+      lastHasSelection = false;
+      send({ type: 'selectionState', hasSelection: false });
       if (screenText) {
         const normalized =
           screenText.indexOf('\\r') === -1 && screenText.indexOf('\\x1b') === -1
@@ -307,7 +422,7 @@ ${XTERM_FIT_JS}
       term.write(chunk, reportScrollState);
     },
     setFontSize: function(px) {
-      const next = Math.max(10, Math.min(22, Math.round(px)));
+      const next = Math.max(MIN_FONT, Math.min(MAX_FONT, Math.round(px)));
       if (next === currentFontSize) return;
       currentFontSize = next;
       term.options.fontSize = next;
@@ -321,6 +436,13 @@ ${XTERM_FIT_JS}
       document.body.style.color = pal.foreground;
       term.options.theme = pal;
     },
+    setInputEnabled: function(enabled) {
+      inputEnabled = Boolean(enabled);
+      term.options.disableStdin = !inputEnabled;
+      if (!inputEnabled) {
+        term.blur();
+      }
+    },
     fit: function(force) {
       scheduleFit(35, Boolean(force));
     },
@@ -332,17 +454,39 @@ ${XTERM_FIT_JS}
       term.clear();
       reportScrollState();
     },
+    copySelection: function() {
+      const sel = term.getSelection() || '';
+      send({
+        type: 'copy',
+        source: 'selection',
+        text: sel,
+        lineCount: countLines(sel),
+      });
+    },
+    copyScreen: function() {
+      const visible = getVisibleBufferText();
+      send({
+        type: 'copy',
+        source: 'screen',
+        text: visible,
+        lineCount: countLines(visible),
+      });
+    },
     getSelection: function() {
       const sel = term.getSelection();
       if (sel && sel.length > 0) {
-        send({ type: 'selection', text: sel, source: 'selection' });
+        send({ type: 'copy', text: sel, source: 'selection', lineCount: countLines(sel) });
       } else {
         const visible = getVisibleBufferText();
-        send({ type: 'selection', text: visible, source: 'screen' });
+        send({ type: 'copy', text: visible, source: 'screen', lineCount: countLines(visible) });
       }
     },
-    focus: function() { term.focus(); },
-    blur: function() { term.blur(); },
+    focus: function() {
+      if (inputEnabled) term.focus();
+    },
+    blur: function() {
+      term.blur();
+    },
   };
 
   setTimeout(function() {

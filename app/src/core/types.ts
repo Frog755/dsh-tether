@@ -121,6 +121,7 @@ export interface SessionSummary {
   agentPreset?: string;
   updatedAt?: number;
   running?: boolean;
+  hasPendingInput?: boolean;
   blank?: boolean;
   agentAvailable?: boolean;
   formatStatus?: 'current' | 'migration-required';
@@ -213,6 +214,18 @@ export interface ModelsResponse {
   providers: ProviderModels[];
 }
 
+export interface ContextLimitState {
+  ok: true;
+  instanceId: string;
+  sessionId: string;
+  provider: string | null;
+  model: string | null;
+  key: string | null;
+  limit: number | null;
+  declared: number | null;
+  scope: 'session' | 'model' | 'default';
+}
+
 export interface CommandEntry {
   definitionId?: string;
   name: string;
@@ -236,7 +249,7 @@ export interface ImageAttachment {
 }
 
 export interface SessionEventRecord {
-  type: 'event' | string;
+  type: 'event';
   event?: {
     type: string;
     seq: number;
@@ -258,15 +271,20 @@ export interface AssistantStreamChunk {
 }
 
 export interface AssistantStreamFrame {
-  type: 'start' | 'chunk' | 'end' | string;
+  type: 'start' | 'chunk' | 'end' | 'unknown';
   attemptId?: string;
   chunk?: AssistantStreamChunk;
   outcome?: { kind: string; eventType?: string; seq?: number };
   [key: string]: unknown;
 }
 
-export interface SessionFollowFrame {
-  type: 'snapshot' | 'event' | 'assistant-stream' | string;
+export type SessionFollowFrame = (
+  | { type: 'snapshot' }
+  | { type: 'event' }
+  | { type: 'assistant-stream' }
+  | { type: 'session/heartbeat' }
+  | { type: 'unknown'; wireType: string }
+) & {
   cursor?: number;
   records?: SessionEventRecord[];
   hasMore?: boolean;
@@ -414,25 +432,6 @@ export interface LastChatRef {
   sessionId: string;
   title?: string;
   cwd?: string;
-}
-
-export interface BookmarkItem {
-  id: string;
-  instanceId: string;
-  sessionId: string;
-  sessionTitle: string;
-  text: string;
-  createdAt: number;
-}
-
-export interface NoteItem {
-  id: string;
-  /** Instance the note was written against (informational; notes stay on this phone). */
-  instanceId: string;
-  title: string;
-  body: string;
-  createdAt: number;
-  updatedAt: number;
 }
 
 export interface WorkspaceFileEntry {

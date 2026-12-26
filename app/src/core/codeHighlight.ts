@@ -323,12 +323,11 @@ function tokenizeHtmlLine(line: string, inBlockComment: boolean): { tokens: Code
 }
 
 /**
- * Lightweight, 100% offline, cross-line block-comment aware syntax highlighter.
- * Designed for instant rendering inside a virtualized React Native FlatList.
+ * Offline syntax highlighting with cross-line comment handling and a plain-text fallback.
  */
 export function highlightCodeLines(content: string, language: HighlightLanguage): CodeToken[][] {
   const lines = content.split('\n');
-  if (language === 'plain') {
+  if (language === 'plain' || content.length > 1_048_576 || lines.some(line => line.length > 16_384)) {
     return lines.map(line => [{ text: line, kind: 'plain' }]);
   }
   if (language === 'markdown') {

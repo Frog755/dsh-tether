@@ -1,13 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { SseParser } from '../src/core/sse.ts';
+import { SseParser, consumeSseWithXhr } from '../src/core/sse.ts';
 import {
+  applySlashSelection,
   backfillFromCut,
   buildDisplayMessages,
   createSessionSyncState,
   deriveTurnActivity,
+  extractSlashTrigger,
   filterSlashCommands,
+  formatContextLimit,
   ingestFollowFrame,
+  parseContextLimitInput,
   resolveSessionStatus,
 } from '../src/core/sync.ts';
 import {
@@ -16,10 +20,12 @@ import {
   CHANNEL_INTERACTIONS,
   DEFAULT_NOTIFICATION_SETTINGS,
   extractTurnEndStatus,
+  finishNotification,
   NotificationDeduplicator,
 } from '../src/core/notifications.ts';
 import {
   BridgeApiError,
+  collectPairingCandidateUrls,
   DshBridgeClient,
   endpointsFromHostRoutes,
   mergeDiscoveredEndpoints,
@@ -27,6 +33,7 @@ import {
   parsePairingInvite,
   pickBestEndpoint,
   pickBestRoute,
+  racePairAcrossRoutes,
 } from '../src/core/client.ts';
 import {
   ChannelHealthLedger,
@@ -155,7 +162,7 @@ test('filterSlashCommands supports prefix, substring, and fuzzy matching', () =>
   assert.deepEqual(filterSlashCommands(commands, '/mod').map(c => c.name), ['model']);
 });
 
-test('NotificationDeduplicator enforces 5s per-session cooldown, parses real DSH events, and strips sensitive content', () => {
+test('NotificationDeduplicator tracks independent events, parses real DSH events, and strips sensitive content', () => {
   const dedup = new NotificationDeduplicator(5000);
   const first = dedup.evaluate(
     'host-a',
@@ -171,7 +178,7 @@ test('NotificationDeduplicator enforces 5s per-session cooldown, parses real DSH
   assert.equal(first.body, '「调试会话」执行出错');
   assert.equal(JSON.stringify(first).includes('do-not-leak'), false);
 
-  // Passive turn-end duplicate within 5s is throttled
+  // A distinct turn within 5s must still be delivered
   const passiveThrottled = dedup.evaluate(
     'host-a',
     'session-1',
@@ -179,7 +186,7 @@ test('NotificationDeduplicator enforces 5s per-session cooldown, parses real DSH
     DEFAULT_NOTIFICATION_SETTINGS,
     2500,
   );
-  assert.equal(passiveThrottled, null);
+  assert.ok(passiveThrottled);
 
   // Urgent approval supersedes passive cooldown
   const urgentAllowed = dedup.evaluate(
@@ -194,7 +201,7 @@ test('NotificationDeduplicator enforces 5s per-session cooldown, parses real DSH
   assert.equal(urgentAllowed.channelId, CHANNEL_INTERACTIONS);
   assert.equal(urgentAllowed.body, '「调试会话」请求执行 shell');
 
-  // Rapid duplicate urgent event within 5s is throttled
+  // A distinct urgent event within 5s must still be delivered
   const urgentThrottled = dedup.evaluate(
     'host-a',
     'session-1',
@@ -202,7 +209,7 @@ test('NotificationDeduplicator enforces 5s per-session cooldown, parses real DSH
     DEFAULT_NOTIFICATION_SETTINGS,
     4000,
   );
-  assert.equal(urgentThrottled, null);
+  assert.ok(urgentThrottled);
 
   // Real DSH question via tool/call ask_user_question after cooldown
   const questionNote = dedup.evaluate(
@@ -260,7 +267,7 @@ test('NotificationDeduplicator enforces 5s per-session cooldown, parses real DSH
     'dsh-19292',
   );
   assert.ok(trans);
-  assert.equal(trans.body, '「后端构建」（dsh-19292）已完成');
+  assert.equal(trans.body, '「后端构建」（dsh-19292）已结束');
   assert.equal(extractTurnEndStatus({ reason: { kind: 'aborted' } }), 'aborted');
   assert.equal(buildTestNotification().channelId, CHANNEL_INTERACTIONS);
 });
@@ -448,7 +455,7 @@ test('ChannelHealthLedger enforces backoff thresholds, resume grace, adaptive ti
   // Rerank interval respects LAN (180s) vs WAN (20s) and stress multipliers (1/3/9)
   assert.equal(shouldRerankChannels({ endpointCount: 2, onLan: false, stress: 'good', lastRankAt: t0, now: t0 + 19_000 }), false);
   assert.equal(shouldRerankChannels({ endpointCount: 2, onLan: false, stress: 'good', lastRankAt: t0, now: t0 + 21_000 }), true);
-  assert.equal(shouldRerankChannels({ endpointCount: 2, onLan: false, stress: 'shaky', lastRankAt: t0, now: t0 + 50_000 }), false);
+  assert.equal(shouldRerankChannels({ endpointCount: 2, onLan: false, stress: 'shaky', lastRankAt: t0, now: t0 + 50_000 }), true);
   assert.equal(shouldRerankChannels({ endpointCount: 2, onLan: true, stress: 'good', lastRankAt: t0, now: t0 + 120_000 }), false);
   assert.equal(shouldRerankChannels({ endpointCount: 2, onLan: true, stress: 'good', lastRankAt: t0, now: t0 + 185_000 }), true);
 });
@@ -645,7 +652,7 @@ test('sync state machine preserves contiguous cursor on out-of-order events and 
   assert.equal(state.confirmedCursor, 5);
 });
 
-test('sync state machine backfills partial initial snapshot tail and clears snapshotCut on backfill error', async () => {
+test('sync state machine backfills partial initial snapshot tail and keeps snapshotCut on backfill error', async () => {
   const partial = createSessionSyncState('host-a', 'session-partial');
   const res = ingestFollowFrame(partial, {
     type: 'snapshot',
@@ -669,12 +676,14 @@ test('sync state machine backfills partial initial snapshot tail and clears snap
       { throughSeq: res.throughSeq, afterSeq: res.afterSeq },
     ),
   );
-  assert.equal(partial.snapshotCut, null);
+  assert.equal(partial.snapshotCut, 10);
+  assert.equal(partial.phase, 'incomplete');
   const live = ingestFollowFrame(partial, {
     type: 'event',
     event: { type: 'assistant/message', seq: 11, data: {} },
   });
-  assert.equal(live.inserted, true);
+  assert.equal(live.inserted, false);
+  assert.equal(partial.liveBuffer.length, 1);
 });
 
 test('parsePairingInvite rejects non-HTTPS non-loopback deep-links and code-only deep-links', () => {
@@ -711,4 +720,243 @@ test('reorderProfiles moves host profiles immutably and ignores invalid indices'
   assert.equal(reorderProfiles(list, 0, 5), list);
   const single = [makeHost('only')];
   assert.equal(reorderProfiles(single, 0, 0), single);
+});
+
+test('extractSlashTrigger & applySlashSelection preserve existing text and dismiss after space', () => {
+  const cmds = [
+    { definitionId: '1', name: 'reframe', description: 'reframe prompt' },
+    { definitionId: '2', name: 'compact', description: 'compact context' },
+    { definitionId: '3', name: 'multi-agent', description: 'multi agent' },
+  ];
+
+  // Mid-sentence `/` trigger works and does not trigger on URLs
+  assert.deepEqual(extractSlashTrigger('帮我用 /ref'), { start: 4, end: 8, query: 'ref' });
+  assert.equal(extractSlashTrigger('看这个 https://a.com/ref'), null);
+  assert.equal(extractSlashTrigger('/reframe '), null); // dismissed once space is typed
+
+  // Mid-sentence filter works
+  assert.deepEqual(filterSlashCommands(cmds, '请先用 /ref').map(c => c.name), ['reframe']);
+  assert.deepEqual(filterSlashCommands(cmds, '/reframe '), []);
+
+  // Selecting from slash popup replaces only trigger token, preserving prefix & suffix
+  const mid = applySlashSelection('请帮我用 /ref 优化一下', 'reframe', 9);
+  assert.equal(mid.text, '请帮我用 /reframe 优化一下');
+  assert.equal(mid.cursor, '请帮我用 /reframe'.length);
+
+  // Selecting from `+` panel without typing `/` inserts at cursor without wiping existing text
+  const fromPlus = applySlashSelection('先把前面这段话留着', 'multi-agent', 9);
+  assert.equal(fromPlus.text, '先把前面这段话留着 /multi-agent ');
+});
+
+test('parseContextLimitInput & formatContextLimit match Web dsh-context-limit rules', () => {
+  assert.equal(formatContextLimit(131072), '128K');
+  assert.equal(formatContextLimit(1048576), '1M');
+  assert.equal(parseContextLimitInput('200K', 1048576).value, 204800);
+  assert.equal(parseContextLimitInput('1.5M').value, 1572864);
+  assert.equal(parseContextLimitInput('131,072', 1048576).value, 131072);
+  assert.ok(parseContextLimitInput('1.5').error);
+  assert.ok(parseContextLimitInput('0').error);
+  assert.ok(parseContextLimitInput('1M', 1048576).error);
+});
+
+test('parsePairingInvite extracts embedded pairing URI from surrounding text', () => {
+  const raw = '请复制配对链接：dshnative://pair?v=1&url=https%3A%2F%2F192.168.110.75%3A39841&code=12345678&relay=https%3A%2F%2Fbridge-9292.example.com 然后打开 Tether';
+  const parsed = parsePairingInvite(raw);
+  assert.ok(parsed);
+  assert.equal(parsed.baseUrl, 'https://192.168.110.75:39841');
+  assert.equal(parsed.pairingCode, '12345678');
+  assert.equal(parsed.routes?.relay, 'https://bridge-9292.example.com');
+});
+
+test('collectPairingCandidateUrls orders routes by locality and deduplicates', () => {
+  const urls = collectPairingCandidateUrls('https://192.168.110.75:39841/', {
+    tunnel: 'https://abc.trycloudflare.com',
+    relay: 'https://bridge-9292.example.com',
+    easytier: 'https://10.91.91.91:39841',
+    lan: 'https://192.168.110.75:39841',
+  });
+  assert.deepEqual(urls, [
+    'https://192.168.110.75:39841',
+    'https://10.91.91.91:39841',
+    'https://bridge-9292.example.com',
+    'https://abc.trycloudflare.com',
+  ]);
+});
+
+test('racePairAcrossRoutes falls back to relay when LAN blackholes and aborts losing attempts', async () => {
+  let lanAborted = false;
+  const fakeFetch: typeof fetch = (input, init) => {
+    const url = String(input);
+    if (url.startsWith('https://192.168.110.75:39841')) {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          lanAborted = true;
+          const err = new Error('aborted');
+          err.name = 'AbortError';
+          reject(err);
+        });
+      });
+    }
+    if (url.startsWith('https://bridge-9292.example.com')) {
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            ok: true,
+            instanceId: 'dsh-9292',
+            deviceId: 'dev-1',
+            deviceToken: 'tok-123',
+            certificatePin: null,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      );
+    }
+    return Promise.reject(new Error('unexpected url'));
+  };
+
+  const res = await racePairAcrossRoutes({
+    primaryUrl: 'https://192.168.110.75:39841',
+    routes: {
+      lan: 'https://192.168.110.75:39841',
+      relay: 'https://bridge-9292.example.com',
+    },
+    pairingCode: '12345678',
+    pairingNonce: 'nonce-1',
+    deviceName: 'Android',
+    timeoutMs: 2000,
+    staggerMs: 20,
+    fetchImpl: fakeFetch,
+  });
+
+  assert.equal(res.winningUrl, 'https://bridge-9292.example.com');
+  assert.equal(res.result.deviceToken, 'tok-123');
+  assert.equal(lanAborted, true);
+});
+
+test('racePairAcrossRoutes surfaces authoritative 401 over network timeout', async () => {
+  const fakeFetch: typeof fetch = (input, init) => {
+    const url = String(input);
+    if (url.startsWith('https://192.168.110.75:39841')) {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          const err = new Error('aborted');
+          err.name = 'AbortError';
+          reject(err);
+        });
+      });
+    }
+    return Promise.resolve(
+      new Response(
+        JSON.stringify({
+          ok: false,
+          error: { code: 'pairing-code-invalid', message: 'pairing code is invalid, expired, or already used' },
+        }),
+        { status: 401, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+  };
+
+  await assert.rejects(
+    racePairAcrossRoutes({
+      primaryUrl: 'https://192.168.110.75:39841',
+      routes: {
+        lan: 'https://192.168.110.75:39841',
+        relay: 'https://bridge-9292.example.com',
+      },
+      pairingCode: '00000000',
+      pairingNonce: 'nonce-2',
+      deviceName: 'Android',
+      timeoutMs: 120,
+      staggerMs: 10,
+      fetchImpl: fakeFetch,
+    }),
+    (err: unknown) => err instanceof BridgeApiError && err.status === 401 && err.code === 'pairing-code-invalid',
+  );
+});
+
+import { createRecordStore } from '../src/core/recordStore.ts';
+
+test('encrypted store adapter bounds UTF-8 chunks, serializes updates and keeps the last complete version', async () => {
+  const db = new Map<string, string>([['old', 'legacy']]);
+  let version = 0;
+  const store = createRecordStore({
+    getItemAsync: async key => db.get(key) ?? null,
+    setItemAsync: async (key, text) => {
+      assert.ok(Buffer.byteLength(text) <= 1950);
+      if (key === 'old.2.1') throw new Error('storage full');
+      db.set(key, text);
+    },
+    deleteItemAsync: async key => { db.delete(key); },
+  }, () => String(++version));
+  const large = '蓝鲸🐋'.repeat(1400);
+  assert.equal(await store.get('old'), 'legacy');
+  await store.set('old', large);
+  await assert.rejects(store.set('old', large + '!'), /storage full/);
+  assert.equal(await store.get('old'), large);
+  await Promise.all(['A','B','C'].map(s => store.update('new', old => (old ?? '') + s)));
+  assert.equal(await store.get('new'), 'ABC');
+});
+
+test('separate approvals remain actionable, failed scheduling can retry, duplicates stay suppressed', () => {
+  const d = new NotificationDeduplicator();
+  const note = (id: string, host = 'a') => d.evaluateInteraction(host, 's', {
+    interactionId: id, kind: 'approval', sessionId: 's', createdAt: 1,
+  }, DEFAULT_NOTIFICATION_SETTINGS, 123);
+  const first = note('one')!;
+  assert.ok(first);
+  assert.equal(note('one'), null);
+  assert.ok(note('two'));
+  assert.ok(note('one', 'b'));
+  finishNotification(first, false);
+  assert.ok(note('one'));
+});
+
+test('backfill resumes at the page limit and replays final events once', async () => {
+  const state = createSessionSyncState('h','s',1);
+  const snap = ingestFollowFrame(state, {type:'snapshot', cursor:4});
+  ingestFollowFrame(state, {type:'event', event:{seq:5, type:'turn/end'}});
+  const page = (seq: number) => ({instanceId:'h', hasMore:true, records:[{type:'event' as const, event:{type:'user/message',seq}}]});
+  const res = await backfillFromCut(state, async () => page(4), {...snap,maxPages:1});
+  assert.equal(res.truncated, true);
+  assert.equal(state.phase, 'incomplete');
+  assert.equal(state.snapshotCut, 4);
+  state.streamingText = 'pending';
+  const seen: number[] = [];
+  await backfillFromCut(state, async ({beforeSeq}) => { seen.push(beforeSeq!); return page(beforeSeq! - 1); }, snap);
+  assert.deepEqual(seen,[4,3]);
+  assert.equal(state.confirmedCursor,5);
+  assert.equal(state.streamingText,'');
+  assert.equal(state.phase,'live');
+  assert.deepEqual(state.gaps,[]);
+});
+
+test('synchronous XHR abort cannot turn a timeout or rotation into cancellation', async () => {
+  const original = globalThis.XMLHttpRequest;
+  let latest: Fake;
+  class Fake {
+    status = 200;
+    responseText = '';
+    onabort?: () => void;
+    onprogress?: () => void;
+    open() { latest = this; }
+    send() {}
+    abort() { this.onabort?.(); }
+  }
+  globalThis.XMLHttpRequest = Fake as unknown as typeof XMLHttpRequest;
+  try {
+    const open = (signal?: AbortSignal) => consumeSseWithXhr('https://example.test', {}, () => {}, signal, undefined, 15, 15);
+    await assert.rejects(open(), {reason:'connect-timeout'});
+    const heartbeat = open();
+    latest!.responseText = ': hi\n\n';
+    latest!.onprogress?.();
+    await assert.rejects(heartbeat, {reason:'heartbeat-timeout'});
+    const rotated = open();
+    latest!.responseText = ':' + ' '.repeat(2 * 1024 * 1024) + '\n\n';
+    latest!.onprogress?.();
+    assert.equal(await rotated, 'rotated');
+    const ctrl = new AbortController();
+    const cancelled = open(ctrl.signal);
+    ctrl.abort();
+    assert.equal(await cancelled,'cancelled');
+  } finally { globalThis.XMLHttpRequest = original; }
 });

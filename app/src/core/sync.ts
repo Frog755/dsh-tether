@@ -14,6 +14,7 @@ export interface SequenceGap {
 }
 
 export interface SessionSyncState {
+  phase: 'initializing' | 'backfilling' | 'live' | 'incomplete';
   readonly instanceId: string;
   readonly sessionId: string;
   /** Highest contiguous confirmed durable event sequence number (-1 before first event). */
@@ -30,6 +31,7 @@ export interface SessionSyncState {
   records: SessionEventRecord[];
   /** Buffered live events arriving with seq > C while backfill is in flight. */
   liveBuffer: SessionEventRecord[];
+  bufferedSeqs: Set<number>;
   /** Latest assistant streaming delta text not yet committed as a durable event. */
   streamingText: string;
   /** Latest assistant streaming reasoning delta text. */
@@ -53,6 +55,7 @@ export function recordSeq(record: SessionEventRecord): number | null {
 
 export function createSessionSyncState(instanceId: string, sessionId: string, confirmedCursor = -1): SessionSyncState {
   return {
+    phase: 'initializing',
     instanceId,
     sessionId,
     confirmedCursor,
@@ -62,6 +65,7 @@ export function createSessionSyncState(instanceId: string, sessionId: string, co
     seenKeys: new Set(),
     records: [],
     liveBuffer: [],
+    bufferedSeqs: new Set(),
     streamingText: '',
     streamingThinking: '',
     streamingActive: false,
@@ -84,15 +88,29 @@ function insertRecord(state: SessionSyncState, record: SessionEventRecord, isBac
   if (!isBackfill && state.confirmedCursor >= 0 && seq > state.confirmedCursor + 1) {
     state.gaps.push({ expectedFrom: state.confirmedCursor + 1, actualNext: seq });
   }
-  state.records.push(record);
-  state.records.sort((a, b) => (recordSeq(a) ?? 0) - (recordSeq(b) ?? 0));
+  const records = state.records;
+  if (!records.length || recordSeq(records[records.length - 1])! < seq) records.push(record);
+  else {
+    let lo = 0, hi = records.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (recordSeq(records[mid])! < seq) lo = mid + 1;
+      else hi = mid;
+    }
+    records.splice(lo, 0, record);
+    displayCache.delete(state);
+  }
   if (state.confirmedCursor < 0) {
     state.confirmedCursor = seq;
-  } else if (seq === state.confirmedCursor + 1 || (isBackfill && state.records.length === 1 && seq > state.confirmedCursor)) {
+  } else if (seq === state.confirmedCursor + 1) {
     state.confirmedCursor = seq;
   }
   while (state.seenKeys.has(eventDedupKey(state.instanceId, state.sessionId, state.confirmedCursor + 1))) {
     state.confirmedCursor++;
+  }
+  if (state.gaps.length) {
+    state.gaps = state.gaps.filter(gap => gap.actualNext > state.confirmedCursor);
+    for (const gap of state.gaps) gap.expectedFrom = state.confirmedCursor + 1;
   }
   if (state.oldestSeq === null || seq < state.oldestSeq) state.oldestSeq = seq;
   return true;
@@ -105,6 +123,31 @@ function clearStreaming(state: SessionSyncState) {
   state.streamingToolName = '';
 }
 
+function commitLive(state: SessionSyncState, record: SessionEventRecord) {
+  if (!insertRecord(state, record)) return false;
+  if (record.event?.type === 'assistant/message' || record.event?.type === 'turn/end') clearStreaming(state);
+  if (state.snapshotCut === null) state.phase = state.gaps.length ? 'incomplete' : 'live';
+  return true;
+}
+
+function replay(state: SessionSyncState, notify?: (record: SessionEventRecord) => void) {
+  state.snapshotCut = null;
+  state.phase = state.gaps.length ? 'incomplete' : 'live';
+  let count = 0;
+  state.bufferedSeqs.clear();
+  const pending = state.liveBuffer.splice(0).sort((a,b) => recordSeq(a)! - recordSeq(b)!);
+  for (const record of pending) {
+    if (commitLive(state, record)) {
+      count++;
+      notify?.(record);
+    }
+  }
+  return count;
+}
+
+type Recovery = { cut: number; after: number; before?: number; records: Map<number, SessionEventRecord>; generation: number };
+const recovery = new WeakMap<SessionSyncState, Recovery>();
+
 /**
  * Handle an incoming follow SSE frame.
  * Supports both real DSH 0.2.2/0.3.0 nested `assistant-stream.frame` chunks
@@ -115,7 +158,10 @@ export function ingestFollowFrame(
   frame: SessionFollowFrame,
 ): { needsBackfill: boolean; throughSeq: number; afterSeq: number; inserted: boolean } {
   if (frame.type === 'snapshot') {
-    const cut = typeof frame.cursor === 'number' && Number.isSafeInteger(frame.cursor) ? frame.cursor : -1;
+    const prior = recovery.get(state);
+    if (prior) prior.generation++;
+    const cursor = typeof frame.cursor === 'number' && Number.isSafeInteger(frame.cursor) ? frame.cursor : -1;
+    const cut = Math.max(cursor, state.snapshotCut ?? -1);
     const afterSeq = state.confirmedCursor;
     clearStreaming(state);
     if (typeof frame.hasMore === 'boolean') state.hasMoreHistory = frame.hasMore;
@@ -125,12 +171,14 @@ export function ingestFollowFrame(
       const maxLoaded = state.confirmedCursor;
       const needsBackfill = cut > maxLoaded;
       state.snapshotCut = needsBackfill ? cut : null;
-      if (!needsBackfill) state.liveBuffer = [];
+      if (needsBackfill) state.phase = 'backfilling';
+      else replay(state);
       return { needsBackfill, throughSeq: cut, afterSeq: maxLoaded, inserted: true };
     }
     const needsBackfill = cut > afterSeq;
     state.snapshotCut = needsBackfill ? cut : null;
-    if (!needsBackfill) state.liveBuffer = [];
+    if (needsBackfill) state.phase = 'backfilling';
+    else replay(state);
     return { needsBackfill, throughSeq: cut, afterSeq, inserted: false };
   }
 
@@ -138,13 +186,13 @@ export function ingestFollowFrame(
     const record: SessionEventRecord = { type: 'event', event: frame.event };
     const seq = recordSeq(record);
     if (state.snapshotCut !== null && seq !== null && seq > state.snapshotCut) {
-      state.liveBuffer.push(record);
+      if (!state.bufferedSeqs.has(seq)) {
+        state.bufferedSeqs.add(seq);
+        state.liveBuffer.push(record);
+      }
       return { needsBackfill: false, throughSeq: state.snapshotCut, afterSeq: state.confirmedCursor, inserted: false };
     }
-    if (frame.event.type === 'assistant/message' || frame.event.type === 'turn/end') {
-      clearStreaming(state);
-    }
-    const inserted = insertRecord(state, record);
+    const inserted = commitLive(state, record);
     return { needsBackfill: false, throughSeq: state.snapshotCut ?? state.confirmedCursor, afterSeq: state.confirmedCursor, inserted };
   }
 
@@ -197,12 +245,13 @@ export async function prependOlderPage(
     state.hasMoreHistory = false;
     return { applied: 0, hasMore: false };
   }
-  const page = await fetchPage({ beforeSeq: state.oldestSeq, maxMessages: pageSize });
+  const oldest = state.oldestSeq;
+  const page = await fetchPage({ beforeSeq: oldest, maxMessages: pageSize });
   let applied = 0;
   for (const record of page.records || []) {
     if (insertRecord(state, record, true)) applied++;
   }
-  state.hasMoreHistory = Boolean(page.hasMore && (page.records?.length ?? 0) > 0);
+  state.hasMoreHistory = Boolean(page.hasMore && state.oldestSeq < oldest);
   return { applied, hasMore: state.hasMoreHistory };
 }
 
@@ -228,50 +277,59 @@ export async function backfillFromCut(
     onInserted?: (record: SessionEventRecord) => void;
   },
 ): Promise<{ applied: number; replayed: number; truncated: boolean }> {
-  const collected: SessionEventRecord[] = [];
-  let beforeSeq: number | undefined;
-  let truncated = false;
-  let applied = 0;
-  let replayed = 0;
-
-  try {
-    for (let pageIndex = 0; pageIndex < maxPages; pageIndex++) {
-      const page = await fetchPage({ throughSeq, ...(beforeSeq === undefined ? {} : { beforeSeq }), maxMessages: pageSize });
-      if (!page.records || page.records.length === 0) break;
-
-      let minSeq = Number.POSITIVE_INFINITY;
-      for (const record of page.records) {
-        const seq = recordSeq(record);
-        if (seq === null) continue;
-        if (seq < minSeq) minSeq = seq;
-        if (seq > afterSeq && seq <= throughSeq) collected.push(record);
-      }
-
-      if (!page.hasMore || !Number.isFinite(minSeq) || minSeq <= afterSeq + 1) break;
-      if (beforeSeq !== undefined && minSeq >= beforeSeq) break;
-      beforeSeq = minSeq;
-      if (pageIndex === maxPages - 1) truncated = true;
-    }
-
-    collected.sort((a, b) => (recordSeq(a) ?? 0) - (recordSeq(b) ?? 0));
-    for (const record of collected) {
-      if (insertRecord(state, record, true)) {
-        applied++;
-        onInserted?.(record);
-      }
-    }
-  } finally {
-    state.snapshotCut = null;
-    const pending = state.liveBuffer.splice(0);
-    pending.sort((a, b) => (recordSeq(a) ?? 0) - (recordSeq(b) ?? 0));
-    for (const record of pending) {
-      if (insertRecord(state, record)) {
-        replayed++;
-        onInserted?.(record);
-      }
-    }
+  let job = recovery.get(state);
+  if (!job || job.cut !== throughSeq || job.after !== afterSeq) {
+    job = { cut: throughSeq, after: afterSeq, records: new Map(), generation: 0 };
+    recovery.set(state, job);
   }
-  return { applied, replayed, truncated };
+  const generation = ++job.generation;
+  const current = () => recovery.get(state) === job && generation === job.generation;
+  state.snapshotCut = throughSeq;
+  state.phase = 'backfilling';
+  const incomplete = { applied: 0, replayed: 0, truncated: true };
+  try {
+    for (let i = 0; i < maxPages; i++) {
+      const beforeSeq = job.before;
+      const page = await fetchPage({ throughSeq, ...(beforeSeq === undefined ? {} : { beforeSeq }), maxMessages: pageSize });
+      if (!current()) return incomplete;
+      let min = Infinity;
+      for (const record of page.records ?? []) {
+        const seq = recordSeq(record);
+        if (seq === null || seq > throughSeq) continue;
+        min = Math.min(min, seq);
+        if (seq > afterSeq) job.records.set(seq, record);
+      }
+      if (min <= afterSeq + 1 || !page.hasMore || !Number.isFinite(min) || (beforeSeq !== undefined && beforeSeq <= min)) {
+        // Verify coverage before mutating the visible history. A first snapshot
+        // may start above zero when the server has already trimmed old events.
+        const sorted = [...job.records.keys()].sort((a, b) => a - b);
+        let next = afterSeq < 0 ? sorted[0] ?? 0 : afterSeq + 1;
+        while (next <= throughSeq && (job.records.has(next) ||
+          state.seenKeys.has(eventDedupKey(state.instanceId, state.sessionId, next)))) next++;
+        if (next <= throughSeq) {
+          job.before = undefined;
+          state.phase = 'incomplete';
+          return incomplete;
+        }
+        let applied = 0;
+        for (const seq of sorted) {
+          const record = job.records.get(seq)!;
+          if (insertRecord(state, record, true)) {
+            applied++;
+            onInserted?.(record);
+          }
+        }
+        recovery.delete(state);
+        return { applied, replayed: replay(state, onInserted), truncated: false };
+      }
+      job.before = min;
+    }
+    state.phase = 'incomplete';
+    return incomplete;
+  } catch (error) {
+    if (current()) state.phase = 'incomplete';
+    throw error;
+  }
 }
 
 function readBlocks(raw: unknown): Array<Record<string, unknown>> {
@@ -390,8 +448,14 @@ export function formatMessageTime(ts?: number): string {
   return `${d.getMonth() + 1}月${d.getDate()}日 ${hh}:${mm}`;
 }
 
+// Cache complete turns only. A late insertion invalidates the prefix in insertRecord.
+const displayCache = new WeakMap<SessionSyncState, { end: number; messages: ChatDisplayMessage[] }>();
+
 export function buildDisplayMessages(state: SessionSyncState): ChatDisplayMessage[] {
-  const messages: ChatDisplayMessage[] = [];
+  const prefix = displayCache.get(state);
+  const messages: ChatDisplayMessage[] = prefix?.messages.slice() ?? [];
+  let end = prefix?.end ?? 0;
+  let complete = messages.length;
   const callNames = new Map<string, string>();
   let turnTokensAccum = 0;
 
@@ -440,7 +504,8 @@ export function buildDisplayMessages(state: SessionSyncState): ChatDisplayMessag
     pendingTrace = null;
   };
 
-  for (const record of state.records) {
+  for (let i = end; i < state.records.length; i++) {
+    const record = state.records[i];
     const ev = record.event;
     if (!ev) continue;
     const data = ev.data;
@@ -530,8 +595,13 @@ export function buildDisplayMessages(state: SessionSyncState): ChatDisplayMessag
                 : `轮次结束: ${status}`;
         messages.push({ id: baseId, role: 'system', text: label, seq: ev.seq, timestamp });
       }
+      callNames.clear();
+      turnTokensAccum = 0;
+      end = i + 1;
+      complete = messages.length;
     }
   }
+  if (end > (prefix?.end ?? 0)) displayCache.set(state, { end, messages: messages.slice(0, complete) });
 
   if (state.streamingThinking) {
     const trace = ensureTrace(`${state.instanceId}:${state.sessionId}:streaming:trace`);
@@ -610,7 +680,11 @@ export function deriveTurnActivity(
   const openTools = new Map<string, string>();
   let awaitingModel = Boolean(opts.hasPendingOptimistic);
   let lastTurnStart = false;
-  for (const rec of state.records) {
+  let start = state.records.length;
+  while (start && state.records[start - 1].event?.type !== 'turn/end') start--;
+  if (start) awaitingModel = false;
+  for (let i = start; i < state.records.length; i++) {
+    const rec = state.records[i];
     const ev = rec.event;
     if (!ev) continue;
     const data = ev.data;
@@ -662,10 +736,117 @@ export function deriveTurnActivity(
   return { active: false, phase: 'thinking', label: '' };
 }
 
-/** Fuzzy filter slash commands by query (without leading '/'). */
-export function filterSlashCommands(commands: CommandEntry[], rawInput: string): CommandEntry[] {
-  if (!rawInput.startsWith('/')) return [];
-  const query = rawInput.slice(1).split(/\s+/)[0].toLowerCase();
+export interface SlashTriggerMatch {
+  start: number;
+  end: number;
+  query: string;
+}
+
+/**
+ * Extract an active `/` slash trigger immediately preceding the cursor.
+ * Triggers when `/` is at index 0 or immediately after whitespace, and closes as soon as whitespace appears.
+ */
+export function extractSlashTrigger(rawInput: string, cursorPos?: number): SlashTriggerMatch | null {
+  const pos = Math.max(0, Math.min(cursorPos ?? rawInput.length, rawInput.length));
+  let start = pos;
+  while (start > 0 && !/\s/.test(rawInput[start - 1])) {
+    start -= 1;
+  }
+  if (start >= pos || rawInput[start] !== '/') return null;
+  // Require start of input or whitespace immediately before `/` (avoid triggering on URLs like https://)
+  if (start > 0 && !/\s/.test(rawInput[start - 1])) return null;
+  const token = rawInput.slice(start + 1, pos);
+  if (token.includes('/')) return null;
+  return { start, end: pos, query: token.toLowerCase() };
+}
+
+/**
+ * Non-destructive range replacement / cursor insertion when selecting a slash command or skill.
+ * Never wipes unrelated text before or after the cursor.
+ */
+export function applySlashSelection(
+  rawInput: string,
+  name: string,
+  cursorPos?: number,
+): { text: string; cursor: number } {
+  const pos = Math.max(0, Math.min(cursorPos ?? rawInput.length, rawInput.length));
+  const trigger = extractSlashTrigger(rawInput, pos);
+  if (trigger) {
+    const before = rawInput.slice(0, trigger.start);
+    const after = rawInput.slice(trigger.end);
+    const needsTrailSpace = after.length === 0 || !/^\s/.test(after);
+    const inserted = `/${name}${needsTrailSpace ? ' ' : ''}`;
+    return {
+      text: `${before}${inserted}${after}`,
+      cursor: before.length + inserted.length,
+    };
+  }
+  const before = rawInput.slice(0, pos);
+  const after = rawInput.slice(pos);
+  const needsLeadSpace = before.length > 0 && !/\s$/.test(before);
+  const needsTrailSpace = after.length === 0 || !/^\s/.test(after);
+  const inserted = `${needsLeadSpace ? ' ' : ''}/${name}${needsTrailSpace ? ' ' : ''}`;
+  return {
+    text: `${before}${inserted}${after}`,
+    cursor: before.length + inserted.length,
+  };
+}
+
+/** Format token count cleanly for UI badges (1:1 with Web dsh-context-limit). */
+export const CONTEXT_LIMIT_PRESETS: ReadonlyArray<{ value: number | null; label: string }> = [
+  { value: null, label: '默认（模型声明值）' },
+  { value: 32768, label: '32K' },
+  { value: 65536, label: '64K' },
+  { value: 131072, label: '128K' },
+  { value: 262144, label: '256K' },
+  { value: 524288, label: '512K' },
+  { value: 1048576, label: '1M' },
+];
+
+export function formatContextLimit(n: number | null | undefined): string {
+  if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) return '';
+  const M = 1048576;
+  const K = 1024;
+  if (n >= M) {
+    const m = n / M;
+    return `${Number.isInteger(m) ? m : m.toFixed(1)}M`;
+  }
+  if (n >= K) {
+    const k = n / K;
+    return `${Number.isInteger(k) ? k : Math.round(k)}K`;
+  }
+  return String(n);
+}
+
+/** Parse custom context limit input (131072 / 128k / 1M / 1.5M / 1,048,576) — 1:1 with Web UI. */
+export function parseContextLimitInput(
+  text: string,
+  declared?: number | null,
+): { value?: number; error?: string } {
+  const raw = String(text || '').replace(/[\s,_]/g, '').toLowerCase();
+  if (!raw) return { error: '请输入数字' };
+  const m = /^(\d+(?:\.\d+)?)(k|m)?$/.exec(raw);
+  if (!m) return { error: '格式：131072 或 128K / 1.5M' };
+  if (m[2] === undefined && m[1].includes('.')) return { error: '格式：131072 或 128K / 1.5M' };
+  const unit = m[2] === 'm' ? 1048576 : m[2] === 'k' ? 1024 : 1;
+  const n = Math.round(parseFloat(m[1]) * unit);
+  if (!Number.isFinite(n) || n <= 0) return { error: '必须大于 0' };
+  if (!Number.isSafeInteger(n)) return { error: '数值过大' };
+  if (typeof declared === 'number' && declared > 0 && n >= declared) {
+    return { error: `须小于模型声明值 (${formatContextLimit(declared)})` };
+  }
+  return { value: n };
+}
+
+/** Fuzzy filter slash commands by active cursor-aware trigger token. */
+export function filterSlashCommands(
+  commands: CommandEntry[],
+  rawInput: string,
+  cursorPos?: number,
+): CommandEntry[] {
+  const trigger = extractSlashTrigger(rawInput, cursorPos);
+  if (!trigger) return [];
+  const query = trigger.query;
   if (!query) return commands;
   return commands
     .map(cmd => {

@@ -5,10 +5,10 @@ export type NotificationCategory = 'turn-end' | 'goal-complete' | 'approval' | '
 /**
  * Versioned Android notification channel IDs.
  * Android caches a channel's importance/sound/vibration permanently once created,
- * so v2 channels ensure HIGH/MAX importance with heads-up banners & vibration.
+ * so the new channel IDs apply private lock-screen defaults.
  */
-export const CHANNEL_EVENTS = 'tether-events-v2';
-export const CHANNEL_INTERACTIONS = 'tether-interactions-v2';
+export const CHANNEL_EVENTS = 'tether-events-v3';
+export const CHANNEL_INTERACTIONS = 'tether-interactions-v3';
 export const CHANNEL_MONITOR = 'tether-monitor';
 
 export type NotificationChannelId = typeof CHANNEL_EVENTS | typeof CHANNEL_INTERACTIONS;
@@ -33,14 +33,14 @@ export interface NotificationDescriptor {
  * (`ev.data.reason.kind`) and legacy/test (`ev.data.status`) shapes.
  */
 export function extractTurnEndStatus(data?: Record<string, unknown>): string {
-  if (!data || typeof data !== 'object') return 'completed';
+  if (!data || typeof data !== 'object') return 'unknown';
   const reason = data.reason;
   if (reason && typeof reason === 'object' && typeof (reason as { kind?: unknown }).kind === 'string') {
     return (reason as { kind: string }).kind;
   }
   if (typeof reason === 'string' && reason.trim()) return reason.trim();
   if (typeof data.status === 'string' && data.status.trim()) return data.status.trim();
-  return 'completed';
+  return 'unknown';
 }
 
 function isGoalCompletedEvent(data?: Record<string, unknown>): boolean {
@@ -99,7 +99,7 @@ function formatTurnEndTitle(status: string): string {
     case 'max-tokens':
       return '任务已达输出上限';
     default:
-      return '任务已完成';
+      return '任务' + formatStatusZh(status);
   }
 }
 
@@ -108,35 +108,35 @@ function formatTurnEndTitle(status: string): string {
  * into sanitized local notification payloads and deduplicates repeated notifications
  * per `(instanceId, sessionId)` within a configurable window.
  */
+const reservations = new WeakMap<NotificationDescriptor, () => void>();
+export function finishNotification(note: NotificationDescriptor, delivered: boolean) {
+  if (!delivered) reservations.get(note)?.();
+  reservations.delete(note);
+}
+
 export class NotificationDeduplicator {
   private readonly windowMs: number;
   private readonly lastSent = new Map<string, number>();
-  private readonly lastCategory = new Map<string, NotificationCategory>();
-  private readonly seenInteractionIds = new Set<string>();
+
 
   constructor(windowMs = 5_000) {
     this.windowMs = windowMs;
   }
 
-  private accept(
-    instanceId: string,
-    sessionId: string,
-    category: NotificationCategory,
-    now: number,
-  ): boolean {
-    const key = `${instanceId}:${sessionId}`;
-    const previous = this.lastSent.get(key);
-    const prevCat = this.lastCategory.get(key);
-    if (previous !== undefined && now - previous < this.windowMs) {
-      // Allow urgent approval/question to break through a passive turn-end cooldown,
-      // while still throttling rapid duplicate events of the same urgency class.
-      const isUrgent = category === 'approval' || category === 'question';
-      const prevWasUrgent = prevCat === 'approval' || prevCat === 'question';
-      if (!isUrgent || prevWasUrgent) return false;
-    }
-    this.lastSent.set(key, now);
-    this.lastCategory.set(key, category);
-    return true;
+  private reserve(descriptor: NotificationDescriptor, now: number) {
+    const { instanceId, sessionId, category, interactionId, seq } = descriptor.data;
+    const key = JSON.stringify([instanceId, sessionId, category, interactionId ?? seq ?? 'transition']);
+    const expires = this.lastSent.get(key);
+    if (expires !== undefined && expires > now) return null;
+    const until = now + (interactionId || seq !== undefined ? 86_400_000 : this.windowMs);
+    this.lastSent.delete(key);
+    this.lastSent.set(key, until);
+    if (this.lastSent.size > 1024) this.lastSent.delete(this.lastSent.keys().next().value!);
+    // Reserve while scheduling, release on failure so a later poll may retry.
+    reservations.set(descriptor, () => {
+      if (this.lastSent.get(key) === until) this.lastSent.delete(key);
+    });
+    return descriptor;
   }
 
   evaluate(
@@ -183,9 +183,8 @@ export class NotificationDeduplicator {
     }
 
     if (!category) return null;
-    if (!this.accept(instanceId, sessionId, category, now)) return null;
 
-    return {
+    return this.reserve({
       category,
       title,
       body,
@@ -194,9 +193,10 @@ export class NotificationDeduplicator {
         instanceId,
         sessionId,
         category,
+        ...(typeof ev.data?.interactionId === 'string' ? { interactionId: ev.data.interactionId } : {}),
         ...(typeof ev.seq === 'number' ? { seq: ev.seq } : {}),
       },
-    };
+    }, now);
   }
 
   evaluateInteraction(
@@ -208,15 +208,12 @@ export class NotificationDeduplicator {
     sessionTitle?: string,
   ): NotificationDescriptor | null {
     if (!interaction?.interactionId) return null;
-    if (this.seenInteractionIds.has(interaction.interactionId)) return null;
 
     const label = sessionTitle?.trim() || '当前会话';
     if (interaction.kind === 'approval') {
       if (!settings.approval) return null;
-      this.seenInteractionIds.add(interaction.interactionId);
-      if (!this.accept(instanceId, sessionId, 'approval', now)) return null;
       const toolName = interaction.toolName?.trim() || '';
-      return {
+      return this.reserve({
         category: 'approval',
         title: '需要审批操作',
         body: toolName ? `「${label}」请求执行 ${toolName}` : `「${label}」等待你的允许或拒绝`,
@@ -227,14 +224,12 @@ export class NotificationDeduplicator {
           category: 'approval',
           interactionId: interaction.interactionId,
         },
-      };
+      }, now);
     }
 
     if (interaction.kind === 'question') {
       if (!settings.question) return null;
-      this.seenInteractionIds.add(interaction.interactionId);
-      if (!this.accept(instanceId, sessionId, 'question', now)) return null;
-      return {
+      return this.reserve({
         category: 'question',
         title: '等待你回复',
         body: `「${label}」向你发起了提问`,
@@ -245,7 +240,7 @@ export class NotificationDeduplicator {
           category: 'question',
           interactionId: interaction.interactionId,
         },
-      };
+      }, now);
     }
 
     return null;
@@ -262,21 +257,22 @@ export class NotificationDeduplicator {
   ): NotificationDescriptor | null {
     if (!settings.turnEnd) return null;
     if (!wasRunning || session.running) return null;
-    if (!this.accept(instanceId, session.sessionId, 'turn-end', now)) return null;
 
     const label = sessionTitle?.trim() || session.title?.trim() || '会话';
+    const status = extractTurnEndStatus({ reason: session.reason, status: session.status ?? session.outcome });
+    if (status === 'waiting-input' || session.hasPendingInput) return null;
     const hostSuffix = hostLabel?.trim() ? `（${hostLabel.trim()}）` : '';
-    return {
+    return this.reserve({
       category: 'turn-end',
-      title: '任务已完成',
-      body: `「${label}」${hostSuffix}已完成`,
+      title: formatTurnEndTitle(status),
+      body: `「${label}」${hostSuffix}${formatStatusZh(status)}`,
       channelId: CHANNEL_EVENTS,
       data: {
         instanceId,
         sessionId: session.sessionId,
         category: 'turn-end',
       },
-    };
+    }, now);
   }
 }
 

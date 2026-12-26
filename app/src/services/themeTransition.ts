@@ -1,4 +1,4 @@
-import { AccessibilityInfo, NativeModules, Platform } from 'react-native';
+import { AppState, AccessibilityInfo, NativeModules, Platform } from 'react-native';
 import type { ThemeMode } from '../core/types.ts';
 
 export interface ThemeToggleOrigin {
@@ -17,9 +17,10 @@ interface NativeThemeRevealModule {
   cancelReveal?: () => void;
 }
 
-const DEFAULT_REVEAL_DURATION_MS = 420;
+const DEFAULT_REVEAL_DURATION_MS = 300;
 
 let transitionInFlight = false;
+let pending: (() => Promise<void>) | undefined;
 
 function nextAnimationFrame(): Promise<void> {
   return new Promise(resolve => {
@@ -40,55 +41,41 @@ export async function runThemeTransition(
   origin?: ThemeToggleOrigin,
   onComplete?: () => void,
 ): Promise<void> {
-  if (transitionInFlight) return;
-
-  const nativeReveal =
-    Platform.OS === 'android'
-      ? (NativeModules.ThemeReveal as NativeThemeRevealModule | undefined)
-      : undefined;
-
-  if (!nativeReveal || typeof nativeReveal.captureOverlay !== 'function') {
-    applyTheme();
-    onComplete?.();
+  if (transitionInFlight) {
+    pending = () => runThemeTransition(nextMode, applyTheme, origin, onComplete);
     return;
   }
-
-  let reduceMotion = false;
-  try {
-    reduceMotion = await AccessibilityInfo.isReduceMotionEnabled();
-  } catch {
-    reduceMotion = false;
-  }
-
-  if (reduceMotion) {
-    applyTheme();
-    onComplete?.();
-    return;
-  }
-
   transitionInFlight = true;
-  let captured = false;
+  const reveal = Platform.OS === 'android' ? NativeModules.ThemeReveal as NativeThemeRevealModule | undefined : undefined;
+  let applied = false;
+  let cancelled = false;
+  const sub = AppState.addEventListener('change', state => {
+    if (state !== 'active') {
+      cancelled = true;
+      reveal?.cancelReveal?.();
+    }
+  });
   try {
-    captured = await nativeReveal.captureOverlay();
+    const animate = reveal?.captureOverlay && !(await AccessibilityInfo.isReduceMotionEnabled()) && !cancelled;
+    const captured = animate && await reveal.captureOverlay();
+    applied = true;
     applyTheme();
-    if (!captured) {
-      return;
+    if (!captured || !reveal || cancelled) return;
+    await nextAnimationFrame();
+    await nextAnimationFrame();
+    if (!cancelled) {
+      await reveal.startReveal(origin?.x ?? -1, origin?.y ?? -1, DEFAULT_REVEAL_DURATION_MS, nextMode === 'dark');
     }
-    // Wait two frames so React + Fabric finish committing and painting the new theme underneath the overlay.
-    await nextAnimationFrame();
-    await nextAnimationFrame();
-
-    const cx = origin && Number.isFinite(origin.x) ? origin.x : -1;
-    const cy = origin && Number.isFinite(origin.y) ? origin.y : -1;
-    await nativeReveal.startReveal(cx, cy, DEFAULT_REVEAL_DURATION_MS, nextMode === 'dark');
   } catch {
-    if (!captured) {
-      applyTheme();
-    } else {
-      nativeReveal.cancelReveal?.();
-    }
+    reveal?.cancelReveal?.();
+    if (!applied) applyTheme();
   } finally {
+    sub.remove();
+    if (cancelled) reveal?.cancelReveal?.();
     transitionInFlight = false;
+    const next = pending;
+    pending = undefined;
     onComplete?.();
+    if (next) await next();
   }
 }

@@ -1,11 +1,20 @@
-import React from 'react';
-import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import React, { useMemo, useState } from 'react';
+import {
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  useWindowDimensions,
+  View,
+} from 'react-native';
 import Svg, { Ellipse, Path } from 'react-native-svg';
-import type { ChatDisplayMessage } from '../core/types.ts';
+import type { ChatDisplayMessage, TraceStep } from '../core/types.ts';
 import { formatMessageTime, formatTokenCount } from '../core/sync.ts';
 import type { AppTheme } from '../theme.ts';
 import { DshIcon } from './DshIcon.tsx';
 import { MarkdownText } from './MarkdownText.tsx';
+import { TouchIconButton } from './TouchIconButton.tsx';
 
 function DatabaseStackIcon({ size = 14, color }: { size?: number; color: string }) {
   return (
@@ -17,19 +26,164 @@ function DatabaseStackIcon({ size = 14, color }: { size?: number; color: string 
   );
 }
 
-interface MessageRowProps {
+export interface MessageRowProps {
+  onAnswerLayout?: (item: ChatDisplayMessage, height: number) => void;
   item: ChatDisplayMessage;
   theme: AppTheme;
   fontSize: number;
   thinkingOpen: boolean;
   toolExpanded: boolean;
   onCopy: (text: string, label: string) => void;
-  onFork: () => void;
+  onFork: (item?: ChatDisplayMessage) => void;
   onToggleThinking: (id: string) => void;
   onToggleTool: (id: string) => void;
+  onLongPressMessage?: (item: ChatDisplayMessage) => void;
 }
 
+const TRACE_DETAIL_PREVIEW_CHARS = 220;
+const TRACE_DETAIL_PREVIEW_LINES = 5;
+const TOOL_DETAIL_PREVIEW_CHARS = 500;
+
+function isDetailLong(detail: string, maxChars: number, maxLines: number): boolean {
+  if (detail.length > maxChars) return true;
+  let lines = 1;
+  for (let i = 0; i < detail.length; i++) {
+    if (detail.charCodeAt(i) === 10) {
+      lines++;
+      if (lines > maxLines) return true;
+    }
+  }
+  return false;
+}
+
+const TraceStepItem = React.memo(function TraceStepItem({
+  step,
+  isLast,
+  theme,
+  onCopy,
+}: {
+  step: TraceStep;
+  isLast: boolean;
+  theme: AppTheme;
+  onCopy: (text: string, label: string) => void;
+}) {
+  const [stepOpen, setStepOpen] = useState(true);
+  const [showFull, setShowFull] = useState(false);
+
+  const detail = step.detail || '';
+  const hasDetail = detail.trim().length > 0;
+  const longDetail = useMemo(
+    () => (hasDetail ? isDetailLong(detail, TRACE_DETAIL_PREVIEW_CHARS, TRACE_DETAIL_PREVIEW_LINES) : false),
+    [detail, hasDetail],
+  );
+
+  const titleColor = step.isError
+    ? theme.danger
+    : step.kind === 'thinking'
+      ? theme.textSecondary
+      : theme.accent;
+
+  const statusText = step.isError
+    ? '失败'
+    : step.kind === 'thinking'
+      ? '思考'
+      : step.kind === 'result'
+        ? '结果'
+        : '调用';
+
+  return (
+    <View
+      style={[
+        styles.traceStep,
+        !isLast ? { borderBottomColor: theme.divider, borderBottomWidth: StyleSheet.hairlineWidth } : null,
+      ]}
+    >
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`${step.title}，${statusText}`}
+        accessibilityState={hasDetail ? { expanded: stepOpen } : undefined}
+        disabled={!hasDetail}
+        onPress={() => setStepOpen(v => !v)}
+        style={({ pressed }) => [
+          styles.traceStepHeader,
+          { opacity: hasDetail && pressed ? 0.7 : 1 },
+        ]}
+      >
+        <DshIcon
+          name={step.isError ? 'CloseBold' : step.kind === 'result' ? 'CheckCircle' : step.kind === 'thinking' ? 'Clock' : 'Terminal'}
+          size={14}
+          color={titleColor}
+        />
+        <Text style={[styles.traceStepTitle, { color: titleColor }]} numberOfLines={2}>
+          {step.title}
+        </Text>
+        {hasDetail ? (
+          <DshIcon
+            name={stepOpen ? 'ChevronUp' : 'ChevronDown'}
+            size={14}
+            color={theme.textMuted}
+          />
+        ) : null}
+      </Pressable>
+
+      {hasDetail && stepOpen ? (
+        <View style={[styles.traceDetailBox, { backgroundColor: theme.codeBg, borderColor: theme.divider }]}>
+          {showFull ? (
+            <ScrollView
+              nestedScrollEnabled
+              style={styles.detailScrollBox}
+              showsVerticalScrollIndicator
+            >
+              <Text
+                selectable={Platform.OS !== 'android'}
+                style={[styles.detailMonoText, { color: theme.textSecondary }]}
+              >
+                {detail}
+              </Text>
+            </ScrollView>
+          ) : (
+            <Text
+              selectable={Platform.OS !== 'android'}
+              numberOfLines={step.kind === 'thinking' ? 8 : 5}
+              style={[styles.detailMonoText, { color: theme.textSecondary }]}
+            >
+              {detail}
+            </Text>
+          )}
+          <View style={[styles.detailActionBar, { borderTopColor: theme.divider }]}>
+            {longDetail ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={showFull ? `收起${step.title}全文` : `展开${step.title}全文`}
+                accessibilityState={{ expanded: showFull }}
+                onPress={() => setShowFull(v => !v)}
+                style={({ pressed }) => [styles.inlineActionBtn, { opacity: pressed ? 0.65 : 1 }]}
+              >
+                <Text style={[styles.inlineActionText, { color: theme.accent }]}>
+                  {showFull ? '收起全文' : '展开全文'}
+                </Text>
+              </Pressable>
+            ) : (
+              <View style={{ flex: 1 }} />
+            )}
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`复制${step.title}详情`}
+              onPress={() => onCopy(detail, '已复制详情')}
+              style={({ pressed }) => [styles.inlineActionBtn, { opacity: pressed ? 0.65 : 1 }]}
+            >
+              <DshIcon name="Copy" size={14} color={theme.accent} />
+              <Text style={[styles.inlineActionText, { color: theme.accent }]}>复制</Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
+    </View>
+  );
+});
+
 export const MessageRow = React.memo(function MessageRow({
+  onAnswerLayout,
   item,
   theme,
   fontSize,
@@ -39,109 +193,152 @@ export const MessageRow = React.memo(function MessageRow({
   onFork,
   onToggleThinking,
   onToggleTool,
+  onLongPressMessage,
 }: MessageRowProps) {
+  const { width: windowWidth } = useWindowDimensions();
+  const [toolShowFull, setToolShowFull] = useState(false);
+
+  const userBubbleMaxWidth = useMemo(
+    () => Math.min(Math.round(windowWidth * 0.82), 520),
+    [windowWidth],
+  );
+
+  // 1. User message
   if (item.role === 'user') {
+    const userLineHeight = Math.round(fontSize * 1.5);
     return (
-      <View style={styles.userMsgBlock}>
-        <TouchableOpacity
-          activeOpacity={0.85}
+      <View style={[styles.userMsgBlock, { maxWidth: userBubbleMaxWidth }]}>
+        <Pressable
+          accessibilityRole="text"
+          accessibilityHint="长按可复制消息"
+          accessibilityState={{ busy: Boolean(item.pending) }}
+          delayLongPress={360}
           onLongPress={() => onCopy(item.text, '已复制消息')}
-          style={[styles.userBubble, { backgroundColor: theme.userBubble }]}
+          style={({ pressed }) => [
+            styles.userBubble,
+            {
+              backgroundColor: item.failed ? theme.dangerSoft : theme.userBubble,
+              borderColor: item.failed ? theme.danger : 'transparent',
+              borderWidth: item.failed ? StyleSheet.hairlineWidth : 0,
+              opacity: pressed ? 0.88 : 1,
+            },
+          ]}
         >
-          <Text selectable style={{ color: theme.userText, fontSize: 15, lineHeight: 22 }}>
+          <Text
+            selectable={Platform.OS !== 'android'}
+            style={{ color: theme.userText, fontSize, lineHeight: userLineHeight }}
+          >
             {item.text}
           </Text>
-        </TouchableOpacity>
+        </Pressable>
         <View style={styles.userActionRow}>
-          <TouchableOpacity
-            accessibilityLabel="复制消息"
-            style={styles.iconActionBtn}
-            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+          {item.failed ? (
+            <View style={styles.statusMetaRow} accessible accessibilityRole="alert" accessibilityLabel="消息发送失败">
+              <DshIcon name="CloseBold" size={13} color={theme.danger} />
+              <Text style={[styles.statusMetaText, { color: theme.danger }]}>发送失败</Text>
+            </View>
+          ) : item.pending ? (
+            <View style={styles.statusMetaRow} accessible accessibilityState={{ busy: true }} accessibilityLabel="正在发送消息">
+              <DshIcon name="Clock" size={13} color={theme.textMuted} />
+              <Text style={[styles.statusMetaText, { color: theme.textMuted }]}>发送中…</Text>
+            </View>
+          ) : null}
+          <TouchIconButton
+            label="复制消息"
             onPress={() => onCopy(item.text, '已复制消息')}
           >
-            <DshIcon name="Copy" size={17} color={theme.textMuted} />
-          </TouchableOpacity>
+            <DshIcon name="Copy" size={18} color={theme.textMuted} />
+          </TouchIconButton>
         </View>
       </View>
     );
   }
 
+  // 2. Aggregated Trace capsule (thinking + tool calls/results)
   if (item.role === 'trace') {
     const accent = item.isError ? theme.danger : theme.textSecondary;
     const steps = item.traceSteps || [];
+    const statusHint = item.streaming ? '正在处理' : item.isError ? '包含失败项' : '已处理';
     return (
       <View style={styles.traceWrap}>
-        <TouchableOpacity
-          activeOpacity={0.7}
-          style={[
-            styles.tracePill,
-            {
-              backgroundColor: item.isError ? theme.dangerSoft : theme.surfaceAlt,
-              borderColor: item.isError ? theme.danger : theme.divider,
-            },
-          ]}
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`${statusHint}，${item.text}`}
+          accessibilityState={{ expanded: toolExpanded, busy: Boolean(item.streaming) }}
           onPress={() => onToggleTool(item.id)}
+          style={({ pressed }) => [
+            styles.tracePillTouch,
+            { opacity: pressed ? 0.72 : 1 },
+          ]}
         >
-          {item.streaming ? (
-            <View style={{ width: 7, height: 7, borderRadius: 3.5, backgroundColor: theme.accent }} />
-          ) : (
+          <View
+            style={[
+              styles.tracePill,
+              {
+                backgroundColor: item.isError ? theme.dangerSoft : theme.surfaceAlt,
+                borderColor: item.isError ? theme.danger : theme.divider,
+              },
+            ]}
+          >
+            {item.streaming ? (
+              <View style={[styles.traceLiveDot, { backgroundColor: theme.accent }]} />
+            ) : (
+              <DshIcon
+                name={item.isError ? 'CloseBold' : 'CheckCircle'}
+                size={15}
+                color={item.isError ? theme.danger : theme.success}
+              />
+            )}
+            <Text style={[styles.tracePillText, { color: accent }]} numberOfLines={1}>
+              {item.text}
+            </Text>
             <DshIcon
-              name={item.isError ? 'CloseBold' : 'CheckCircle'}
-              size={13}
-              color={item.isError ? theme.danger : theme.textMuted}
+              name={toolExpanded ? 'ChevronUp' : 'ChevronDown'}
+              size={14}
+              color={theme.textMuted}
             />
-          )}
-          <Text style={{ color: accent, fontSize: 12, fontWeight: '500', flexShrink: 1 }} numberOfLines={1}>
-            {item.text}
-          </Text>
-          <DshIcon
-            name={toolExpanded ? 'ChevronUp' : 'ChevronDown'}
-            size={12.5}
-            color={theme.textMuted}
-          />
-        </TouchableOpacity>
+          </View>
+        </Pressable>
+
         {toolExpanded && steps.length > 0 ? (
           <View style={[styles.traceBody, { backgroundColor: theme.surface, borderColor: theme.divider }]}>
             {steps.map((step, idx) => (
-              <View
-                key={`${item.id}:${idx}`}
-                style={[
-                  styles.traceStep,
-                  idx < steps.length - 1 ? { borderBottomColor: theme.divider, borderBottomWidth: StyleSheet.hairlineWidth } : null,
-                ]}
-              >
-                <Text
-                  style={{
-                    color: step.isError ? theme.danger : step.kind === 'thinking' ? theme.textMuted : theme.accent,
-                    fontSize: 11.5,
-                    fontWeight: '600',
-                  }}
-                >
-                  {step.title}
-                </Text>
-                {step.detail ? (
-                  <Text
-                    selectable
-                    numberOfLines={step.kind === 'thinking' ? 12 : 6}
-                    style={{ color: theme.textMuted, fontSize: 11, lineHeight: 16, marginTop: 2 }}
-                  >
-                    {step.detail}
-                  </Text>
-                ) : null}
-              </View>
+              <TraceStepItem
+                key={`${item.id}:${step.kind}:${idx}:${step.title.slice(0, 24)}`}
+                step={step}
+                isLast={idx === steps.length - 1}
+                theme={theme}
+                onCopy={onCopy}
+              />
             ))}
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="收起思考与工具链"
+              onPress={() => onToggleTool(item.id)}
+              style={({ pressed }) => [
+                styles.collapseFooterBtn,
+                { borderTopColor: theme.divider, opacity: pressed ? 0.65 : 1 },
+              ]}
+            >
+              <DshIcon name="ChevronUp" size={15} color={theme.accent} />
+              <Text style={[styles.collapseFooterText, { color: theme.accent }]}>收起思考与工具链</Text>
+            </Pressable>
           </View>
         ) : null}
       </View>
     );
   }
 
+  // 3. Standalone tool card (48dp header row + independently scrollable & copyable detail)
   if (item.role === 'tool') {
     const isResult = item.toolKind === 'result';
     const badgeColor = item.isError ? theme.danger : isResult ? theme.success : theme.accent;
+    const statusLabel = isResult ? (item.isError ? '执行出错' : '返回结果') : '调用参数';
+    const detailText = item.text || '';
+    const longToolText = detailText.length > TOOL_DETAIL_PREVIEW_CHARS;
+
     return (
-      <TouchableOpacity
-        activeOpacity={0.8}
+      <View
         style={[
           styles.toolCard,
           {
@@ -149,42 +346,131 @@ export const MessageRow = React.memo(function MessageRow({
             borderColor: item.isError ? theme.danger : theme.border,
           },
         ]}
-        onPress={() => onToggleTool(item.id)}
       >
-        <View style={styles.toolHeader}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`工具 ${item.toolName || 'tool'}，${statusLabel}`}
+          accessibilityState={{ expanded: toolExpanded }}
+          onPress={() => onToggleTool(item.id)}
+          style={({ pressed }) => [styles.toolHeader, { opacity: pressed ? 0.72 : 1 }]}
+        >
           <DshIcon
             name={item.isError ? 'CloseBold' : isResult ? 'CheckCircle' : 'Terminal'}
-            size={15}
+            size={16}
             color={badgeColor}
           />
-          <Text style={{ color: badgeColor, fontSize: 12.5, fontWeight: '600' }}>
+          <Text style={[styles.toolNameText, { color: badgeColor }]} numberOfLines={1}>
             {item.toolName || 'tool'}
           </Text>
-          <Text style={{ color: theme.textMuted, fontSize: 11.5, flex: 1 }} numberOfLines={1}>
-            {isResult ? (item.isError ? '执行出错' : '返回结果') : '调用参数'}
+          <Text style={[styles.toolStatusText, { color: theme.textMuted }]} numberOfLines={1}>
+            {statusLabel}
           </Text>
           <DshIcon
-            name={toolExpanded ? 'ChevronDown' : 'ChevronRight'}
-            size={14}
+            name={toolExpanded ? 'ChevronUp' : 'ChevronDown'}
+            size={15}
             color={theme.textMuted}
           />
-        </View>
-        {toolExpanded && item.text ? (
-          <Text
-            selectable
-            style={[
-              styles.toolBody,
-              { backgroundColor: theme.codeBg, color: theme.textSecondary },
-            ]}
-          >
-            {item.text}
-          </Text>
+        </Pressable>
+
+        {toolExpanded && detailText ? (
+          <View style={[styles.toolDetailWrap, { borderTopColor: theme.divider }]}>
+            <View style={styles.detailActionBar}>
+              {longToolText ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={toolShowFull ? '收起工具全文' : '展开工具全文'}
+                  accessibilityState={{ expanded: toolShowFull }}
+                  onPress={() => setToolShowFull(v => !v)}
+                  style={({ pressed }) => [styles.inlineActionBtn, { opacity: pressed ? 0.65 : 1 }]}
+                >
+                  <Text style={[styles.inlineActionText, { color: theme.accent }]}>
+                    {toolShowFull ? '收起全文' : '展开全文'}
+                  </Text>
+                </Pressable>
+              ) : (
+                <View style={{ flex: 1 }} />
+              )}
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="复制工具详情"
+                onPress={() => onCopy(detailText, '已复制工具详情')}
+                style={({ pressed }) => [styles.inlineActionBtn, { opacity: pressed ? 0.65 : 1 }]}
+              >
+                <DshIcon name="Copy" size={14} color={theme.accent} />
+                <Text style={[styles.inlineActionText, { color: theme.accent }]}>复制详情</Text>
+              </Pressable>
+            </View>
+            <ScrollView
+              nestedScrollEnabled
+              showsVerticalScrollIndicator
+              style={[
+                styles.toolBodyScroll,
+                {
+                  backgroundColor: theme.codeBg,
+                  maxHeight: toolShowFull ? 440 : 200,
+                },
+              ]}
+            >
+              <Text
+                selectable={Platform.OS !== 'android'}
+                style={[styles.toolBodyText, { color: theme.textSecondary }]}
+              >
+                {detailText}
+              </Text>
+            </ScrollView>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="收起工具详情"
+              onPress={() => onToggleTool(item.id)}
+              style={({ pressed }) => [
+                styles.collapseFooterBtn,
+                { borderTopColor: theme.divider, marginTop: 8, opacity: pressed ? 0.65 : 1 },
+              ]}
+            >
+              <DshIcon name="ChevronUp" size={15} color={theme.accent} />
+              <Text style={[styles.collapseFooterText, { color: theme.accent }]}>收起详情</Text>
+            </Pressable>
+          </View>
         ) : null}
-      </TouchableOpacity>
+      </View>
     );
   }
 
+  // 4. System / command card
   if (item.role === 'system') {
+    if (item.text.startsWith('CMD::')) {
+      const parts = item.text.split('::');
+      const cmdText = parts[1] || '/command';
+      const status = parts[2] || 'ok';
+      const detail = parts.slice(3).join('::').trim();
+      const statusColor =
+        status === 'error' ? theme.danger : status === 'running' ? theme.accent : theme.success;
+      const statusBg =
+        status === 'error' ? theme.dangerSoft : status === 'running' ? theme.accentSoft : theme.successSoft;
+      const statusLabel = status === 'error' ? '失败' : status === 'running' ? '执行中' : '已执行';
+      return (
+        <View
+          accessible
+          accessibilityLabel={`指令 ${cmdText}，状态：${statusLabel}${detail ? `，${detail}` : ''}`}
+          style={[styles.cmdCard, { backgroundColor: theme.surface, borderColor: theme.divider }]}
+        >
+          <View style={styles.cmdHeader}>
+            <DshIcon name="Terminal" size={15} color={theme.accent} />
+            <Text style={[styles.cmdText, { color: theme.text }]} numberOfLines={1}>
+              {cmdText}
+            </Text>
+            <View style={[styles.cmdBadge, { backgroundColor: statusBg }]}>
+              <Text style={{ color: statusColor, fontSize: 12, fontWeight: '600' }}>{statusLabel}</Text>
+            </View>
+          </View>
+          {detail ? (
+            <Text style={{ color: theme.textSecondary, fontSize: 13, lineHeight: 19, marginTop: 6 }}>
+              {detail}
+            </Text>
+          ) : null}
+        </View>
+      );
+    }
     return (
       <View style={styles.systemWrap}>
         <Text style={[styles.systemPill, { backgroundColor: theme.surfaceAlt, color: theme.textMuted }]}>
@@ -194,70 +480,134 @@ export const MessageRow = React.memo(function MessageRow({
     );
   }
 
+  // 5. Assistant message
+  const usageLabel = !item.streaming && item.text ? formatTokenCount(item.totalTokens) : '';
+  const timeLabel = !item.streaming && item.text ? formatMessageTime(item.timestamp) : '';
+
   return (
-    <View style={styles.assistantBubble}>
+    <View style={styles.assistantBubble}
+      onLayout={onAnswerLayout ? e => onAnswerLayout(item, e.nativeEvent.layout.height) : undefined}>
       {item.thinking ? (
-        <TouchableOpacity
-          style={[styles.thinkingBar, { backgroundColor: theme.surfaceAlt, borderColor: theme.border }]}
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={item.streaming ? '正在思考，点击展开思考过程' : '已完成思考，点击展开思考过程'}
+          accessibilityState={{ expanded: thinkingOpen, busy: Boolean(item.streaming) }}
+          style={({ pressed }) => [
+            styles.thinkingBar,
+            {
+              backgroundColor: theme.surfaceAlt,
+              borderColor: theme.border,
+              opacity: pressed ? 0.74 : 1,
+            },
+          ]}
           onPress={() => onToggleThinking(item.id)}
-          activeOpacity={0.7}
         >
-          <View style={{ marginRight: 7 }}>
-            <DshIcon
-              name={item.streaming ? 'Clock' : 'CheckCircle'}
-              size={15}
-              color={theme.textSecondary}
-            />
-          </View>
-          <Text style={{ color: theme.textSecondary, fontSize: 13, fontWeight: '500', flex: 1 }}>
-            {item.streaming ? '正在思考...' : '已完成思考'}
+          <DshIcon
+            name={item.streaming ? 'Clock' : 'CheckCircle'}
+            size={16}
+            color={item.streaming ? theme.accent : theme.textSecondary}
+          />
+          <Text style={[styles.thinkingBarText, { color: theme.textSecondary }]}>
+            {item.streaming ? '正在思考…' : '已完成思考'}
           </Text>
           <DshIcon
             name={thinkingOpen ? 'ChevronUp' : 'ChevronDown'}
-            size={15}
+            size={16}
             color={theme.textMuted}
           />
-        </TouchableOpacity>
+        </Pressable>
       ) : null}
+
       {item.thinking && thinkingOpen ? (
         <View style={[styles.thinkingBox, { backgroundColor: theme.surface, borderLeftColor: theme.border }]}>
-          <Text
-            selectable
-            style={{ color: theme.textMuted, fontSize: Math.max(12, fontSize - 2), lineHeight: 19 }}
-          >
-            {item.thinking}
-          </Text>
+          <ScrollView nestedScrollEnabled showsVerticalScrollIndicator style={styles.thinkingScroll}>
+            <Text
+              selectable={Platform.OS !== 'android'}
+              style={{ color: theme.textMuted, fontSize: Math.max(13, fontSize - 2), lineHeight: 20 }}
+            >
+              {item.thinking}
+            </Text>
+          </ScrollView>
+          <View style={[styles.thinkingFooterRow, { borderTopColor: theme.divider }]}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="复制思考过程"
+              onPress={() => onCopy(item.thinking || '', '已复制思考过程')}
+              style={({ pressed }) => [styles.inlineActionBtn, { opacity: pressed ? 0.65 : 1 }]}
+            >
+              <DshIcon name="Copy" size={14} color={theme.accent} />
+              <Text style={[styles.inlineActionText, { color: theme.accent }]}>复制思考</Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="收起思考过程"
+              onPress={() => onToggleThinking(item.id)}
+              style={({ pressed }) => [styles.inlineActionBtn, { opacity: pressed ? 0.65 : 1 }]}
+            >
+              <DshIcon name="ChevronUp" size={15} color={theme.accent} />
+              <Text style={[styles.inlineActionText, { color: theme.accent }]}>收起</Text>
+            </Pressable>
+          </View>
         </View>
       ) : null}
+
       {item.text ? (
-        <MarkdownText text={item.text + (item.streaming ? ' ▍' : '')} theme={theme} fontSize={fontSize} />
+        <Pressable
+          accessibilityHint={onLongPressMessage ? '长按打开回复操作菜单，可复制、选择文字或查看源码' : undefined}
+          accessibilityLiveRegion="none"
+          delayLongPress={360}
+          onLongPress={onLongPressMessage && !item.streaming ? () => onLongPressMessage(item) : undefined}
+          style={({ pressed }) =>
+            onLongPressMessage && !item.streaming && pressed
+              ? [styles.assistantPressActive, { backgroundColor: theme.surfaceAlt }]
+              : undefined
+          }
+        >
+          <MarkdownText
+            text={item.text}
+            streaming={Boolean(item.streaming)}
+            theme={theme}
+            fontSize={fontSize}
+          />
+        </Pressable>
       ) : item.streaming ? (
-        <Text style={{ color: theme.textMuted, fontSize: 14 }}>思考中... ▍</Text>
+        <Text
+          accessibilityLiveRegion="none"
+          accessibilityState={{ busy: true }}
+          style={{ color: theme.textMuted, fontSize: 14, lineHeight: 21 }}
+        >
+          正在思考…
+        </Text>
       ) : null}
-      {!item.streaming && item.text ? (() => {
-        const usageLabel = formatTokenCount(item.totalTokens);
-        const timeLabel = formatMessageTime(item.timestamp);
-        return (
-          <View style={styles.assistantActionRow}>
-            <TouchableOpacity
-              accessibilityLabel="复制回答"
-              style={styles.iconActionBtn}
-              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+
+      {!item.streaming && item.text ? (
+        <View style={styles.assistantActionRow}>
+          <View style={styles.assistantActionButtons}>
+            <TouchIconButton
+              label="复制回答"
               onPress={() => onCopy(item.text, '已复制回答')}
             >
               <DshIcon name="Copy" size={18} color={theme.textMuted} />
-            </TouchableOpacity>
-            <TouchableOpacity
-              accessibilityLabel="创建分支"
-              style={styles.iconActionBtn}
-              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-              onPress={onFork}
+            </TouchIconButton>
+            <TouchIconButton
+              label="创建分支"
+              onPress={() => onFork(item)}
             >
               <DshIcon name="Branch" size={18} color={theme.textMuted} />
-            </TouchableOpacity>
+            </TouchIconButton>
+            {onLongPressMessage ? (
+              <TouchIconButton
+                label="更多回复操作"
+                onPress={() => onLongPressMessage(item)}
+              >
+                <DshIcon name="DotsHorizontalMoreMenu" size={18} color={theme.textMuted} />
+              </TouchIconButton>
+            ) : null}
+          </View>
+          <View style={styles.assistantMetaRight}>
             {usageLabel ? (
               <View style={styles.metaChip}>
-                <DatabaseStackIcon size={14} color={theme.textMuted} />
+                <DatabaseStackIcon size={13} color={theme.textMuted} />
                 <Text style={[styles.metaText, { color: theme.textMuted }]}>用量 {usageLabel}</Text>
               </View>
             ) : null}
@@ -265,127 +615,278 @@ export const MessageRow = React.memo(function MessageRow({
               <Text style={[styles.metaTime, { color: theme.textMuted }]}>{timeLabel}</Text>
             ) : null}
           </View>
-        );
-      })() : null}
+        </View>
+      ) : null}
     </View>
   );
 });
 
 const styles = StyleSheet.create({
-  userMsgBlock: { alignSelf: 'flex-end', maxWidth: '84%', marginBottom: 10 },
+  userMsgBlock: {
+    alignSelf: 'flex-end',
+    marginBottom: 12,
+  },
   userBubble: {
     borderRadius: 18,
-    borderBottomRightRadius: 6,
-    paddingHorizontal: 15,
-    paddingVertical: 10,
+    borderBottomRightRadius: 8,
+    paddingHorizontal: 16,
+    paddingVertical: 11,
   },
   userActionRow: {
     flexDirection: 'row',
     justifyContent: 'flex-end',
     alignItems: 'center',
-    gap: 10,
-    marginTop: 4,
-    paddingRight: 2,
+    gap: 4,
+    marginTop: 2,
+  },
+  statusMetaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 4,
+  },
+  statusMetaText: {
+    fontSize: 12,
+    fontWeight: '500',
   },
   assistantBubble: {
     alignSelf: 'stretch',
-    paddingHorizontal: 4,
     paddingVertical: 4,
-    marginBottom: 14,
+    marginBottom: 16,
+  },
+  assistantPressActive: {
+    borderRadius: 10,
   },
   assistantActionRow: {
     flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'space-between',
     flexWrap: 'wrap',
-    gap: 10,
-    marginTop: 6,
-    paddingLeft: 0,
+    marginTop: 4,
+    marginLeft: -12,
+  },
+  assistantActionButtons: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  assistantMetaRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginLeft: 'auto',
+    paddingLeft: 8,
   },
   metaChip: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
-    marginLeft: 4,
   },
   metaText: {
     fontSize: 12,
-    fontWeight: '500',
+    fontWeight: '400',
   },
   metaTime: {
     fontSize: 12,
     fontWeight: '400',
-    marginLeft: 2,
-  },
-  iconActionBtn: {
-    width: 32,
-    height: 32,
-    borderRadius: 16,
-    alignItems: 'center',
-    justifyContent: 'center',
   },
   thinkingBar: {
     flexDirection: 'row',
     alignItems: 'center',
+    gap: 8,
+    minHeight: 48,
     borderWidth: StyleSheet.hairlineWidth,
-    borderRadius: 10,
+    borderRadius: 12,
     paddingHorizontal: 12,
-    paddingVertical: 8,
     marginBottom: 8,
+  },
+  thinkingBarText: {
+    fontSize: 13,
+    fontWeight: '500',
+    flex: 1,
   },
   thinkingBox: {
     borderLeftWidth: 2,
-    paddingLeft: 9,
-    paddingVertical: 4,
-    marginBottom: 8,
-    borderRadius: 4,
+    paddingLeft: 10,
+    paddingTop: 6,
+    marginBottom: 10,
+    borderRadius: 6,
+  },
+  thinkingScroll: {
+    maxHeight: 240,
+  },
+  thinkingFooterRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: 6,
+    borderTopWidth: StyleSheet.hairlineWidth,
   },
   toolCard: {
     borderWidth: 1,
-    borderRadius: 10,
-    paddingHorizontal: 10,
-    paddingVertical: 7,
-    marginBottom: 8,
+    borderRadius: 12,
+    overflow: 'hidden',
+    marginBottom: 10,
   },
-  toolHeader: { flexDirection: 'row', alignItems: 'center', gap: 6 },
-  toolBody: {
+  toolHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    minHeight: 48,
+    paddingHorizontal: 12,
+  },
+  toolNameText: {
+    fontSize: 13,
+    fontWeight: '600',
+    maxWidth: '48%',
+  },
+  toolStatusText: {
+    fontSize: 12,
+    flex: 1,
+  },
+  toolDetailWrap: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 10,
+    paddingBottom: 6,
+  },
+  toolBodyScroll: {
+    borderRadius: 8,
+    padding: 10,
+  },
+  toolBodyText: {
     fontFamily: 'monospace',
-    fontSize: 11.5,
-    lineHeight: 17,
-    padding: 8,
-    borderRadius: 7,
-    marginTop: 7,
+    fontSize: 13,
+    lineHeight: 20,
   },
   systemWrap: { alignItems: 'center', marginVertical: 8 },
   systemPill: {
-    fontSize: 11.5,
-    paddingHorizontal: 10,
-    paddingVertical: 3,
-    borderRadius: 10,
+    fontSize: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 4,
+    borderRadius: 12,
     overflow: 'hidden',
   },
+  cmdCard: {
+    alignSelf: 'stretch',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    marginVertical: 6,
+  },
+  cmdHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  cmdText: {
+    flex: 1,
+    fontFamily: 'monospace',
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  cmdBadge: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 999,
+  },
   traceWrap: {
+    alignSelf: 'stretch',
+    marginBottom: 8,
+  },
+  tracePillTouch: {
     alignSelf: 'flex-start',
     maxWidth: '100%',
-    marginBottom: 8,
+    minHeight: 48,
+    justifyContent: 'center',
   },
   tracePill: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 999,
+    gap: 8,
+    minHeight: 40,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 12,
     borderWidth: StyleSheet.hairlineWidth,
   },
+  traceLiveDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+  },
+  tracePillText: {
+    fontSize: 13,
+    fontWeight: '500',
+    flexShrink: 1,
+  },
   traceBody: {
-    marginTop: 5,
-    borderRadius: 10,
+    marginTop: 4,
+    borderRadius: 12,
     borderWidth: StyleSheet.hairlineWidth,
     paddingHorizontal: 10,
-    paddingVertical: 6,
+    paddingVertical: 4,
     width: '100%',
   },
   traceStep: {
-    paddingVertical: 5,
+    paddingVertical: 4,
+  },
+  traceStepHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    minHeight: 48,
+  },
+  traceStepTitle: {
+    fontSize: 13,
+    fontWeight: '600',
+    flex: 1,
+  },
+  traceDetailBox: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 8,
+    paddingTop: 8,
+    paddingHorizontal: 10,
+    marginBottom: 6,
+  },
+  detailScrollBox: {
+    maxHeight: 260,
+  },
+  detailMonoText: {
+    fontFamily: 'monospace',
+    fontSize: 13,
+    lineHeight: 20,
+  },
+  detailActionBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: 6,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  inlineActionBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    minHeight: 48,
+    minWidth: 48,
+    paddingHorizontal: 8,
+    justifyContent: 'center',
+  },
+  inlineActionText: {
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  collapseFooterBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    minHeight: 48,
+    marginTop: 4,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  collapseFooterText: {
+    fontSize: 13,
+    fontWeight: '600',
   },
 });

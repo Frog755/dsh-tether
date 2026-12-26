@@ -7,16 +7,12 @@ import {
   mergeAppPreferences,
   mergeNotificationSettings,
   normalizeTheme,
-  sanitizeBookmarks,
-  sanitizeNotes,
   sanitizeProfiles,
 } from '../core/storage.ts';
 import type {
   AppPreferences,
-  BookmarkItem,
   HostProfile,
   LastChatRef,
-  NoteItem,
   NotificationSettings,
   PendingPairingAttempt,
   SessionSummary,
@@ -24,18 +20,23 @@ import type {
   WorkspaceView,
 } from '../core/types.ts';
 
+import { createRecordStore } from '../core/recordStore.ts';
+
+const records = createRecordStore(SecureStore, generateUuid);
+
 async function readJson<T>(key: string): Promise<T | null> {
-  const raw = await SecureStore.getItemAsync(key);
+  const raw = await records.get(key);
   if (!raw) return null;
   try {
     return JSON.parse(raw) as T;
   } catch {
+    if (key === STORAGE_KEYS.profiles) throw new Error('无法读取宿主列表，请重试');
     return null;
   }
 }
 
-async function writeJson(key: string, value: unknown): Promise<void> {
-  await SecureStore.setItemAsync(key, JSON.stringify(value));
+async function writeJson(key: string, value: unknown) {
+  await records.set(key, JSON.stringify(value));
 }
 
 export async function generatePairingNonce(): Promise<string> {
@@ -58,33 +59,39 @@ export async function saveProfiles(profiles: HostProfile[]): Promise<void> {
 }
 
 export async function loadActiveInstanceId(): Promise<string | null> {
-  return SecureStore.getItemAsync(STORAGE_KEYS.activeInstanceId);
+  return records.get(STORAGE_KEYS.activeInstanceId);
 }
 
 export async function saveActiveInstanceId(instanceId: string | null): Promise<void> {
-  if (!instanceId) await SecureStore.deleteItemAsync(STORAGE_KEYS.activeInstanceId);
-  else await SecureStore.setItemAsync(STORAGE_KEYS.activeInstanceId, instanceId);
+  if (!instanceId) await records.set(STORAGE_KEYS.activeInstanceId, null);
+  else await records.set(STORAGE_KEYS.activeInstanceId, instanceId);
 }
 
 export async function loadDeviceToken(instanceId: string): Promise<string | null> {
-  return SecureStore.getItemAsync(deviceTokenKey(instanceId));
+  return records.get(deviceTokenKey(instanceId));
 }
 
 export async function saveDeviceToken(instanceId: string, token: string): Promise<void> {
-  await SecureStore.setItemAsync(deviceTokenKey(instanceId), token);
+  await records.set(deviceTokenKey(instanceId), token);
 }
 
 export async function deleteDeviceToken(instanceId: string): Promise<void> {
-  await SecureStore.deleteItemAsync(deviceTokenKey(instanceId));
+  await records.set(deviceTokenKey(instanceId), null);
 }
 
 export async function loadPendingPairing(): Promise<PendingPairingAttempt | null> {
-  return readJson<PendingPairingAttempt>(STORAGE_KEYS.pendingPairing);
+  const pending = await readJson<PendingPairingAttempt & { expiresAt?: number }>(STORAGE_KEYS.pendingPairing);
+  if (!pending) return null;
+  if (typeof pending.expiresAt !== 'number' || Date.now() >= pending.expiresAt) {
+    await records.update(STORAGE_KEYS.pendingPairing, raw => raw === JSON.stringify(pending) ? null : raw);
+    return null;
+  }
+  return pending;
 }
 
 export async function savePendingPairing(attempt: PendingPairingAttempt | null): Promise<void> {
-  if (!attempt) await SecureStore.deleteItemAsync(STORAGE_KEYS.pendingPairing);
-  else await writeJson(STORAGE_KEYS.pendingPairing, attempt);
+  if (!attempt) await records.set(STORAGE_KEYS.pendingPairing, null);
+  else await writeJson(STORAGE_KEYS.pendingPairing, { ...attempt, expiresAt: Date.now() + 600_000 });
 }
 
 export async function loadNotificationSettings(): Promise<NotificationSettings> {
@@ -96,11 +103,11 @@ export async function saveNotificationSettings(settings: NotificationSettings): 
 }
 
 export async function loadTheme(): Promise<ThemeMode> {
-  return normalizeTheme(await SecureStore.getItemAsync(STORAGE_KEYS.theme));
+  return normalizeTheme(await records.get(STORAGE_KEYS.theme));
 }
 
 export async function saveTheme(mode: ThemeMode): Promise<void> {
-  await SecureStore.setItemAsync(STORAGE_KEYS.theme, mode);
+  await records.set(STORAGE_KEYS.theme, mode);
 }
 
 export async function loadPreferences(): Promise<AppPreferences> {
@@ -118,41 +125,66 @@ export async function loadLastChat(): Promise<LastChatRef | null> {
 }
 
 export async function saveLastChat(ref: LastChatRef | null): Promise<void> {
-  if (!ref) await SecureStore.deleteItemAsync(STORAGE_KEYS.lastChat);
+  if (!ref) await records.set(STORAGE_KEYS.lastChat, null);
   else await writeJson(STORAGE_KEYS.lastChat, ref);
 }
 
-export async function loadBookmarks(): Promise<BookmarkItem[]> {
-  return sanitizeBookmarks(await readJson<unknown>(STORAGE_KEYS.bookmarks));
+type DraftIndex = Array<{ session: string; id: string; updatedAt: number }>;
+const draftIndexKey = 'dsh.draftIndex.v2';
+let draftQueue = Promise.resolve();
+
+function withDrafts<T>(operation: (index: DraftIndex) => Promise<T>): Promise<T> {
+  const result = draftQueue.then(async () => {
+    let index = await readJson<DraftIndex>(draftIndexKey);
+    if (!index) {
+      const legacy = await readJson<Record<string, string>>(STORAGE_KEYS.drafts) ?? {};
+      index = [];
+      for (const [session, text] of Object.entries(legacy)) {
+        if (typeof text !== 'string' || !text.trim()) continue;
+        const id = 'dsh.draft.' + generateUuid();
+        await records.set(id, text);
+        index.push({ session, id, updatedAt: Date.now() });
+      }
+      await writeJson(draftIndexKey, index);
+      if (await records.get(draftIndexKey) === JSON.stringify(index)) await records.set(STORAGE_KEYS.drafts, null);
+    }
+    return operation(index);
+  });
+  draftQueue = result.then(() => {}, () => {});
+  return result;
 }
 
-export async function saveBookmarks(items: BookmarkItem[]): Promise<void> {
-  await writeJson(STORAGE_KEYS.bookmarks, items.slice(0, 100));
+export function loadDrafts(): Promise<Record<string, string>> {
+  return withDrafts(async index => Object.fromEntries(await Promise.all(
+    index.map(async row => [row.session, await records.get(row.id) ?? ''] as const),
+  )));
 }
 
-export async function loadDrafts(): Promise<Record<string, string>> {
-  const raw = await readJson<Record<string, string>>(STORAGE_KEYS.drafts);
-  return raw && typeof raw === 'object' ? raw : {};
+export function loadDraft(session: string) {
+  return withDrafts(async index => {
+    const row = index.find(item => item.session === session);
+    return row ? await records.get(row.id) ?? '' : '';
+  });
 }
 
-export async function saveDraft(sessionKey: string, text: string): Promise<void> {
-  const drafts = await loadDrafts();
-  if (!text.trim()) {
-    delete drafts[sessionKey];
-  } else {
-    drafts[sessionKey] = text.slice(0, 4000);
-  }
-  // Keep at most 20 recent drafts to stay well within SecureStore limits.
-  const entries = Object.entries(drafts).slice(-20);
-  await writeJson(STORAGE_KEYS.drafts, Object.fromEntries(entries));
-}
-
-export async function loadNotes(): Promise<NoteItem[]> {
-  return sanitizeNotes(await readJson<unknown>(STORAGE_KEYS.notes));
-}
-
-export async function saveNotes(notes: NoteItem[]): Promise<void> {
-  await writeJson(STORAGE_KEYS.notes, notes);
+export function saveDraft(session: string, text: string) {
+  return withDrafts(async index => {
+    const next = index.filter(row => row.session !== session);
+    const id = 'dsh.draft.' + generateUuid();
+    if (text.trim()) {
+      await records.set(id, text);
+      next.push({ session, id, updatedAt: Date.now() });
+    }
+    const recent = next.sort((a,b) => a.updatedAt - b.updatedAt).slice(-20);
+    try {
+      await writeJson(draftIndexKey, recent);
+    } catch (error) {
+      if (text.trim()) await records.set(id, null).catch(() => {});
+      throw error;
+    }
+    const keep = new Set(recent.map(row => row.id));
+    for (const row of index) if (!keep.has(row.id)) await records.set(row.id, null).catch(() => {});
+  });
 }
 
 export interface PersistedDrawerCache {
@@ -181,7 +213,7 @@ export async function loadDrawerCache(instanceId: string): Promise<PersistedDraw
 
 export async function saveDrawerCache(instanceId: string, cache: Omit<PersistedDrawerCache, 'savedAt'>): Promise<void> {
   try {
-    // Stay strictly under Android SecureStore's 2048-byte UTF-8 limit to avoid warnings and slow writes.
+    // Keep the disposable drawer snapshot within the project byte budget.
     const utf8Bytes = (s: string) => {
       let bytes = 0;
       for (let i = 0; i < s.length; i++) {
@@ -220,7 +252,7 @@ export async function saveDrawerCache(instanceId: string, cache: Omit<PersistedD
       });
     }
     if (utf8Bytes(serialized) <= 1950) {
-      await SecureStore.setItemAsync(drawerCacheKey(instanceId), serialized);
+      await records.set(drawerCacheKey(instanceId), serialized);
     }
   } catch {
     // Ignore storage quota errors; in-memory cache still works.

@@ -111,144 +111,71 @@ export function consumeSseWithXhr(
   onError?: (status: number, body: string) => Error,
   livenessTimeoutMs = 35_000,
   connectTimeoutMs = 5_000,
-): Promise<void> {
+): Promise<'cancelled' | 'rotated' | 'server-ended'> {
   return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      resolve();
-      return;
-    }
+    if (signal?.aborted) return resolve('cancelled');
     const xhr = new XMLHttpRequest();
     const parser = new SseParser();
     let offset = 0;
     let settled = false;
-    let connected = false;
-    let livenessTimer: ReturnType<typeof setTimeout> | null = null;
-    const MAX_XHR_BUFFER_CHARS = 2 * 1024 * 1024;
+    let watchdog: ReturnType<typeof setTimeout> | undefined;
 
-    const clearWatchdog = () => {
-      if (livenessTimer) {
-        clearTimeout(livenessTimer);
-        livenessTimer = null;
-      }
-    };
-
-    const finish = (fn: () => void) => {
+    function finish(reason: 'cancelled' | 'rotated' | 'server-ended' | 'connect-timeout' | 'heartbeat-timeout' | 'network-error', error?: unknown) {
       if (settled) return;
+      // RN may synchronously dispatch onabort from abort().
       settled = true;
-      clearWatchdog();
-      signal?.removeEventListener('abort', handleAbort);
-      fn();
-    };
-
-    const armWatchdog = (phase: 'connect' | 'liveness' = connected ? 'liveness' : 'connect') => {
-      clearWatchdog();
-      const timeoutMs = phase === 'connect' ? connectTimeoutMs : livenessTimeoutMs;
-      if (timeoutMs <= 0) return;
-      livenessTimer = setTimeout(() => {
-        try {
-          xhr.abort();
-        } catch {
-          // Ignore abort errors.
-        }
-        finish(() =>
-          reject(
-            new Error(
-              phase === 'connect'
-                ? '实时流建连超时，正在切换通道'
-                : '实时流心跳超时，正在重连',
-            ),
-          ),
-        );
-      }, timeoutMs);
-    };
-
-    const drain = (final = false) => {
-      let text = '';
-      try {
-        text = xhr.responseText || '';
-      } catch {
-        return;
+      clearTimeout(watchdog);
+      signal?.removeEventListener('abort', cancel);
+      xhr.onabort = xhr.onerror = xhr.onprogress = xhr.onreadystatechange = xhr.onload = null;
+      if (reason !== 'server-ended') {
+        try { xhr.abort(); } catch { /* already closed */ }
       }
-      if (text.length > offset) {
-        connected = true;
-        armWatchdog('liveness');
-        const delta = text.slice(offset);
-        offset = text.length;
-        for (const msg of parser.push(delta)) onMessage(msg);
-      } else if (final) {
-        connected = true;
-        armWatchdog('liveness');
+      if (reason === 'cancelled' || reason === 'rotated' || reason === 'server-ended') resolve(reason);
+      else {
+        const message = reason === 'connect-timeout' ? '实时流建连超时' :
+          reason === 'heartbeat-timeout' ? '实时流心跳超时' : '网络连接中断';
+        reject(Object.assign(error instanceof Error ? error : new Error(message), { reason }));
       }
-      if (final) {
-        for (const msg of parser.flush()) onMessage(msg);
-      } else if (offset >= MAX_XHR_BUFFER_CHARS) {
-        // Rotate long-lived XHR stream cleanly so responseText memory stays bounded.
-        try {
-          xhr.abort();
-        } catch {}
-        finish(resolve);
-      }
-    };
-
-    const handleAbort = () => {
-      try {
-        xhr.abort();
-      } catch {
-        // Ignore abort errors during teardown.
-      }
-      finish(resolve);
-    };
-
-    signal?.addEventListener('abort', handleAbort, { once: true });
-    xhr.open('GET', url, true);
-    xhr.timeout = 0;
-    for (const [k, v] of Object.entries(headers)) {
-      xhr.setRequestHeader(k, v);
     }
-    armWatchdog('connect');
-
-    xhr.onreadystatechange = () => {
-      if (signal?.aborted) return;
-      if (xhr.readyState >= 3 && xhr.status >= 200 && xhr.status < 300) {
-        drain(false);
-      }
-    };
-
-    xhr.onprogress = () => {
-      if (signal?.aborted) return;
-      if (xhr.status >= 200 && xhr.status < 300) {
-        drain(false);
-      }
-    };
-
-    xhr.onload = () => {
-      if (signal?.aborted) {
-        finish(resolve);
-        return;
-      }
-      if (xhr.status >= 200 && xhr.status < 300) {
-        drain(true);
-        finish(resolve);
-      } else {
-        const err = onError
-          ? onError(xhr.status, xhr.responseText || '')
-          : new Error(`实时流连接失败 (${xhr.status})`);
-        finish(() => reject(err));
-      }
-    };
-
-    xhr.onerror = () => {
-      if (signal?.aborted) {
-        finish(resolve);
-        return;
-      }
-      finish(() => reject(new Error('网络连接中断')));
-    };
-
-    xhr.onabort = () => {
-      finish(resolve);
-    };
-
-    xhr.send();
+    function cancel() { finish('cancelled'); }
+    function arm(connecting: boolean) {
+      clearTimeout(watchdog);
+      const ms = connecting ? connectTimeoutMs : livenessTimeoutMs;
+      if (ms > 0) watchdog = setTimeout(() => finish(connecting ? 'connect-timeout' : 'heartbeat-timeout'), ms);
+    }
+    function drain(final: boolean) {
+      if (settled || xhr.status < 200 || xhr.status >= 300) return;
+      try {
+        const text = xhr.responseText || '';
+        if (text.length > offset) {
+          const delta = text.slice(offset);
+          offset = text.length;
+          arm(false);
+          for (const message of parser.push(delta)) {
+            if (settled) return;
+            onMessage(message);
+          }
+        }
+        if (final) {
+          for (const message of parser.flush()) if (!settled) onMessage(message);
+          finish('server-ended');
+        } else if (offset >= 2 * 1024 * 1024) finish('rotated');
+      } catch (error) { finish('network-error', error); }
+    }
+    try {
+      signal?.addEventListener('abort', cancel, { once: true });
+      xhr.open('GET', url, true);
+      xhr.timeout = 0;
+      for (const [key, value] of Object.entries(headers)) xhr.setRequestHeader(key, value);
+      xhr.onreadystatechange = () => { if (xhr.readyState >= 3) drain(false); };
+      xhr.onprogress = () => drain(false);
+      xhr.onload = () => {
+        if (xhr.status >= 200 && xhr.status < 300) drain(true);
+        else finish('network-error', onError?.(xhr.status, xhr.responseText || ''));
+      };
+      xhr.onerror = xhr.onabort = () => finish('network-error');
+      arm(true);
+      xhr.send();
+    } catch (error) { finish('network-error', error); }
   });
 }

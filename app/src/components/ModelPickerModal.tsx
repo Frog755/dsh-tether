@@ -1,7 +1,8 @@
 import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useState } from 'react';
 import {
+  ActivityIndicator,
   BackHandler,
-  Dimensions,
+  Keyboard,
   FlatList,
   Pressable,
   StyleSheet,
@@ -14,67 +15,40 @@ import Animated, {
   interpolate,
   runOnJS,
   useAnimatedStyle,
+  useReducedMotion,
   useSharedValue,
-  withSpring,
   withTiming,
 } from 'react-native-reanimated';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useComposerSheet } from '../hooks/useComposerSheet.ts';
 import type { ModelInfo, ModelSelection, ProviderModels } from '../core/types.ts';
-import type { AppTheme } from '../theme.ts';
+import { UI, type AppTheme } from '../theme.ts';
 import type { OverlayHandle } from './AnchoredMenu.tsx';
 import { DshIcon } from './DshIcon.tsx';
 import { ProviderIcon } from './ProviderIcon.tsx';
+import { formatEffortLabel } from '../core/reasoningEffort.ts';
 import { ReasoningEffortSlider } from './ReasoningEffortSlider.tsx';
 
-const SCREEN_HEIGHT = Dimensions.get('window').height;
-const SHEET_MAX_HEIGHT = Math.round(SCREEN_HEIGHT * 0.78);
-
-const EFFORT_META: Record<string, { label: string; color: string }> = {
-  off: { label: 'Off', color: '#81858C' },
-  none: { label: 'Off', color: '#81858C' },
-  minimal: { label: 'Minimal', color: '#60A5FA' },
-  low: { label: 'Low', color: '#4D93F8' },
-  medium: { label: 'Medium', color: '#4D6BFE' },
-  high: { label: 'High', color: '#9333EA' },
-  xhigh: { label: 'XHigh', color: '#7C3AED' },
-  max: { label: 'Max', color: '#8B5CF6' },
-};
-
-const OPEN_SPRING = {
-  damping: 28,
-  stiffness: 340,
-  mass: 0.92,
-  overshootClamping: false,
-  restDisplacementThreshold: 0.004,
-  restSpeedThreshold: 0.02,
-} as const;
-
-const CLOSE_TIMING = {
-  duration: 165,
+const OPEN_TIMING = {
+  duration: UI.motion.sheetEnterMs,
   easing: Easing.out(Easing.cubic),
 } as const;
 
-export function formatEffortLabel(effort?: string): string {
-  if (!effort) return '';
-  const key = effort.toLowerCase();
-  return EFFORT_META[key]?.label ?? effort;
-}
-
-export function getEffortColor(effort: string | undefined, fallback: string): string {
-  if (!effort) return fallback;
-  return EFFORT_META[effort.toLowerCase()]?.color ?? fallback;
-}
+const CLOSE_TIMING = {
+  duration: UI.motion.sheetExitMs,
+  easing: Easing.out(Easing.cubic),
+} as const;
 
 type ListRow =
-  | { kind: 'default'; key: string }
   | { kind: 'header'; key: string; title: string; provider: string }
-  | { kind: 'model'; key: string; model: ModelInfo; meta: string };
+  | { kind: 'model'; key: string; model: ModelInfo; meta: string; isLastInGroup: boolean };
 
 interface Props {
   theme: AppTheme;
   providers: ProviderModels[];
   selected: ModelSelection | null;
   defaultSelection: ModelSelection | null;
+  pending: boolean;
+  failure: { selection: ModelSelection | null; reason: string } | null;
   onSelect: (selection: ModelSelection | null) => void;
   onVisibilityChange?: (open: boolean) => void;
 }
@@ -90,57 +64,64 @@ const DefaultRow = React.memo(function DefaultRow({
   theme: AppTheme;
   onPick: () => void;
 }) {
+  const defaultSummary = defaultSelection
+    ? `${defaultSelection.provider}/${defaultSelection.model}${
+        defaultSelection.reasoningEffort
+          ? ` · ${formatEffortLabel(defaultSelection.reasoningEffort)}`
+          : ''
+      }`
+    : '';
   return (
-    <Pressable
-      style={({ pressed }) => [
-        styles.modelRow,
-        {
-          backgroundColor: isSelected ? theme.accentSoft : theme.bg,
-          borderColor: isSelected ? theme.accent : theme.divider,
-          marginBottom: 10,
-        },
-        pressed && styles.pressed,
-      ]}
-      onPress={onPick}
-    >
-      <ProviderIcon provider="default" displayName="默认" size={34} />
-      <View style={styles.modelCopy}>
-        <Text
-          style={{
-            color: isSelected ? theme.accent : theme.text,
-            fontWeight: '600',
-            fontSize: 14,
-          }}
-        >
-          跟随宿主默认
-        </Text>
-        {defaultSelection ? (
-          <Text style={{ color: theme.textMuted, fontSize: 12, marginTop: 2 }} numberOfLines={1}>
-            {defaultSelection.provider}/{defaultSelection.model}
-            {defaultSelection.reasoningEffort
-              ? ` · ${formatEffortLabel(defaultSelection.reasoningEffort)}`
-              : ''}
+    <View style={[styles.defaultWrap, { borderBottomColor: theme.divider }]}>
+      <Pressable
+        accessibilityRole="radio"
+        accessibilityLabel={defaultSummary ? `跟随宿主默认，${defaultSummary}` : '跟随宿主默认'}
+        accessibilityState={{ checked: isSelected, selected: isSelected }}
+        style={({ pressed }) => [
+          styles.modelRow,
+          isSelected && { backgroundColor: theme.accentSoft },
+          pressed && styles.pressed,
+        ]}
+        onPress={onPick}
+      >
+        <ProviderIcon provider="default" displayName="默认" size={28} />
+        <View style={styles.modelCopy}>
+          <Text
+            style={[
+              styles.modelName,
+              { color: isSelected ? theme.accent : theme.text },
+            ]}
+            numberOfLines={1}
+          >
+            跟随宿主默认
           </Text>
-        ) : null}
-      </View>
-      {isSelected ? <DshIcon name="Check" size={18} color={theme.accent} /> : null}
-    </Pressable>
+          {defaultSummary ? (
+            <Text style={[styles.modelMeta, { color: theme.textMuted }]} numberOfLines={2}>
+              {defaultSummary}
+            </Text>
+          ) : null}
+        </View>
+        {isSelected ? <DshIcon name="Check" size={18} color={theme.accent} /> : null}
+      </Pressable>
+    </View>
   );
 });
 
 const HeaderRow = React.memo(function HeaderRow({
   provider,
   title,
-  textMuted,
+  textSecondary,
 }: {
   provider: string;
   title: string;
-  textMuted: string;
+  textSecondary: string;
 }) {
   return (
     <View style={styles.groupTitleRow}>
-      <ProviderIcon provider={provider} displayName={title} size={22} />
-      <Text style={[styles.groupTitle, { color: textMuted }]}>{title}</Text>
+      <ProviderIcon provider={provider} displayName={title} size={18} />
+      <Text style={[styles.groupTitle, { color: textSecondary }]} numberOfLines={1}>
+        {title}
+      </Text>
     </View>
   );
 });
@@ -150,6 +131,8 @@ const ModelRow = React.memo(function ModelRow({
   meta,
   displayName,
   isActive,
+  isHostDefault,
+  isLastInGroup,
   theme,
   onPick,
 }: {
@@ -157,18 +140,23 @@ const ModelRow = React.memo(function ModelRow({
   meta: string;
   displayName: string | undefined;
   isActive: boolean;
+  isHostDefault: boolean;
+  isLastInGroup: boolean;
   theme: AppTheme;
   onPick: (model: ModelInfo) => void;
 }) {
   return (
     <Pressable
+      accessibilityRole="radio"
+      accessibilityLabel={`${model.name}，${model.provider}，${meta}${isHostDefault ? '，当前宿主默认' : ''}`}
+      accessibilityState={{ checked: isActive, selected: isActive }}
       style={({ pressed }) => [
         styles.modelRow,
-        {
-          backgroundColor: isActive ? theme.accentSoft : theme.bg,
-          borderColor: isActive ? theme.accent : theme.divider,
-          marginBottom: 6,
+        !isLastInGroup && !isActive && {
+          borderBottomColor: theme.divider,
+          borderBottomWidth: StyleSheet.hairlineWidth,
         },
+        isActive && { backgroundColor: theme.accentSoft },
         pressed && styles.pressed,
       ]}
       onPress={() => onPick(model)}
@@ -178,52 +166,67 @@ const ModelRow = React.memo(function ModelRow({
         displayName={displayName}
         modelId={model.id}
         modelName={model.name}
-        size={36}
+        size={28}
       />
       <View style={styles.modelCopy}>
         <Text
-          style={{
-            color: isActive ? theme.accent : theme.text,
-            fontSize: 14,
-            fontWeight: '600',
-          }}
-          numberOfLines={1}
+          style={[
+            styles.modelName,
+            { color: isActive ? theme.accent : theme.text },
+          ]}
+          numberOfLines={2}
         >
           {model.name}
         </Text>
-        <Text style={{ color: theme.textMuted, fontSize: 11.5, marginTop: 2 }} numberOfLines={1}>
+        <Text style={[styles.modelMeta, { color: theme.textMuted }]} numberOfLines={2}>
           {meta}
         </Text>
       </View>
-      {isActive ? <DshIcon name="Check" size={18} color={theme.accent} /> : null}
+      {isActive ? (
+        <DshIcon name="Check" size={18} color={theme.accent} />
+      ) : isHostDefault ? (
+        <View style={[styles.defaultBadge, { backgroundColor: theme.surfaceAlt }]}>
+          <Text style={[styles.defaultBadgeText, { color: theme.textMuted }]}>宿主默认</Text>
+        </View>
+      ) : null}
     </Pressable>
   );
 });
 
 /**
- * Zero-latency UI-thread Model & Reasoning Effort sheet.
- * - Controlled imperatively via ref so opening/closing NEVER re-renders ChatScreen.
- * - Drops renderToHardwareTextureAndroid so the live ReasoningEffortSlider never forces
- *   full-sheet 10MB offscreen Vulkan texture re-rasterization per frame.
- * - Defers slider frame clock until the slide-up finishes so frame 1–N stay locked at 144Hz.
+ * Model and reasoning effort overlay sheet.
+ * Controlled imperatively via ref to avoid parent screen re-renders on toggle,
+ * and activates slider animation only while open.
  */
 export const ModelPickerModal = React.memo(
   forwardRef<OverlayHandle, Props>(function ModelPickerModal(
-    { theme, providers, selected, defaultSelection, onSelect, onVisibilityChange },
+    {
+      theme,
+      providers,
+      selected,
+      defaultSelection,
+      pending,
+      failure,
+      onSelect,
+      onVisibilityChange,
+    },
     ref,
   ) {
-    const insets = useSafeAreaInsets();
+    const reducedMotion = useReducedMotion();
     const [query, setQuery] = useState('');
     const [interactive, setInteractive] = useState(false);
-    const [sliderActive, setSliderActive] = useState(false);
+    const sheet = useComposerSheet(interactive);
 
     const progress = useSharedValue(0);
     const openFlag = useSharedValue(0);
+    const epochSV = useSharedValue(0);
 
     const notifyOpen = useCallback(
       (next: boolean) => {
         setInteractive(next);
-        if (!next) setSliderActive(false);
+        if (!next) {
+          setQuery('');
+        }
         onVisibilityChange?.(next);
       },
       [onVisibilityChange],
@@ -232,26 +235,35 @@ export const ModelPickerModal = React.memo(
     const open = useCallback(() => {
       if (openFlag.value === 1) return;
       openFlag.value = 1;
-      // Start UI-thread spring immediately; activate slider starlight clock after sheet settles.
-      progress.value = withSpring(1, OPEN_SPRING, finished => {
-        if (finished && openFlag.value === 1) {
-          runOnJS(setSliderActive)(true);
-        }
-      });
+      epochSV.value += 1;
+      if (reducedMotion) {
+        progress.value = 1;
+        setInteractive(true);
+        onVisibilityChange?.(true);
+        return;
+      }
+      progress.value = withTiming(1, OPEN_TIMING);
       setInteractive(true);
       onVisibilityChange?.(true);
-    }, [onVisibilityChange, openFlag, progress]);
+    }, [epochSV, onVisibilityChange, openFlag, progress, reducedMotion]);
 
     const close = useCallback(() => {
       if (openFlag.value === 0) return;
+      Keyboard.dismiss();
       openFlag.value = 0;
-      setSliderActive(false);
+      const closeEpoch = epochSV.value + 1;
+      epochSV.value = closeEpoch;
+      if (reducedMotion) {
+        progress.value = 0;
+        notifyOpen(false);
+        return;
+      }
       progress.value = withTiming(0, CLOSE_TIMING, finished => {
-        if (finished && openFlag.value === 0) {
+        if (finished && openFlag.value === 0 && epochSV.value === closeEpoch) {
           runOnJS(notifyOpen)(false);
         }
       });
-    }, [notifyOpen, openFlag, progress]);
+    }, [epochSV, notifyOpen, openFlag, progress, reducedMotion]);
 
     const toggle = useCallback(() => {
       if (openFlag.value === 1) close();
@@ -298,28 +310,41 @@ export const ModelPickerModal = React.memo(
 
     const currentEffort = effectiveSelection?.reasoningEffort;
 
+    const currentSummaryLabel = useMemo(() => {
+      if (!effectiveSelection) return '';
+      const name = activeModelInfo?.name || effectiveSelection.model;
+      return `${name} · ${effectiveSelection.provider}${selected === null ? '（默认）' : ''}`;
+    }, [activeModelInfo?.name, effectiveSelection, selected]);
+
     const handlePickEffort = useCallback(
       (effort: string | undefined) => {
-        if (!effectiveSelection) return;
+        if (openFlag.value !== 1 || !effectiveSelection) return;
         onSelect({
           provider: effectiveSelection.provider,
           model: effectiveSelection.model,
           ...(effort ? { reasoningEffort: effort } : {}),
         });
       },
-      [effectiveSelection, onSelect],
+      [effectiveSelection, onSelect, openFlag],
     );
 
     const handlePickModel = useCallback(
       (model: ModelInfo) => {
+        if (openFlag.value !== 1) return;
+        Keyboard.dismiss();
+        setQuery('');
         const supported = model.reasoningEfforts;
         let nextEffort: string | undefined;
         if (supported && supported.length > 0) {
           if (currentEffort && supported.includes(currentEffort)) {
             nextEffort = currentEffort;
-          } else {
-            nextEffort = model.defaultReasoningEffort || supported[supported.length - 1];
+          } else if (
+            model.defaultReasoningEffort &&
+            supported.includes(model.defaultReasoningEffort)
+          ) {
+            nextEffort = model.defaultReasoningEffort;
           }
+          // When no defaultReasoningEffort is declared, preserve default semantics (undefined).
         }
         onSelect({
           provider: model.provider,
@@ -327,21 +352,25 @@ export const ModelPickerModal = React.memo(
           ...(nextEffort ? { reasoningEffort: nextEffort } : {}),
         });
       },
-      [currentEffort, onSelect],
+      [currentEffort, onSelect, openFlag],
     );
 
     const handlePickDefault = useCallback(() => {
+      if (openFlag.value !== 1) return;
+      Keyboard.dismiss();
       onSelect(null);
-      close();
-    }, [close, onSelect]);
+    }, [onSelect, openFlag]);
+
+    const normalizedQuery = query.trim().toLowerCase();
 
     const rows = useMemo<ListRow[]>(() => {
-      const q = query.trim().toLowerCase();
-      const out: ListRow[] = [{ kind: 'default', key: '__default__' }];
+      const out: ListRow[] = [];
       for (const p of providers) {
-        const matched = q
+        const matched = normalizedQuery
           ? p.models.filter(m =>
-              `${p.displayName} ${p.provider} ${m.name} ${m.id}`.toLowerCase().includes(q),
+              `${p.displayName} ${p.provider} ${m.name} ${m.id}`
+                .toLowerCase()
+                .includes(normalizedQuery),
             )
           : p.models;
         if (matched.length === 0) continue;
@@ -351,18 +380,23 @@ export const ModelPickerModal = React.memo(
           title: p.displayName,
           provider: p.provider,
         });
-        for (const m of matched) {
-          const meta =
-            `${m.provider}/${m.id}` +
-            (m.reasoningEfforts?.length
-              ? ` · ${m.reasoningEfforts.map(formatEffortLabel).join('/')}`
-              : '') +
-            (m.inputModalities?.includes('image') ? ' · 视觉' : '');
-          out.push({ kind: 'model', key: `m:${m.provider}:${m.id}`, model: m, meta });
-        }
+        matched.forEach((m, idx) => {
+          const meta = [
+            m.id,
+            m.inputModalities?.includes('image') ? '视觉' : '',
+            m.reasoningEfforts?.length ? m.reasoningEfforts.map(formatEffortLabel).join('/') : '',
+          ].filter(Boolean).join(' · ');
+          out.push({
+            kind: 'model',
+            key: `m:${m.provider}:${m.id}`,
+            model: m,
+            meta,
+            isLastInGroup: idx === matched.length - 1,
+          });
+        });
       }
       return out;
-    }, [providers, query]);
+    }, [normalizedQuery, providers]);
 
     const providerDisplayNames = useMemo(
       () => new Map(providers.map(provider => [provider.provider, provider.displayName])),
@@ -373,44 +407,39 @@ export const ModelPickerModal = React.memo(
 
     const renderItem = useCallback(
       ({ item }: { item: ListRow }) => {
-        if (item.kind === 'default') {
-          return (
-            <DefaultRow
-              isSelected={selected === null}
-              defaultSelection={defaultSelection}
-              theme={theme}
-              onPick={handlePickDefault}
-            />
-          );
-        }
         if (item.kind === 'header') {
           return (
             <HeaderRow
               provider={item.provider}
               title={item.title}
-              textMuted={theme.textMuted}
+              textSecondary={theme.textSecondary}
             />
           );
         }
         const m = item.model;
+        // Explicitly selected model gets active check; host default gets a subtle tag when following default.
         const isActive =
-          effectiveSelection?.provider === m.provider && effectiveSelection?.model === m.id;
+          selected !== null && selected.provider === m.provider && selected.model === m.id;
+        const isHostDefault =
+          selected === null &&
+          defaultSelection?.provider === m.provider &&
+          defaultSelection?.model === m.id;
         return (
           <ModelRow
             model={m}
             meta={item.meta}
             displayName={providerDisplayNames.get(m.provider)}
             isActive={isActive}
+            isHostDefault={isHostDefault}
+            isLastInGroup={item.isLastInGroup}
             theme={theme}
             onPick={handlePickModel}
           />
         );
       },
       [
-        defaultSelection,
-        effectiveSelection?.model,
-        effectiveSelection?.provider,
-        handlePickDefault,
+        defaultSelection?.model,
+        defaultSelection?.provider,
         handlePickModel,
         providerDisplayNames,
         selected,
@@ -418,64 +447,146 @@ export const ModelPickerModal = React.memo(
       ],
     );
 
+    const listHeader = useMemo(() => {
+      if (normalizedQuery) return null;
+      return (
+        <DefaultRow
+          isSelected={selected === null}
+          defaultSelection={defaultSelection}
+          theme={theme}
+          onPick={handlePickDefault}
+        />
+      );
+    }, [defaultSelection, handlePickDefault, normalizedQuery, selected, theme]);
+
     const listEmpty = useMemo(
       () => (
-        <Text style={{ color: theme.textMuted, textAlign: 'center', marginTop: 24 }}>
-          没有找到匹配的模型
-        </Text>
+        <View style={styles.emptyWrap}>
+          <Text style={[styles.emptyText, { color: theme.textMuted }]}>
+            {normalizedQuery ? '没有找到匹配的模型' : '当前宿主未返回可用模型'}
+          </Text>
+        </View>
       ),
-      [theme.textMuted],
+      [normalizedQuery, theme.textMuted],
     );
 
     const backdropStyle = useAnimatedStyle(() => ({
-      opacity: interpolate(progress.value, [0, 1], [0, 0.48]),
+      opacity: interpolate(progress.value, [0, 1], [0, 0.32]),
     }));
 
-    const sheetStyle = useAnimatedStyle(() => ({
-      opacity: interpolate(progress.value, [0, 0.06, 1], [0, 1, 1]),
-      transform: [
-        { translateY: interpolate(progress.value, [0, 1], [SHEET_MAX_HEIGHT + 48, 0]) },
-      ],
-    }));
+    const sheetStyle = useAnimatedStyle(() => {
+      const p = progress.value;
+      if (reducedMotion) {
+        return { opacity: p };
+      }
+      return {
+        opacity: interpolate(p, [0, 0.25, 1], [0, 0.94, 1]),
+        transform: [
+          { translateY: interpolate(p, [0, 1], [20, 0]) },
+          { scale: interpolate(p, [0, 1], [0.97, 1]) },
+        ],
+      };
+    }, [reducedMotion]);
 
     return (
-      <View style={styles.overlayRoot} pointerEvents={interactive ? 'auto' : 'none'}>
+      <View
+        onLayout={sheet.onLayout}
+        style={styles.overlayRoot}
+        pointerEvents={interactive ? 'auto' : 'none'}
+        accessibilityElementsHidden={!interactive}
+        importantForAccessibility={interactive ? 'auto' : 'no-hide-descendants'}
+      >
         <Animated.View style={[styles.backdrop, backdropStyle]}>
-          <Pressable style={StyleSheet.absoluteFill} onPress={close} />
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="关闭模型选择面板"
+            style={StyleSheet.absoluteFill}
+            onPress={close}
+          />
         </Animated.View>
 
         <Animated.View
+          accessibilityViewIsModal={interactive}
           style={[
             styles.sheet,
             {
-              maxHeight: SHEET_MAX_HEIGHT,
-              backgroundColor: theme.surface,
-              borderColor: theme.border,
-              paddingBottom: Math.max(insets.bottom, 12),
+              ...sheet.bounds,
+              height: sheet.bounds.maxHeight,
+              backgroundColor: theme.elevated,
+              borderColor: theme.menuBorder,
             },
             sheetStyle,
           ]}
         >
-          <View style={styles.handleWrap}>
-            <View style={[styles.handle, { backgroundColor: theme.border }]} />
-          </View>
-
           <View style={[styles.header, { borderBottomColor: theme.menuHairline }]}>
-            <Text style={[styles.title, { color: theme.text }]}>
-              {availableEfforts.length > 0 ? '模型与推理等级' : '选择模型'}
-            </Text>
+            <View style={styles.headerCopy}>
+              <Text style={[styles.title, { color: theme.text }]}>
+                选择模型
+              </Text>
+              {currentSummaryLabel && !sheet.searching ? (
+                <Text style={[styles.currentSub, { color: theme.textSecondary }]} numberOfLines={2} ellipsizeMode="middle">
+                  {currentSummaryLabel}
+                </Text>
+              ) : null}
+            </View>
+            {pending && <ActivityIndicator accessibilityLabel="正在切换模型" size="small" color={theme.accent} />}
             <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="完成模型选择"
               onPress={close}
-              hitSlop={{ top: 8, bottom: 8, left: 12, right: 12 }}
-              style={({ pressed }) => pressed && styles.pressed}
+              style={({ pressed }) => [styles.closeBtn, pressed && styles.pressed]}
             >
-              <Text style={{ color: theme.accent, fontSize: 15, fontWeight: '600' }}>完成</Text>
+              <Text style={{ color: theme.accent, fontWeight: '600' }}>完成</Text>
             </Pressable>
           </View>
 
-          {availableEfforts.length > 0 ? (
+          {failure && (
+            <View style={[styles.retryRow, { backgroundColor: theme.dangerSoft }]}>
+              <Text accessibilityLiveRegion="polite" numberOfLines={3}
+                style={[styles.retryReason, { color: theme.danger }]}>
+                {failure.selection?.model ?? '默认模型'} 切换失败 · {failure.reason}
+              </Text>
+              <Pressable accessibilityRole="button" accessibilityLabel="重试模型切换"
+                onPress={() => onSelect(failure.selection)} style={styles.retryButton}>
+                <Text style={{ color: theme.danger, fontWeight: '700' }}>重试</Text>
+              </Pressable>
+            </View>
+          )}
+          <View style={styles.searchWrap}>
+            <View
+              style={[
+                styles.searchField,
+                { backgroundColor: theme.surfaceAlt, borderColor: theme.divider },
+              ]}
+            >
+              <DshIcon name="MagnifyingGlassSearch" size={16} color={theme.textMuted} />
+              <TextInput
+                accessibilityLabel="搜索模型或提供方"
+                style={[styles.searchInput, { color: theme.text }]}
+                value={query}
+                onChangeText={setQuery}
+                placeholder="搜索模型或提供方"
+                placeholderTextColor={theme.placeholder}
+                autoCorrect={false}
+                autoCapitalize="none"
+                returnKeyType="search"
+              />
+              {query.length > 0 ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="清空搜索"
+                  style={styles.clearBtn}
+                  onPress={() => setQuery('')}
+                >
+                  <DshIcon name="CloseBold" size={14} color={theme.textMuted} />
+                </Pressable>
+              ) : null}
+            </View>
+          </View>
+
+          {availableEfforts.length > 0 && !sheet.searching ? (
             <ReasoningEffortSlider
-              visible={sliderActive}
+              visible={interactive}
               theme={theme}
               efforts={availableEfforts}
               value={currentEffort}
@@ -483,29 +594,21 @@ export const ModelPickerModal = React.memo(
             />
           ) : null}
 
-          <View style={styles.searchWrap}>
-            <TextInput
-              style={[styles.searchInput, { backgroundColor: theme.surfaceAlt, color: theme.text }]}
-              value={query}
-              onChangeText={setQuery}
-              placeholder="搜索模型或提供方..."
-              placeholderTextColor={theme.textMuted}
-              autoCapitalize="none"
-            />
-          </View>
-
           <FlatList
+            style={{ flex: 1 }}
             data={rows}
             keyExtractor={keyExtractor}
             renderItem={renderItem}
+            ListHeaderComponent={listHeader}
+            ListEmptyComponent={listEmpty}
             contentContainerStyle={styles.body}
             showsVerticalScrollIndicator={false}
             initialNumToRender={12}
             maxToRenderPerBatch={12}
             windowSize={5}
             updateCellsBatchingPeriod={16}
+            keyboardDismissMode="on-drag"
             keyboardShouldPersistTaps="handled"
-            ListEmptyComponent={listEmpty}
           />
         </Animated.View>
       </View>
@@ -514,60 +617,144 @@ export const ModelPickerModal = React.memo(
 );
 
 const styles = StyleSheet.create({
+  retryRow: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: UI.pagePadding },
+  retryReason: { ...UI.typography.secondary, flex: 1, paddingVertical: 6 },
+  retryButton: { minWidth: 52, minHeight: 48, alignItems: 'center', justifyContent: 'center' },
   overlayRoot: {
     ...StyleSheet.absoluteFillObject,
-    zIndex: 60,
-    elevation: 60,
-    justifyContent: 'flex-end',
+    zIndex: 48,
+    elevation: 48,
   },
   backdrop: {
     ...StyleSheet.absoluteFillObject,
     backgroundColor: '#000000',
   },
   sheet: {
-    borderTopLeftRadius: 22,
-    borderTopRightRadius: 22,
-    borderTopWidth: StyleSheet.hairlineWidth,
+    position: 'absolute',
+    width: '96%',
+    maxWidth: 580,
+    alignSelf: 'center',
+    borderRadius: UI.radius.sheet,
+    borderWidth: 1,
     overflow: 'hidden',
+    elevation: 10,
   },
-  handleWrap: { alignItems: 'center', paddingTop: 8, paddingBottom: 2 },
-  handle: { width: 38, height: 4, borderRadius: 2 },
   header: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 18,
-    paddingVertical: 12,
+    paddingLeft: UI.pagePadding,
+    paddingRight: 4,
+    paddingVertical: 6,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  title: { fontSize: 16.5, fontWeight: '700' },
-  searchWrap: { paddingHorizontal: 16, paddingTop: 10, paddingBottom: 4 },
-  searchInput: {
-    borderRadius: 11,
-    paddingHorizontal: 12,
-    paddingVertical: 8.5,
-    fontSize: 14,
+  headerCopy: {
+    flex: 1,
+    minWidth: 0,
+    paddingVertical: 4,
   },
-  body: { padding: 16, paddingBottom: 24 },
+  title: {
+    ...UI.typography.sectionTitle,
+    fontWeight: '700',
+  },
+  currentSub: {
+    ...UI.typography.meta,
+    marginTop: 1,
+  },
+  closeBtn: {
+    paddingHorizontal: 10,
+    minWidth: UI.hit,
+    minHeight: UI.hit,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  searchWrap: {
+    paddingHorizontal: UI.pagePadding,
+    paddingTop: 10,
+    paddingBottom: 6,
+  },
+  searchField: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    minHeight: UI.hit,
+    borderRadius: UI.radius.control,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingLeft: 12,
+    paddingRight: 4,
+    gap: 8,
+  },
+  searchInput: {
+    flex: 1,
+    minHeight: 44,
+    ...UI.typography.menu,
+    paddingVertical: 8,
+  },
+  clearBtn: {
+    width: UI.hit,
+    height: UI.hit,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  body: {
+    paddingHorizontal: UI.pagePadding,
+    paddingTop: 4,
+    paddingBottom: 14,
+  },
+  defaultWrap: {
+    paddingBottom: 8,
+    marginBottom: 4,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
   groupTitleRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-    marginTop: 10,
-    marginBottom: 7,
-    paddingHorizontal: 2,
+    marginTop: 12,
+    marginBottom: 4,
+    paddingHorizontal: 4,
   },
-  groupTitle: { fontSize: 12, fontWeight: '700' },
+  groupTitle: {
+    ...UI.typography.secondary,
+    fontWeight: '600',
+  },
   modelRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    borderWidth: StyleSheet.hairlineWidth,
-    borderRadius: 12,
-    paddingHorizontal: 12,
+    borderRadius: UI.radius.control,
+    paddingHorizontal: 10,
     paddingVertical: 10,
     gap: 10,
-    minHeight: 60,
+    minHeight: 56,
   },
-  modelCopy: { flex: 1, minWidth: 0 },
-  pressed: { opacity: 0.65 },
+  modelCopy: {
+    flex: 1,
+    minWidth: 0,
+  },
+  modelName: {
+    ...UI.typography.sectionTitle,
+  },
+  modelMeta: {
+    ...UI.typography.meta,
+    marginTop: 1,
+  },
+  defaultBadge: {
+    borderRadius: UI.radius.small,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+  },
+  defaultBadgeText: {
+    ...UI.typography.meta,
+    fontWeight: '500',
+  },
+  emptyWrap: {
+    paddingVertical: 28,
+    alignItems: 'center',
+  },
+  emptyText: {
+    ...UI.typography.secondary,
+    textAlign: 'center',
+  },
+  pressed: {
+    opacity: 0.68,
+  },
 });

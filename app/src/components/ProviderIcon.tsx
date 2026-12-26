@@ -48,26 +48,28 @@ export function resolveProviderBrand(
   modelId?: string,
   modelName?: string,
 ): string | undefined {
-  const providerValue = `${normalize(provider)} ${normalize(displayName)}`;
-  const modelValue = `${normalize(modelId)} ${normalize(modelName)}`;
+  const providerValue = `${normalize(provider)} ${normalize(displayName)}`.trim();
+  const modelValue = `${normalize(modelId)} ${normalize(modelName)}`.trim();
 
-  if (contains(providerValue, ['deepseek'])) return 'deepseek';
-  if (contains(providerValue, ['anthropic', 'claude'])) return 'anthropic';
-  if (contains(providerValue, ['deepinfra'])) return 'deepinfra';
-  if (contains(providerValue, ['openai'])) return 'openai';
-  if (contains(providerValue, ['cloudflare'])) return 'cloudflare';
-  if (contains(providerValue, ['fireworks'])) return 'fireworks';
-  if (contains(providerValue, ['relace'])) return 'relace';
-  if (contains(providerValue, ['googlevertex', 'googlecloud', 'vertex'])) return 'googlecloud';
-  if (contains(providerValue, ['typesafe'])) return 'typesafe';
-  if (contains(providerValue, ['cohere'])) return 'cohere';
-  if (contains(providerValue, ['nvidia'])) return 'nvidia';
-  if (contains(providerValue, ['upstage'])) return 'upstage';
-  if (contains(providerValue, ['xiaomi', 'mimo'])) return 'xiaomi';
-  if (contains(providerValue, ['zai'])) return 'zai';
-  if (contains(providerValue, ['wafer'])) return 'wafer';
-  if (contains(providerValue, ['voyage'])) return 'voyage';
-  if (contains(providerValue, ['venice'])) return 'venice';
+  if (providerValue) {
+    if (contains(providerValue, ['deepseek'])) return 'deepseek';
+    if (contains(providerValue, ['anthropic', 'claude'])) return 'anthropic';
+    if (contains(providerValue, ['deepinfra'])) return 'deepinfra';
+    if (contains(providerValue, ['openai'])) return 'openai';
+    if (contains(providerValue, ['cloudflare'])) return 'cloudflare';
+    if (contains(providerValue, ['fireworks'])) return 'fireworks';
+    if (contains(providerValue, ['relace'])) return 'relace';
+    if (contains(providerValue, ['googlevertex', 'googlecloud', 'vertex'])) return 'googlecloud';
+    if (contains(providerValue, ['typesafe'])) return 'typesafe';
+    if (contains(providerValue, ['cohere'])) return 'cohere';
+    if (contains(providerValue, ['nvidia'])) return 'nvidia';
+    if (contains(providerValue, ['upstage'])) return 'upstage';
+    if (contains(providerValue, ['xiaomi', 'mimo'])) return 'xiaomi';
+    if (contains(providerValue, ['zai'])) return 'zai';
+    if (contains(providerValue, ['wafer'])) return 'wafer';
+    if (contains(providerValue, ['voyage'])) return 'voyage';
+    if (contains(providerValue, ['venice'])) return 'venice';
+  }
 
   if (!modelValue) return undefined;
   if (contains(modelValue, ['deepseek'])) return 'deepseek';
@@ -115,18 +117,27 @@ export const ProviderIcon = React.memo(function ProviderIcon({
   const asset = brand ? ASSET_BY_BRAND[brand] : undefined;
   const xml = asset && brand ? getColoredSvgXml(asset, brand) : undefined;
   const initial = getProviderInitial(provider, displayName, modelName);
+  const labelName = (modelName || displayName || provider || '模型').trim();
 
   return (
     <View
-      accessibilityLabel={`${modelName || displayName || provider} 图标`}
+      accessible
+      accessibilityRole="image"
+      accessibilityLabel={`${labelName} 图标`}
       style={[styles.icon, { width: size, height: size, borderRadius: Math.round(size * 0.27) }]}
     >
-      {xml ? <SvgXml xml={xml} width={size * 0.68} height={size * 0.68} /> : <Text style={[styles.initial, { fontSize: size * 0.46 }]}>{initial}</Text>}
+      {xml ? (
+        <SvgXml xml={xml} width={size * 0.68} height={size * 0.68} />
+      ) : (
+        <Text style={[styles.initial, { fontSize: Math.max(11, Math.round(size * 0.46)) }]}>
+          {initial}
+        </Text>
+      )}
     </View>
   );
 });
 
 const styles = StyleSheet.create({
   icon: { alignItems: 'center', justifyContent: 'center', backgroundColor: '#F1F3F6', flexShrink: 0 },
-  initial: { color: '#5A6472', fontWeight: '800', letterSpacing: -0.4 },
+  initial: { color: '#485260', fontWeight: '800', letterSpacing: -0.4 },
 });

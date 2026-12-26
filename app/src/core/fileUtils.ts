@@ -115,6 +115,22 @@ const EXACT_NAME_MAP: Record<string, FileClassification> = {
   },
 };
 
+const EXT_ALIASES: Record<string, string> = {
+  'mts': 'ts',
+  'cts': 'ts',
+  'mjs': 'js',
+  'cjs': 'js',
+  'kts': 'kt',
+  'cpp': 'cc',
+  'yaml': 'yml',
+  'jpg': 'png',
+  'jpeg': 'png',
+  'webp': 'png',
+  'gif': 'png',
+  'gz': 'zip',
+  'tar': 'zip'
+};
+
 const EXT_MAP: Record<string, FileClassification> = {
   ts: {
     visualKind: 'code',
@@ -130,20 +146,6 @@ const EXT_MAP: Record<string, FileClassification> = {
     accentDark: '#60A5FA',
     accentLight: '#2563EB',
   },
-  mts: {
-    visualKind: 'code',
-    language: 'typescript',
-    languageLabel: 'TypeScript',
-    accentDark: '#60A5FA',
-    accentLight: '#2563EB',
-  },
-  cts: {
-    visualKind: 'code',
-    language: 'typescript',
-    languageLabel: 'TypeScript',
-    accentDark: '#60A5FA',
-    accentLight: '#2563EB',
-  },
   js: {
     visualKind: 'code',
     language: 'javascript',
@@ -155,20 +157,6 @@ const EXT_MAP: Record<string, FileClassification> = {
     visualKind: 'code',
     language: 'javascript',
     languageLabel: 'JSX',
-    accentDark: '#FACC15',
-    accentLight: '#CA8A04',
-  },
-  mjs: {
-    visualKind: 'code',
-    language: 'javascript',
-    languageLabel: 'JavaScript',
-    accentDark: '#FACC15',
-    accentLight: '#CA8A04',
-  },
-  cjs: {
-    visualKind: 'code',
-    language: 'javascript',
-    languageLabel: 'JavaScript',
     accentDark: '#FACC15',
     accentLight: '#CA8A04',
   },
@@ -207,13 +195,6 @@ const EXT_MAP: Record<string, FileClassification> = {
     accentDark: '#C084FC',
     accentLight: '#9333EA',
   },
-  kts: {
-    visualKind: 'code',
-    language: 'kotlin',
-    languageLabel: 'Kotlin',
-    accentDark: '#C084FC',
-    accentLight: '#9333EA',
-  },
   c: {
     visualKind: 'code',
     language: 'c',
@@ -229,13 +210,6 @@ const EXT_MAP: Record<string, FileClassification> = {
     accentLight: '#7C3AED',
   },
   cc: {
-    visualKind: 'code',
-    language: 'c',
-    languageLabel: 'C++',
-    accentDark: '#93C5FD',
-    accentLight: '#2563EB',
-  },
-  cpp: {
     visualKind: 'code',
     language: 'c',
     languageLabel: 'C++',
@@ -292,13 +266,6 @@ const EXT_MAP: Record<string, FileClassification> = {
     accentLight: '#D97706',
   },
   yml: {
-    visualKind: 'config',
-    language: 'yaml',
-    languageLabel: 'YAML',
-    accentDark: '#F472B6',
-    accentLight: '#DB2777',
-  },
-  yaml: {
     visualKind: 'config',
     language: 'yaml',
     languageLabel: 'YAML',
@@ -410,34 +377,6 @@ const EXT_MAP: Record<string, FileClassification> = {
     accentDark: '#E879F9',
     accentLight: '#C026D3',
   },
-  jpg: {
-    visualKind: 'image',
-    language: 'plain',
-    languageLabel: 'Image',
-    accentDark: '#E879F9',
-    accentLight: '#C026D3',
-  },
-  jpeg: {
-    visualKind: 'image',
-    language: 'plain',
-    languageLabel: 'Image',
-    accentDark: '#E879F9',
-    accentLight: '#C026D3',
-  },
-  webp: {
-    visualKind: 'image',
-    language: 'plain',
-    languageLabel: 'Image',
-    accentDark: '#E879F9',
-    accentLight: '#C026D3',
-  },
-  gif: {
-    visualKind: 'image',
-    language: 'plain',
-    languageLabel: 'Image',
-    accentDark: '#E879F9',
-    accentLight: '#C026D3',
-  },
   ico: {
     visualKind: 'image',
     language: 'plain',
@@ -446,20 +385,6 @@ const EXT_MAP: Record<string, FileClassification> = {
     accentLight: '#C026D3',
   },
   zip: {
-    visualKind: 'archive',
-    language: 'plain',
-    languageLabel: 'Archive',
-    accentDark: '#FBBF24',
-    accentLight: '#D97706',
-  },
-  gz: {
-    visualKind: 'archive',
-    language: 'plain',
-    languageLabel: 'Archive',
-    accentDark: '#FBBF24',
-    accentLight: '#D97706',
-  },
-  tar: {
     visualKind: 'archive',
     language: 'plain',
     languageLabel: 'Archive',
@@ -494,7 +419,7 @@ const DEFAULT_FILE_CLASSIFICATION: FileClassification = {
 export function classifyFileEntry(entry: { name: string; kind: 'dir' | 'file' }): FileClassification {
   if (entry.kind === 'dir') return DIR_CLASSIFICATION;
   const lower = entry.name.toLowerCase();
-  if (EXACT_NAME_MAP[lower]) return EXACT_NAME_MAP[lower];
+  if (Object.prototype.hasOwnProperty.call(EXACT_NAME_MAP, lower)) return EXACT_NAME_MAP[lower];
   if (lower === '.env' || lower.startsWith('.env.')) {
     return {
       visualKind: 'env',
@@ -507,7 +432,8 @@ export function classifyFileEntry(entry: { name: string; kind: 'dir' | 'file' })
   const dot = lower.lastIndexOf('.');
   if (dot > 0 && dot < lower.length - 1) {
     const ext = lower.slice(dot + 1);
-    if (EXT_MAP[ext]) return EXT_MAP[ext];
+    const key = Object.prototype.hasOwnProperty.call(EXT_ALIASES, ext) ? EXT_ALIASES[ext] : ext;
+    if (Object.prototype.hasOwnProperty.call(EXT_MAP, key)) return EXT_MAP[key];
   }
   return DEFAULT_FILE_CLASSIFICATION;
 }

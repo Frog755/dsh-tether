@@ -2,7 +2,7 @@
   "expo": {
     "name": "Tether",
     "slug": "dsh-native-client",
-    "version": "0.1.0",
+    "version": "0.1.1",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "scheme": "dshnative",
@@ -10,17 +10,20 @@
     "newArchEnabled": true,
     "android": {
       "package": "com.frog755.dshnative",
-      "versionCode": 1,
+      "versionCode": 2,
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#FFFFFF"
       },
       "permissions": [
         "INTERNET",
+        "ACCESS_NETWORK_STATE",
         "CAMERA",
         "POST_NOTIFICATIONS",
         "FOREGROUND_SERVICE",
-        "FOREGROUND_SERVICE_DATA_SYNC"
+        "FOREGROUND_SERVICE_DATA_SYNC",
+        "FOREGROUND_SERVICE_REMOTE_MESSAGING",
+        "MANAGE_EXTERNAL_STORAGE"
       ]
     },
     "plugins": [
@@ -34,9 +37,10 @@
       [
         "expo-notifications",
         {
-          "defaultChannel": "tether-events-v2"
+          "defaultChannel": "tether-events-v3"
         }
       ],
+      "./plugins/withDefaultNetwork.js",
       "expo-font"
     ]
   }
