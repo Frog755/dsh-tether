@@ -69,7 +69,10 @@ function gfMul(a, b) {
   return GF_EXP[GF_LOG[a] + GF_LOG[b]]
 }
 
+const generatorPolynomials = new Map()
+
 function rsGeneratorPoly(degree) {
+  if (generatorPolynomials.has(degree)) return generatorPolynomials.get(degree)
   let poly = new Uint8Array([1])
   for (let i = 0; i < degree; i++) {
     const next = new Uint8Array(poly.length + 1)
@@ -80,6 +83,7 @@ function rsGeneratorPoly(degree) {
     }
     poly = next
   }
+  generatorPolynomials.set(degree, poly)
   return poly
 }
 
@@ -354,6 +358,19 @@ function buildMatrix(codewords, version) {
         if (v === grid[r][c + 1] && v === grid[r + 1][c] && v === grid[r + 1][c + 1]) score += 3
       }
     }
+    // Rule 3: finder-like 1:1:3:1:1 patterns with four light modules
+    // on either side. Check overlapping windows in both directions.
+    for (let i = 0; i < size; i++) {
+      let row = 0
+      let col = 0
+      for (let j = 0; j < size; j++) {
+        row = ((row << 1) | grid[i][j]) & 0x7ff
+        col = ((col << 1) | grid[j][i]) & 0x7ff
+        if (j < 10) continue
+        if (row === 0x05d || row === 0x5d0) score += 40
+        if (col === 0x05d || col === 0x5d0) score += 40
+      }
+    }
     // Rule 4: dark ratio balance
     let darkCount = 0
     for (let r = 0; r < size; r++) for (let c = 0; c < size; c++) if (grid[r][c]) darkCount++
@@ -410,7 +427,7 @@ export function renderQrSvg(text, { margin = 4, darkColor = '#0F172A', lightColo
     }
   }
   return [
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${total} ${total}" shape-rendering="crispEdges" role="img" aria-label="Tether Pairing QR Code">`,
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${total} ${total}" shape-rendering="crispEdges" role="img" aria-label="Tether 手机配对二维码">`,
     `<rect width="${total}" height="${total}" fill="${lightColor}"/>`,
     `<path d="${parts.join('')}" fill="${darkColor}"/>`,
     '</svg>',

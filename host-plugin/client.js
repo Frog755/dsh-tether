@@ -5,7 +5,7 @@
 window.__ModuleLoader__.load({
   id: 'dsh-native-bridge',
   factory(require) {
-    const { createElement: h, useEffect, useState } = require('react')
+    const { createElement: h } = require('react')
 
     const STYLE_ID = 'dsh-native-bridge/tether-client.css'
     const CSS = `
@@ -17,6 +17,13 @@ window.__ModuleLoader__.load({
 .dsht_frame{width:100%;height:min(78vh,760px);border:.5px solid var(--dsw-alias-settings-card-stroke);border-radius:var(--dsw-radius-xl);background:var(--dsw-alias-bg-layer-1)}
 .dsht_footAction{flex:none;width:28px;height:28px;margin:0 2px;padding:0;border:none;border-radius:var(--dsw-radius-sm);background:transparent;color:var(--dsw-alias-label-secondary);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;text-decoration:none}
 .dsht_footAction:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
+.dsht_root{max-width:1080px;min-width:0}
+.dsht_frame{box-sizing:border-box;height:clamp(520px,80vh,900px);border:0;background:transparent}
+.dsht_btn,.dsht_footAction{box-sizing:border-box;touch-action:manipulation;justify-content:center}
+.dsht_btn{min-height:38px;font-size:14px}
+.dsht_footAction{width:36px;height:36px}
+.dsht_btn:focus-visible,.dsht_footAction:focus-visible{outline:3px solid var(--dsw-alias-label-primary);outline-offset:2px}
+@media(any-pointer:coarse){.dsht_btn{min-height:44px}.dsht_footAction{width:44px;height:44px}}
 `
     if (typeof document !== 'undefined' && document.querySelector(`style[data-plugin-css="${STYLE_ID}"]`) === null) {
       const tag = document.createElement('style')
@@ -39,16 +46,14 @@ window.__ModuleLoader__.load({
       },
     }
 
-    function TetherSettingsSection({ t }) {
-      const [consoleUrl, setConsoleUrl] = useState('tether')
-      useEffect(() => {
-        try {
-          setConsoleUrl(new URL('tether', window.location.href).href)
-        } catch {
-          setConsoleUrl('/tether')
-        }
-      }, [])
+    function getConsoleUrl(embedded = false) {
+      const url = new URL('/tether', window.location.origin)
+      if (embedded) url.searchParams.set('embedded', '1')
+      return url.href
+    }
 
+    function TetherSettingsSection({ t }) {
+      const consoleUrl = getConsoleUrl()
       return h('div', { className: 'dsht_root' },
         h('div', { className: 'dsht_head' },
           h('h2', { className: 'dsht_title' }, t('nav')),
@@ -61,8 +66,8 @@ window.__ModuleLoader__.load({
         ),
         h('iframe', {
           className: 'dsht_frame',
-          src: consoleUrl,
-          title: 'DSH Tether Console',
+          src: getConsoleUrl(true),
+          title: t('footerTitle'),
         }),
       )
     }
@@ -70,13 +75,13 @@ window.__ModuleLoader__.load({
     function TetherFooterAction({ t }) {
       return h('a', {
         className: 'dsht_footAction',
-        href: 'tether',
+        href: getConsoleUrl(),
         target: '_blank',
         rel: 'noopener noreferrer',
         title: t('footerTitle'),
         'aria-label': t('footerTitle'),
       },
-        h('svg', { width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none' },
+        h('svg', { width: 19, height: 19, viewBox: '0 0 24 24', fill: 'none', 'aria-hidden': true },
           h('rect', { x: 6, y: 2.5, width: 12, height: 19, rx: 2.5, stroke: 'currentColor', strokeWidth: 1.8 }),
           h('circle', { cx: 12, cy: 17.5, r: 1, fill: 'currentColor' }),
         ),

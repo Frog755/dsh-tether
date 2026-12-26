@@ -1,6 +1,8 @@
 // Self-contained DSH Tether Web Console UI (no bundler required).
 // Served on loopback by the DSH webServer at /tether and <routePrefix>/ui.
 
+import { consoleStyles } from './web/styles.js'
+
 export function renderTetherWebUiHtml({ apiPrefix = '/api/companion/v1' } = {}) {
   const safePrefix = String(apiPrefix || '/api/companion/v1').replace(/\/$/, '')
   return `<!doctype html>
@@ -413,6 +415,7 @@ export function renderTetherWebUiHtml({ apiPrefix = '/api/companion/v1' } = {}) 
       font-size: 13px;
       font-weight: 500;
     }
+    ${consoleStyles}
   </style>
 </head>
 <body>
@@ -427,71 +430,76 @@ export function renderTetherWebUiHtml({ apiPrefix = '/api/companion/v1' } = {}) 
           </svg>
         </div>
         <div>
-          <h1 id="hostTitle">DSH Tether 控制台</h1>
-          <p>手机端扫码配对、基础连接配置与已配对设备管理</p>
+          <h1 id="hostTitle">DSH Tether</h1>
+          <p id="instancePill">正在读取实例信息…</p>
         </div>
       </div>
       <div class="pills">
-        <span class="pill ok" id="statusPill"><span class="dot"></span>桥接运行中</span>
+        <span class="pill" id="statusPill" role="status">正在连接</span>
         <span class="pill" id="tlsPill">TLS 检测中</span>
-        <span class="pill" id="instancePill">实例: --</span>
+        <button class="btn btn-sm" id="refreshBtn" type="button" aria-label="同步控制台状态">同步</button>
       </div>
     </header>
 
-    <div class="error-banner" id="errorBanner"></div>
+    <div class="error-banner" id="errorBanner" role="alert"></div>
 
     <div class="grid">
+      <div>
+        <section class="card pairing-card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">添加手机</h2>
+              <p class="card-sub">打开 Tether，选择「扫码配对」，扫描下方二维码。</p>
+            </div>
+          </div>
+
+          <div class="qr-wrap">
+            <button class="qr-box" id="qrBox" type="button" disabled aria-label="放大手机配对二维码">加载中…</button>
+            <p class="hint" id="qrHint">也可以复制配对链接，或手动输入配对码。</p>
+            <button class="code-badge" id="copyCodeBtn" type="button" disabled aria-label="复制八位配对码">
+              <span id="pairingCode">---- ----</span>
+              <span id="copyIcon" aria-hidden="true">⧉</span>
+            </button>
+            <div class="code-row">
+              <span class="ttl-text" id="ttlText" aria-live="off">正在获取有效期…</span>
+              <button class="btn btn-sm" id="rotateBtn" type="button" disabled>
+                <span aria-hidden="true">↻</span> 换码
+              </button>
+            </div>
+            <div class="actions">
+              <button class="btn btn-primary" id="copyUriBtn" type="button" disabled>复制配对链接</button>
+            </div>
+          </div>
+
+          <div class="route-head"><h3>连接路线</h3><span class="hint">已配置 · 未测试连通性</span></div>
+          <div class="routes-list" id="routesList"></div>
+        </section>
+      </div>
+
       <div>
         <section class="card">
           <div class="card-head">
             <div>
-              <h2 class="card-title">扫码配对手机</h2>
-              <p class="card-sub">打开手机上的 Tether App，点击「扫码配对」对准下方二维码</p>
+              <h2 class="card-title">已配对设备 <span class="count" id="deviceCount">—</span></h2>
+              <p class="card-sub">手机配对成功后会自动显示在这里。</p>
             </div>
-            <button class="btn btn-sm" id="rotateBtn" type="button">刷新配对码</button>
-          </div>
-
-          <div class="qr-wrap">
-            <div class="qr-box" id="qrBox">加载中…</div>
-            <div class="code-row">
-              <div class="code-badge" id="pairingCode">---- ----</div>
-              <span class="ttl-text" id="ttlText">有效期计算中…</span>
-            </div>
-            <div class="actions">
-              <button class="btn btn-primary" id="copyUriBtn" type="button">复制配对链接</button>
-              <button class="btn" id="copyCodeBtn" type="button">复制 8 位配对码</button>
-            </div>
-          </div>
-
-          <div class="routes-list" id="routesList"></div>
-        </section>
-
-        <section class="card">
-          <div class="card-head">
-            <div>
-              <h2 class="card-title">已配对设备</h2>
-              <p class="card-sub">撤销后该手机将立即失去对当前 DSH 实例的访问权限</p>
-            </div>
-            <button class="btn btn-sm" id="refreshBtn" type="button">刷新</button>
           </div>
           <div class="device-list" id="deviceList">
             <div class="empty">正在加载已配对设备…</div>
           </div>
         </section>
-      </div>
-
-      <div>
         <section class="card">
           <div class="card-head">
             <div>
-              <h2 class="card-title">基础配置</h2>
-              <p class="card-sub">仅保留常用轻量选项，保存后立即生效</p>
+              <h2 class="card-title">连接配置</h2>
+              <p class="card-sub" id="draftStatus" role="status">配置已同步</p>
             </div>
           </div>
 
           <form id="configForm">
+            <fieldset id="configFields" disabled>
             <div class="field">
-              <label for="displayNameInput">设备显示名称（可选）</label>
+              <label for="displayNameInput">主机显示名称</label>
               <input id="displayNameInput" type="text" maxlength="64" placeholder="例如：家里的开发机 / Mac Studio" />
               <p class="hint">仅用于本控制台和识别区分，留空则显示实例 ID。</p>
             </div>
@@ -499,44 +507,78 @@ export function renderTetherWebUiHtml({ apiPrefix = '/api/companion/v1' } = {}) 
             <div class="field">
               <label for="ttlSelect">配对码有效期</label>
               <select id="ttlSelect">
+                <option value="30000">30 秒</option>
                 <option value="60000">1 分钟</option>
+                <option value="120000">2 分钟</option>
                 <option value="180000">3 分钟</option>
                 <option value="300000">5 分钟（默认）</option>
                 <option value="600000">10 分钟</option>
               </select>
-              <p class="hint">配对码仅可使用一次，到期或使用后自动失效。</p>
+              <p class="hint">仅对新配对码生效。当前配对码到期或使用后自动失效。</p>
             </div>
 
             <div class="field">
               <label for="relayUrlInput">公网中转地址（可选，HTTPS）</label>
-              <input id="relayUrlInput" type="url" placeholder="https://bridge.example.com（留空则沿用配置文件）" />
-              <p class="hint">填写后会自动写入配对二维码，方便手机在蜂窝网络下无缝切换。</p>
+              <input id="relayUrlInput" type="url" inputmode="url" autocomplete="off" spellcheck="false"
+                aria-describedby="relayHint configError" placeholder="https://bridge.example.com" />
+              <p class="hint" id="relayHint">留空沿用宿主配置。仅填写 HTTPS 地址，不含路径。</p>
             </div>
 
-            <div style="display:flex;gap:8px;justify-content:flex-end;">
-              <button class="btn btn-primary" id="saveConfigBtn" type="submit">保存基础配置</button>
+            <p class="inline-error" id="configError" role="alert"></p>
+            <div class="actions form-actions">
+              <button class="btn" id="discardBtn" type="button" disabled>放弃更改</button>
+              <button class="btn btn-primary" id="saveConfigBtn" type="submit" disabled>保存更改</button>
             </div>
+            </fieldset>
           </form>
 
+          <details class="advanced">
+            <summary>高级网络配置</summary>
           <div class="agent-box">
-            <p><strong>进阶网络配置建议交给 Agent：</strong>自签名 TLS 证书、EasyTier 虚拟组网、443 WSS 中转、Cloudflare 隧道与 systemd 托管等细节配置，直接把提示词发给 DSH / AI Agent 即可自动完成。</p>
+            <p>证书、虚拟组网与中转服务由宿主配置。可复制说明交给 Agent 协助设置。</p>
             <div>
               <button class="btn btn-sm" id="copyAgentPromptBtn" type="button">复制给 Agent 的配置提示词</button>
             </div>
           </div>
 
           <div class="kv-list" id="networkSummary"></div>
+          </details>
         </section>
       </div>
     </div>
   </div>
 
-  <div class="toast" id="toast"></div>
+  <dialog id="zoomDialog" aria-labelledby="zoomTitle">
+    <div class="card-head">
+      <h2 class="card-title" id="zoomTitle">扫描配对二维码</h2>
+      <button type="button" class="btn btn-sm" id="closeZoomBtn" autofocus>关闭</button>
+    </div>
+    <div class="large-qr" id="largeQr"></div>
+  </dialog>
+  <dialog id="revokeDialog" aria-labelledby="revokeTitle" aria-describedby="revokeDescription">
+    <h2 class="card-title" id="revokeTitle">撤销这台设备的访问权限？</h2>
+    <p class="device-name" id="revokeName"></p>
+    <p class="hint" id="revokeMeta"></p>
+    <p id="revokeDescription">撤销后，当前连接会断开。再次连接需要重新配对。</p>
+    <p class="inline-error" id="revokeError" role="alert"></p>
+    <div class="actions form-actions">
+      <button type="button" class="btn" id="cancelRevokeBtn" autofocus>取消</button>
+      <button type="button" class="btn btn-danger" id="confirmRevokeBtn">撤销访问</button>
+    </div>
+  </dialog>
+  <dialog id="manualDialog" aria-labelledby="manualTitle">
+    <h2 id="manualTitle" class="card-title">复制失败，请手动选择内容</h2>
+    <textarea readonly id="manualText" aria-label="待复制内容"></textarea>
+    <button type="button" class="btn" id="closeManualBtn">关闭</button>
+  </dialog>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
   <script>
     (() => {
       const API_PREFIX = ${JSON.stringify(safePrefix)};
       const ROUTE_LABELS = {
+        loopback: '仅本机',
+        direct: '直连',
         lan: '局域网',
         easytier: '虚拟组网',
         relay: '服务器中转',
@@ -546,15 +588,34 @@ export function renderTetherWebUiHtml({ apiPrefix = '/api/companion/v1' } = {}) 
       let state = null;
       let countdownTimer = null;
       let toastTimer = null;
+      let copiedTimer = null;
+      let polling = false;
+      let mutating = false;
+      let generation = 0;
+      let nextPoll = 0;
+      let failures = 0;
+      let clockOffset = 0;
+      let selectedDevice = null;
+      let previousFocus = null;
+      const dirty = new Set();
 
       const $ = (id) => document.getElementById(id);
+      if (new URLSearchParams(location.search).get('embedded') === '1') {
+        document.body.classList.add('embedded');
+      }
 
-      function showToast(msg) {
+      function setStatus(text, kind = '') {
+        const pill = $('statusPill');
+        pill.className = 'pill ' + kind;
+        if (pill.textContent !== text) pill.textContent = text;
+      }
+
+      function showToast(msg, duration = 1800) {
         const el = $('toast');
         el.textContent = msg;
         el.classList.add('show');
         clearTimeout(toastTimer);
-        toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+        toastTimer = setTimeout(() => el.classList.remove('show'), duration);
       }
 
       function showError(msg) {
@@ -569,21 +630,37 @@ export function renderTetherWebUiHtml({ apiPrefix = '/api/companion/v1' } = {}) 
       }
 
       async function copyText(text, label) {
-        if (!text) return;
+        if (!text) return false;
+        let copied = false;
         try {
           await navigator.clipboard.writeText(text);
-          showToast('已复制' + label);
+          copied = true;
         } catch {
           const ta = document.createElement('textarea');
-          ta.value = text;
-          ta.style.position = 'fixed';
-          ta.style.opacity = '0';
-          document.body.appendChild(ta);
-          ta.select();
-          document.execCommand('copy');
-          ta.remove();
-          showToast('已复制' + label);
+          const focused = document.activeElement;
+          try {
+            ta.value = text;
+            ta.readOnly = true;
+            ta.style.cssText = 'position:fixed;left:0;top:0;opacity:0;pointer-events:none';
+            document.body.appendChild(ta);
+            ta.select();
+            copied = document.execCommand('copy') === true;
+          } catch {
+            copied = false;
+          } finally {
+            ta.remove();
+            focused?.focus({ preventScroll: true });
+          }
         }
+        if (!copied) {
+          $('manualText').value = text;
+          if (!$('manualDialog').open) $('manualDialog').showModal();
+          $('manualText').focus();
+          $('manualText').select();
+          return false;
+        }
+        showToast('已复制' + label);
+        return true;
       }
 
       function formatCode(code) {
@@ -600,29 +677,64 @@ export function renderTetherWebUiHtml({ apiPrefix = '/api/companion/v1' } = {}) 
         }
       }
 
+      function remainingMs() {
+        return state ? state.expiresAt - (Date.now() + clockOffset) : 0;
+      }
+
       function updateCountdown() {
-        if (!state || !state.expiresAt) return;
-        const remainSec = Math.max(0, Math.floor((state.expiresAt - Date.now()) / 1000));
-        if (remainSec <= 0) {
-          $('ttlText').textContent = '已过期，正在自动刷新…';
-          clearInterval(countdownTimer);
-          countdownTimer = null;
-          loadStatus();
+        if (!state) return;
+        const remaining = remainingMs();
+        const expired = remaining <= 0;
+        $('copyUriBtn').disabled = expired || mutating || !state.pairUri;
+        $('copyCodeBtn').disabled = expired || mutating || !state.pairingCode;
+        $('qrBox').disabled = expired || mutating || !state.qrSvg;
+        $('qrBox').classList.toggle('expired', expired);
+        if (expired) {
+          $('ttlText').textContent = failures ? '已失效，等待重新连接' : '已失效，正在更新…';
+          $('pairingCode').textContent = '---- ----';
+          if ($('zoomDialog').open) $('zoomDialog').close();
           return;
         }
+        const remainSec = Math.ceil(remaining / 1000);
         const m = String(Math.floor(remainSec / 60)).padStart(2, '0');
         const s = String(remainSec % 60).padStart(2, '0');
-        $('ttlText').textContent = '剩余 ' + m + ':' + s;
+        $('ttlText').textContent = m + ':' + s + ' 后失效';
+        $('ttlText').classList.toggle('urgent', remainSec <= 30);
+      }
+
+      function syncForm() {
+        if (!state) return;
+        const cfg = state.basicConfig;
+        const ttl = String(cfg.pairingCodeTtlMs);
+        const select = $('ttlSelect');
+        if (![...select.options].some(option => option.value === ttl)) {
+          select.add(new Option((Number(ttl) / 1000) + ' 秒（自定义）', ttl));
+        }
+        if (!dirty.has('displayName')) $('displayNameInput').value = cfg.displayName || '';
+        if (!dirty.has('pairingCodeTtlMs')) select.value = ttl;
+        if (!dirty.has('relayUrl')) $('relayUrlInput').value = cfg.relayUrl || '';
+        updateDraftStatus();
+      }
+
+      function updateDraftStatus() {
+        $('draftStatus').textContent = dirty.size ? '有未保存的更改' : '配置已同步';
+        $('configFields').disabled = !state || mutating;
+        $('discardBtn').disabled = !dirty.size;
+        $('saveConfigBtn').disabled = !dirty.size;
       }
 
       function renderState(data) {
+        const previous = state;
         state = data;
+        failures = 0;
+        if (Number.isFinite(data.serverTime)) clockOffset = data.serverTime - Date.now();
+        nextPoll = Date.now() + Math.min(5000, Math.max(1000, remainingMs()));
         showError('');
-        const title = data.basicConfig && data.basicConfig.displayName
-          ? 'DSH Tether · ' + data.basicConfig.displayName
-          : 'DSH Tether 控制台';
-        $('hostTitle').textContent = title;
-        $('instancePill').textContent = '实例: ' + (data.instanceId || '--');
+        setStatus('桥接运行中', 'ok');
+        $('hostTitle').textContent = 'DSH Tether';
+        $('instancePill').textContent = [data.basicConfig.displayName, data.instanceId].filter(Boolean).join(' · ');
+        $('rotateBtn').disabled = mutating;
+        syncForm();
 
         const tlsPill = $('tlsPill');
         if (data.tlsEnabled) {
@@ -633,16 +745,26 @@ export function renderTetherWebUiHtml({ apiPrefix = '/api/companion/v1' } = {}) 
           tlsPill.innerHTML = '<span class="dot"></span>仅本机 HTTP';
         }
 
-        $('qrBox').innerHTML = data.qrSvg || '无法生成二维码';
+        if (previous?.pairUri !== data.pairUri) {
+          if ($('zoomDialog').open) $('zoomDialog').close();
+          if ($('manualDialog').open) $('manualDialog').close();
+          $('qrBox').innerHTML = data.qrSvg || '';
+          if (!data.qrSvg) $('qrBox').textContent = '二维码不可用';
+          $('qrHint').textContent = data.qrSvg
+            ? '点击二维码放大，或点击下方配对码复制。'
+            : data.qrError === 'payload-too-large'
+              ? '连接信息过长。请复制配对链接，或减少可选连接路线。'
+              : '二维码生成失败，请复制配对链接或手动输入配对码。';
+          $('copyIcon').textContent = '⧉';
+        }
         $('pairingCode').textContent = formatCode(data.pairingCode);
-
-        clearInterval(countdownTimer);
         updateCountdown();
-        countdownTimer = setInterval(updateCountdown, 1000);
 
         // Routes
         const routesEl = $('routesList');
-        const entries = Object.entries(data.routes || {});
+        const entries = Array.isArray(data.routeEntries)
+          ? data.routeEntries.map(entry => [entry.kind, entry.url])
+          : Object.entries(data.routes || {});
         routesEl.innerHTML = '';
         if (entries.length === 0) {
           routesEl.innerHTML = '<div class="empty">当前仅监听本机地址，暂无可用连接路线</div>';
@@ -661,23 +783,12 @@ export function renderTetherWebUiHtml({ apiPrefix = '/api/companion/v1' } = {}) 
             btn.type = 'button';
             btn.className = 'btn btn-sm';
             btn.textContent = '复制';
+            btn.setAttribute('aria-label', '复制' + (ROUTE_LABELS[key] || key) + '地址 ' + url);
             btn.addEventListener('click', () => copyText(url, (ROUTE_LABELS[key] || key) + '地址'));
             row.append(badge, text, btn);
             routesEl.appendChild(row);
           }
         }
-
-        // Basic config form
-        const cfg = data.basicConfig || {};
-        $('displayNameInput').value = cfg.displayName || '';
-        const ttlVal = String(cfg.pairingCodeTtlMs || 300000);
-        const ttlSel = $('ttlSelect');
-        if ([...ttlSel.options].some(o => o.value === ttlVal)) {
-          ttlSel.value = ttlVal;
-        } else {
-          ttlSel.value = '300000';
-        }
-        $('relayUrlInput').value = cfg.relayUrl || '';
 
         // Network summary
         const summaryEl = $('networkSummary');
@@ -702,111 +813,259 @@ export function renderTetherWebUiHtml({ apiPrefix = '/api/companion/v1' } = {}) 
         // Paired devices
         const listEl = $('deviceList');
         const devices = Array.isArray(data.devices) ? data.devices : [];
+        $('deviceCount').textContent = String(devices.length);
+        if (previous && JSON.stringify(previous.devices) === JSON.stringify(devices)) return;
+        const known = new Set((previous?.devices || []).map(device => device.deviceId));
+        const added = previous ? devices.filter(device => !known.has(device.deviceId)) : [];
+        if (added.length) showToast('已配对 ' + added.map(device => device.name).join('、'), 3500);
+        const focusedDevice = document.activeElement?.dataset?.deviceId;
         listEl.innerHTML = '';
         if (devices.length === 0) {
-          listEl.innerHTML = '<div class="empty">还没有已配对的手机设备，使用上方二维码扫码即可连接。</div>';
+          listEl.innerHTML = '<div class="empty">尚未配对手机。扫码后，设备会显示在这里。</div>';
         } else {
-          for (const dev of devices) {
+          for (const dev of [...devices].sort((a, b) => b.createdAt - a.createdAt)) {
             const row = document.createElement('div');
             row.className = 'device-row';
+            if (previous && !known.has(dev.deviceId)) row.classList.add('new-device');
+            row.dataset.deviceId = dev.deviceId;
             const left = document.createElement('div');
             const name = document.createElement('div');
             name.className = 'device-name';
             name.textContent = dev.name || 'Tether 设备';
             const meta = document.createElement('div');
             meta.className = 'device-meta';
-            meta.textContent = dev.deviceId + ' · 配对于 ' + formatTime(dev.createdAt);
+            meta.textContent = '配对于 ' + formatTime(dev.createdAt);
+            meta.title = dev.deviceId;
             left.append(name, meta);
 
             const revokeBtn = document.createElement('button');
             revokeBtn.type = 'button';
             revokeBtn.className = 'btn btn-sm btn-danger';
             revokeBtn.textContent = '撤销访问';
+            revokeBtn.dataset.deviceId = dev.deviceId;
+            revokeBtn.setAttribute('aria-label', '撤销设备 ' + dev.name + ' 的访问权限');
             revokeBtn.addEventListener('click', () => revokeDevice(dev));
 
             row.append(left, revokeBtn);
             listEl.appendChild(row);
+            if (focusedDevice === dev.deviceId) revokeBtn.focus({ preventScroll: true });
           }
         }
       }
 
       async function api(path, options) {
-        const res = await fetch(API_PREFIX + path, {
-          headers: { 'content-type': 'application/json' },
-          ...options,
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok || data.ok === false) {
-          throw new Error((data.error && data.error.message) || ('请求失败 (' + res.status + ')'));
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 12000);
+        try {
+          const res = await fetch(API_PREFIX + path, {
+            cache: 'no-store',
+            headers: { 'content-type': 'application/json' },
+            ...options,
+            signal: controller.signal,
+          });
+          const data = await res.json();
+          if (!res.ok || data?.ok !== true) {
+            throw new Error(data?.error?.message || ('请求失败 (' + res.status + ')'));
+          }
+          return data;
+        } catch (error) {
+          if (controller.signal.aborted) throw new Error('请求超时，请检查桥接服务。');
+          throw error;
+        } finally {
+          clearTimeout(timer);
         }
-        return data;
       }
 
-      async function loadStatus() {
+      async function loadStatus(manual = false) {
+        if (polling || mutating || document.hidden) return;
+        polling = true;
+        const version = generation;
+        $('refreshBtn').disabled = true;
+        $('refreshBtn').setAttribute('aria-busy', 'true');
+        if (manual) setStatus('正在同步');
+        else if (failures) setStatus('正在重试');
         try {
-          const data = await api('/web/status', { method: 'GET' });
-          renderState(data);
+          const data = await api('/web/status', {
+            method: 'GET',
+            headers: state?.revision ? { 'x-tether-revision': state.revision } : {},
+          });
+          if (version !== generation) return;
+          failures = 0;
+          if (data.unchanged && state) {
+            if (Number.isFinite(data.serverTime)) clockOffset = data.serverTime - Date.now();
+            nextPoll = Date.now() + Math.min(5000, Math.max(1000, remainingMs()));
+            setStatus('桥接运行中', 'ok');
+            showError('');
+            updateCountdown();
+          } else {
+            if (!data.basicConfig || !data.pairUri || !Number.isFinite(data.expiresAt)) {
+              throw new Error('宿主返回的状态不完整。');
+            }
+            renderState(data);
+          }
         } catch (err) {
+          if (version !== generation) return;
+          failures++;
+          nextPoll = Date.now() + Math.min(30000, 2000 * 2 ** Math.min(4, failures - 1));
+          setStatus(state ? '状态可能已过期' : '无法连接', state ? 'warn' : 'failed');
           showError('无法加载 DSH Tether 状态：' + err.message);
+        } finally {
+          polling = false;
+          $('refreshBtn').disabled = mutating;
+          $('refreshBtn').setAttribute('aria-busy', 'false');
         }
+      }
+
+      function tick() {
+        if (document.hidden) return;
+        updateCountdown();
+        if (Date.now() >= nextPoll) void loadStatus();
+      }
+
+      function resumePolling() {
+        clearInterval(countdownTimer);
+        countdownTimer = null;
+        if (document.hidden) return;
+        nextPoll = 0;
+        tick();
+        countdownTimer = setInterval(tick, 500);
+      }
+
+      function setMutating(value) {
+        mutating = value;
+        if (value) generation++;
+        $('rotateBtn').disabled = value || !state;
+        $('refreshBtn').disabled = value || polling;
+        updateDraftStatus();
+        updateCountdown();
       }
 
       async function rotateCode() {
-        const btn = $('rotateBtn');
-        btn.disabled = true;
+        if (mutating) return;
+        setMutating(true);
+        $('rotateBtn').setAttribute('aria-busy', 'true');
         try {
           const data = await api('/web/pairing-code/rotate', { method: 'POST', body: '{}' });
           renderState(data);
-          showToast('已生成新的配对码与二维码');
+          showToast('已生成新配对码');
         } catch (err) {
           showError('刷新配对码失败：' + err.message);
+          nextPoll = Date.now() + 2000;
         } finally {
-          btn.disabled = false;
+          $('rotateBtn').setAttribute('aria-busy', 'false');
+          setMutating(false);
         }
       }
 
-      async function revokeDevice(dev) {
-        if (!window.confirm('确认撤销设备「' + (dev.name || dev.deviceId) + '」的访问权限？')) return;
+      function revokeDevice(dev) {
+        if (mutating) return;
+        selectedDevice = dev;
+        previousFocus = document.activeElement;
+        $('revokeName').textContent = dev.name;
+        $('revokeMeta').textContent = '配对于 ' + formatTime(dev.createdAt);
+        $('revokeError').textContent = '';
+        $('revokeDialog').showModal();
+        $('cancelRevokeBtn').focus();
+      }
+
+      async function confirmRevoke() {
+        if (mutating || !selectedDevice) return;
+        const dev = selectedDevice;
+        setMutating(true);
+        const btn = $('confirmRevokeBtn');
+        btn.disabled = $('cancelRevokeBtn').disabled = true;
+        btn.setAttribute('aria-busy', 'true');
+        btn.textContent = '正在撤销…';
+        $('revokeError').textContent = '';
         try {
           const data = await api('/web/devices/revoke', {
             method: 'POST',
             body: JSON.stringify({ deviceId: dev.deviceId }),
           });
+          const row = [...$('deviceList').children].find(item => item.dataset.deviceId === dev.deviceId);
+          if (row && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+            row.classList.add('removing');
+            await new Promise(resolve => setTimeout(resolve, 180));
+          }
           renderState(data);
-          showToast('已撤销设备访问权限');
+          $('revokeDialog').close();
+          showToast('已撤销 ' + dev.name + ' 的访问权限', 2500);
         } catch (err) {
-          showError('撤销设备失败：' + err.message);
+          $('revokeError').textContent = '撤销失败：' + err.message;
+        } finally {
+          btn.disabled = $('cancelRevokeBtn').disabled = false;
+          btn.textContent = '撤销访问';
+          btn.setAttribute('aria-busy', 'false');
+          setMutating(false);
         }
       }
 
       async function saveConfig(ev) {
         ev.preventDefault();
+        if (mutating || !dirty.size) return;
+        const values = {
+          displayName: $('displayNameInput').value.trim(),
+          pairingCodeTtlMs: Number($('ttlSelect').value),
+          relayUrl: $('relayUrlInput').value.trim().replace(/\\/+$/, ''),
+        };
+        if (values.relayUrl && !/^https:\\/\\/[a-zA-Z0-9.-]+(?::\\d+)?$/.test(values.relayUrl)) {
+          $('configError').textContent = '请输入不含路径的 HTTPS 地址，例如 https://bridge.example.com。';
+          $('relayUrlInput').setAttribute('aria-invalid', 'true');
+          $('relayUrlInput').focus();
+          return;
+        }
+        const payload = Object.fromEntries([...dirty].map(key => [key, values[key]]));
         const btn = $('saveConfigBtn');
-        btn.disabled = true;
+        setMutating(true);
+        btn.setAttribute('aria-busy', 'true');
+        btn.textContent = '正在保存…';
+        $('configError').textContent = '';
         try {
-          const payload = {
-            displayName: $('displayNameInput').value.trim(),
-            pairingCodeTtlMs: Number($('ttlSelect').value),
-            relayUrl: $('relayUrlInput').value.trim(),
-          };
           const data = await api('/web/config', {
             method: 'POST',
             body: JSON.stringify(payload),
           });
+          dirty.clear();
           renderState(data);
-          showToast('基础配置已保存并生效');
+          showToast('配置已保存', 2500);
         } catch (err) {
-          showError('保存配置失败：' + err.message);
+          $('configError').textContent = '保存失败：' + err.message;
         } finally {
-          btn.disabled = false;
+          btn.textContent = '保存更改';
+          btn.setAttribute('aria-busy', 'false');
+          setMutating(false);
         }
       }
 
       $('rotateBtn').addEventListener('click', rotateCode);
-      $('refreshBtn').addEventListener('click', loadStatus);
+      $('refreshBtn').addEventListener('click', () => loadStatus(true));
       $('configForm').addEventListener('submit', saveConfig);
-      $('copyUriBtn').addEventListener('click', () => copyText(state && state.pairUri, '配对链接'));
-      $('copyCodeBtn').addEventListener('click', () => copyText(state && state.pairingCode, '配对码'));
+      const fields = { displayNameInput: 'displayName', ttlSelect: 'pairingCodeTtlMs', relayUrlInput: 'relayUrl' };
+      $('configForm').addEventListener('input', event => {
+        if (!fields[event.target.id]) return;
+        dirty.add(fields[event.target.id]);
+        $('configError').textContent = '';
+        $('relayUrlInput').removeAttribute('aria-invalid');
+        updateDraftStatus();
+      });
+      $('discardBtn').addEventListener('click', () => {
+        dirty.clear();
+        $('configError').textContent = '';
+        $('relayUrlInput').removeAttribute('aria-invalid');
+        syncForm();
+      });
+      $('copyUriBtn').addEventListener('click', () => {
+        if (remainingMs() > 0) void copyText(state.pairUri, '配对链接');
+      });
+      $('copyCodeBtn').addEventListener('click', async () => {
+        if (remainingMs() <= 0) return;
+        const code = state.pairingCode;
+        if (await copyText(code, '配对码') && code === state.pairingCode) {
+          clearTimeout(copiedTimer);
+          $('copyIcon').textContent = '✓';
+          copiedTimer = setTimeout(() => { $('copyIcon').textContent = '⧉'; }, 1500);
+        }
+      });
       $('copyAgentPromptBtn').addEventListener('click', () => {
         const prompt = [
           '请帮我完成 DSH Tether (dsh-native-bridge) 插件的进阶网络配置：',
@@ -817,7 +1076,40 @@ export function renderTetherWebUiHtml({ apiPrefix = '/api/companion/v1' } = {}) 
         copyText(prompt, '给 Agent 的配置提示词');
       });
 
-      loadStatus();
+      $('qrBox').addEventListener('click', () => {
+        if (remainingMs() <= 0 || !state?.qrSvg) return;
+        $('largeQr').innerHTML = state.qrSvg;
+        $('zoomDialog').showModal();
+      });
+      $('closeZoomBtn').addEventListener('click', () => $('zoomDialog').close());
+      $('zoomDialog').addEventListener('close', () => $('largeQr').replaceChildren());
+      $('closeManualBtn').addEventListener('click', () => $('manualDialog').close());
+      $('manualDialog').addEventListener('close', () => { $('manualText').value = ''; });
+      $('cancelRevokeBtn').addEventListener('click', () => $('revokeDialog').close());
+      $('confirmRevokeBtn').addEventListener('click', confirmRevoke);
+      $('revokeDialog').addEventListener('cancel', event => {
+        if (mutating) event.preventDefault();
+      });
+      $('revokeDialog').addEventListener('close', () => {
+        selectedDevice = null;
+        const target = previousFocus?.isConnected ? previousFocus : $('refreshBtn');
+        requestAnimationFrame(() => target.focus({ preventScroll: true }));
+      });
+      window.addEventListener('beforeunload', event => {
+        if (!dirty.size) return;
+        event.preventDefault();
+        event.returnValue = '';
+      });
+      document.addEventListener('visibilitychange', resumePolling);
+      window.addEventListener('pagehide', () => {
+        clearInterval(countdownTimer);
+        clearTimeout(toastTimer);
+        clearTimeout(copiedTimer);
+      });
+      window.addEventListener('pageshow', event => {
+        if (event.persisted) resumePolling();
+      });
+      resumePolling();
     })();
   </script>
 </body>

@@ -727,10 +727,14 @@ test('approval and open questions use the waterfall, first mobile reply wins, an
   const reader = response.body.getReader()
   await reader.read()
 
+  const before = (await host.call('sessions', { token })).value
   const approval = approvalHandler({
     agent: { id: 'session-a' }, toolName: 'shell', callId: 'tool-a', reason: 'Run command?',
   }, async () => 'rejected-by-fallback')
   const listedApproval = await host.call('interactions', { token, query: '?sessionId=session-a' })
+  const waiting = (await host.call('sessions', { token, query: '?rev=' + before.revision })).value
+  assert.equal(waiting.items[0].hasPendingInput, true)
+  assert.notEqual(waiting.revision, before.revision)
   assert.equal(listedApproval.value.items.length, 1)
   assert.equal(listedApproval.value.items[0].kind, 'approval')
   const wrongSession = await host.call('interactions/respond', {
@@ -752,6 +756,9 @@ test('approval and open questions use the waterfall, first mobile reply wins, an
   const approved = responses.find(result => result.res.status === 200)
   assert.equal(approved.res.status, 200)
   assert.equal(await approval, approved.value.outcome)
+  const cleared = (await host.call('sessions', { token, query: '?rev=' + waiting.revision })).value
+  assert.equal(Boolean(cleared.items[0].hasPendingInput), false)
+  assert.equal(cleared.revision, before.revision)
   const stale = await host.call('interactions/respond', {
     method: 'POST', token,
     body: { interactionId: listedApproval.value.items[0].interactionId, sessionId: 'session-a', outcome: 'allowed-once' },

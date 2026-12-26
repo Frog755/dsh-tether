@@ -29,15 +29,20 @@ import {
   sendText,
   sessionAddress,
   singleTextOf,
+  startSseHeartbeat,
   tokenHash,
   writeSseEvent,
 } from './core.js'
 import { renderQrSvg } from './qrcode-svg.js'
 import { renderTetherWebUiHtml } from './web-ui.js'
+import { createPhoneMcpGateway } from './phone-mcp.js'
+import { readGitDiff, BRANCH_ARGS, STATUS_ARGS, parseBranches, parseGitStatusPorcelain } from './services/git.js'
+import { createRequestCache, mapLimit, saveSessionLimit } from './services/operations.js'
 
 const RECORD_KEY_SCOPE = ['dsh', 'native', 'bridge'].join('-')
 const RECORD_KEY_ID = 'pairing'
 const MAX_BODY_BYTES = 12 * 1024 * 1024
+const MAX_CONFIG_BYTES = 16 * 1024
 const MAX_STREAM_FRAME_BYTES = 2 * 1024 * 1024
 const MAX_TERMINAL_INPUT_BYTES = 64 * 1024
 const DEFAULT_SSE_DRAIN_TIMEOUT_MS = 5000
@@ -58,6 +63,7 @@ export const Config = z.object({
   pairingPepperRef: z.string().default('DSH_NATIVE_BRIDGE_PAIRING_PEPPER').description('CredentialRef that must resolve a 32-byte hex secret from the process environment; not stored with pairing records.'),
   routePrefix: z.string().default(DEFAULT_ROUTE_PREFIX).description('HTTP API prefix; also used for the loopback code route on the DSH web server.'),
   pairingCodeTtlMs: z.number().default(300_000).description('Lifetime of the current one-use pairing code.'),
+  mobileInteractionTimeoutMs: z.number().default(60_000).description('Time before unanswered mobile interactions return to desktop.'),
 })
 
 function remoteStatus(code) {
@@ -238,46 +244,6 @@ async function runGit(cwd, args, signal) {
     const message = stderr || error?.message || 'git command failed'
     return { ok: false, stdout: String(error?.stdout ?? ''), stderr, message, code: error?.code }
   }
-}
-
-function parseGitStatusPorcelain(stdout) {
-  const lines = stdout.split(/\r?\n/).filter(Boolean)
-  let branch = ''
-  let upstream = ''
-  let ahead = 0
-  let behind = 0
-  const staged = []
-  const unstaged = []
-  const untracked = []
-
-  for (const line of lines) {
-    if (line.startsWith('## ')) {
-      const header = line.slice(3)
-      const [branchPart, trackPart] = header.split(' [')
-      const [localBranch, remoteBranch] = branchPart.split('...')
-      branch = (localBranch || '').replace(/^No commits yet on /, '').trim()
-      upstream = (remoteBranch || '').trim()
-      if (trackPart) {
-        const aheadMatch = /ahead (\d+)/.exec(trackPart)
-        const behindMatch = /behind (\d+)/.exec(trackPart)
-        if (aheadMatch) ahead = Number(aheadMatch[1])
-        if (behindMatch) behind = Number(behindMatch[1])
-      }
-      continue
-    }
-    if (line.length < 4) continue
-    const x = line[0]
-    const y = line[1]
-    const rawPath = line.slice(3)
-    const filePath = rawPath.includes(' -> ') ? rawPath.split(' -> ').pop() : rawPath
-    if (x === '?' && y === '?') {
-      untracked.push({ path: filePath, status: '?' })
-    } else {
-      if (x !== ' ' && x !== '?') staged.push({ path: filePath, status: x })
-      if (y !== ' ' && y !== '?') unstaged.push({ path: filePath, status: y })
-    }
-  }
-  return { branch, upstream, ahead, behind, staged, unstaged, untracked }
 }
 
 function normalizeSessionRow(item) {
@@ -465,6 +431,10 @@ export async function apply(ctx, rawConfig) {
     throw new TypeError('listenHost must be one exact loopback, private overlay, or IPv6 ULA host address')
   }
   const loopback = isLoopbackAddress(rawConfig.listenHost)
+  const interactionTimeoutMs = rawConfig.mobileInteractionTimeoutMs ?? 60_000
+  if (!Number.isSafeInteger(interactionTimeoutMs) || interactionTimeoutMs < 1000 || interactionTimeoutMs > 600_000) {
+    throw new RangeError('mobileInteractionTimeoutMs must be between 1000 and 600000')
+  }
   if (!Number.isSafeInteger(rawConfig.listenPort) || rawConfig.listenPort < 0 || rawConfig.listenPort > 65535) {
     throw new RangeError('listenPort must be an integer from 1 through 65535; 0 is reserved for loopback tests')
   }
@@ -482,7 +452,9 @@ export async function apply(ctx, rawConfig) {
   if (loopback && (rawConfig.tlsCertFile || rawConfig.tlsKeyFile)) {
     if (!rawConfig.tlsCertFile || !rawConfig.tlsKeyFile) throw new TypeError('tlsCertFile and tlsKeyFile must be supplied together')
   }
-  if (!loopback && (!rawConfig.tlsCertFile || !rawConfig.tlsKeyFile)) {
+  const hasRemoteListener = !loopback || (Array.isArray(rawConfig.extraListenHosts)
+    && rawConfig.extraListenHosts.some(host => host && !isLoopbackAddress(host)))
+  if (hasRemoteListener && (!rawConfig.tlsCertFile || !rawConfig.tlsKeyFile)) {
     throw new TypeError('non-loopback bridge addresses require both tlsCertFile and tlsKeyFile')
   }
 
@@ -536,6 +508,7 @@ export async function apply(ctx, rawConfig) {
       : '',
   }
   const effectivePairingCodeTtlMs = () => uiPrefs.pairingCodeTtlMs ?? rawConfig.pairingCodeTtlMs
+  if (storedCodeExpiresAt === undefined) pairingCodeExpiresAt = Date.now() + effectivePairingCodeTtlMs()
   const serializeUiPrefs = () => {
     const out = {}
     if (uiPrefs.displayName) out.displayName = uiPrefs.displayName
@@ -588,6 +561,21 @@ export async function apply(ctx, rawConfig) {
   expireCode()
   await persist()
 
+  // Call only inside serializePairing; rollback includes the used-code set.
+  const rotatePairingCode = async ({ force = false, signal } = {}) => {
+    signal?.throwIfAborted()
+    if (!force && !rotateCode && Date.now() < pairingCodeExpiresAt) return
+    const snapshot = snapshotState()
+    try {
+      if (force) rotateCode = true
+      expireCode()
+      await persist(signal)
+    } catch (error) {
+      restoreState(snapshot)
+      throw error
+    }
+  }
+
   const prefix = rawConfig.routePrefix.replace(/\/$/, '') || DEFAULT_ROUTE_PREFIX
   const route = suffix => routeFor(prefix, suffix)
   let certificatePin = null
@@ -597,16 +585,25 @@ export async function apply(ctx, rawConfig) {
     return formatHostUrl(rawConfig.listenHost, port, Boolean(cert))
   }
   const boundHosts = [rawConfig.listenHost]
+  const urlFileCache = new Map()
   const readHttpsUrlFile = async filePath => {
     if (!filePath) return undefined
-    try {
-      const text = (await readFile(filePath, 'utf8')).trim()
-      if (/^https:\/\/[a-zA-Z0-9.-]+(?::\d+)?$/.test(text)) return text
-    } catch {
-      // Optional URL file / not started yet.
-    }
-    return undefined
+    const cached = urlFileCache.get(filePath)
+    if (cached && cached.until > Date.now()) return cached.promise
+    const promise = readFile(filePath, 'utf8').then(raw => {
+      const text = raw.trim()
+      return /^https:\/\/[a-zA-Z0-9.-]+(?::\d+)?$/.test(text) ? text : undefined
+    }, () => undefined)
+    urlFileCache.set(filePath, { until: Date.now() + 3000, promise })
+    return promise
   }
+  const routeEntries = (routes, port) => [
+    ...boundHosts.map(host => ({
+      id: `host:${host}`, kind: isLoopbackAddress(host) ? 'loopback' : 'direct',
+      url: formatHostUrl(host, port, Boolean(cert)),
+    })),
+    ...['relay', 'tunnel'].filter(kind => routes[kind]).map(kind => ({ id: kind, kind, url: routes[kind] })),
+  ]
   const readRelayUrl = async () => {
     const override = String(uiPrefs.relayUrl || '').trim().replace(/\/+$/, '')
     if (/^https:\/\/[a-zA-Z0-9.-]+(?::\d+)?$/.test(override)) return override
@@ -648,28 +645,41 @@ export async function apply(ctx, rawConfig) {
       certificatePin,
       hostUrl: url,
       routes: liveRoutes,
+      routeEntries: routeEntries(liveRoutes, listener.address()?.port ?? rawConfig.listenPort),
       pairUri,
     }
   }
-  const buildWebStatusPayload = async () => {
+  let qrCache = null
+  const buildWebStatusPayload = async (clientRevision = '') => {
     const pair = await buildPairPayload()
     const addr = listener.address()
     const port = addr && typeof addr === 'object' ? addr.port : rawConfig.listenPort
-    let qrSvg = ''
-    try {
-      qrSvg = renderQrSvg(pair.pairUri)
-    } catch {
-      qrSvg = ''
+    if (qrCache?.uri !== pair.pairUri) {
+      const next = { uri: pair.pairUri, id: randomUUID(), svg: '', error: null }
+      try {
+        next.svg = renderQrSvg(pair.pairUri)
+      } catch (error) {
+        next.error = error instanceof RangeError ? 'payload-too-large' : 'encoding-failed'
+      }
+      qrCache = next
     }
+    const devices = registry.publicInfo().pairedDevices
+    const revision = stableRevision([qrCache.id, pair.expiresAt, devices, uiPrefs, pair.routeEntries])
+    const serverTime = Date.now()
+    if (clientRevision === revision) return { ok: true, unchanged: true, revision, serverTime }
     return {
       ok: true,
       ...pair,
-      qrSvg,
+      revision,
+      serverTime,
+      qrSvg: qrCache.svg,
+      qrAvailable: Boolean(qrCache.svg),
+      qrError: qrCache.error,
       tlsEnabled: Boolean(cert && key),
       listenHost: rawConfig.listenHost,
       extraListenHosts: boundHosts.filter(h => h !== rawConfig.listenHost),
       listenPort: port,
-      devices: registry.publicInfo().pairedDevices,
+      devices,
       basicConfig: {
         displayName: uiPrefs.displayName || '',
         pairingCodeTtlMs: effectivePairingCodeTtlMs(),
@@ -688,17 +698,9 @@ export async function apply(ctx, rawConfig) {
     if (!isLoopbackRequest(req)) return sendError(res, 403, 'loopback-required', 'web status can only be read on the Host machine')
     try {
       return await serializePairing(async () => {
-        const snapshot = snapshotState()
-        expireCode()
-        if (snapshot.pairingCode !== pairingCode || snapshot.pairingCodeExpiresAt !== pairingCodeExpiresAt) {
-          try {
-            await persist()
-          } catch (error) {
-            restoreState(snapshot)
-            throw error
-          }
-        }
-        return sendJson(res, 200, await buildWebStatusPayload())
+        await rotatePairingCode()
+        const revision = req.headers?.['x-tether-revision'] || ''
+        return sendJson(res, 200, await buildWebStatusPayload(revision))
       })
     } catch (error) {
       return handleFailure(ctx, res, error)
@@ -709,18 +711,7 @@ export async function apply(ctx, rawConfig) {
     if (!isLoopbackRequest(req)) return sendError(res, 403, 'loopback-required', 'pairing code can only be rotated on the Host machine')
     try {
       return await serializePairing(async () => {
-        const snapshot = snapshotState()
-        registry.markPairingCodeUsed(pairingCode)
-        do { pairingCode = newPairingCode() } while (registry.hasUsedPairingCode(pairingCode))
-        registry.setPairingCode(pairingCode)
-        pairingCodeExpiresAt = Date.now() + effectivePairingCodeTtlMs()
-        rotateCode = false
-        try {
-          await persist()
-        } catch (error) {
-          restoreState(snapshot)
-          throw error
-        }
+        await rotatePairingCode({ force: true })
         return sendJson(res, 200, await buildWebStatusPayload())
       })
     } catch (error) {
@@ -731,7 +722,7 @@ export async function apply(ctx, rawConfig) {
     if (req.method !== 'POST') return sendError(res, 405, 'method-not-allowed', 'POST is required')
     if (!isLoopbackRequest(req)) return sendError(res, 403, 'loopback-required', 'devices can only be managed on the Host machine')
     try {
-      const body = await readJsonBody(req, MAX_BODY_BYTES)
+      const body = await readJsonBody(req, MAX_CONFIG_BYTES)
       const targetId = typeof body.deviceId === 'string' ? body.deviceId.trim() : ''
       if (!targetId) return sendError(res, 400, 'bad-request', 'deviceId is required')
       const revoked = await serializePairing(async () => {
@@ -755,7 +746,7 @@ export async function apply(ctx, rawConfig) {
           terminalAttachments.delete(attachmentId)
         }
       }
-      return sendJson(res, 200, await buildWebStatusPayload())
+      return await serializePairing(async () => sendJson(res, 200, await buildWebStatusPayload()))
     } catch (error) {
       return handleFailure(ctx, res, error)
     }
@@ -764,8 +755,8 @@ export async function apply(ctx, rawConfig) {
     if (req.method !== 'POST') return sendError(res, 405, 'method-not-allowed', 'POST is required')
     if (!isLoopbackRequest(req)) return sendError(res, 403, 'loopback-required', 'basic configuration can only be updated on the Host machine')
     try {
-      const body = await readJsonBody(req, MAX_BODY_BYTES)
-      const nextPrefs = { ...uiPrefs }
+      const body = await readJsonBody(req, MAX_CONFIG_BYTES)
+      const nextPrefs = {}
       if (body.displayName !== undefined) {
         if (typeof body.displayName !== 'string') return sendError(res, 400, 'bad-request', 'displayName must be a string')
         nextPrefs.displayName = body.displayName.trim().slice(0, 64)
@@ -787,7 +778,7 @@ export async function apply(ctx, rawConfig) {
       }
       return await serializePairing(async () => {
         const snapshot = snapshotState()
-        uiPrefs = nextPrefs
+        uiPrefs = { ...uiPrefs, ...nextPrefs }
         try {
           await persist()
         } catch (error) {
@@ -805,16 +796,7 @@ export async function apply(ctx, rawConfig) {
     if (!isLoopbackRequest(req)) return sendError(res, 403, 'loopback-required', 'pairing code can only be read on the Host machine')
     try {
       return await serializePairing(async () => {
-        const snapshot = snapshotState()
-        expireCode()
-        if (snapshot.pairingCode !== pairingCode || snapshot.pairingCodeExpiresAt !== pairingCodeExpiresAt) {
-          try {
-            await persist()
-          } catch (error) {
-            restoreState(snapshot)
-            throw error
-          }
-        }
+        await rotatePairingCode()
         return sendJson(res, 200, { ok: true, ...(await buildPairPayload()) })
       })
     } catch (error) {
@@ -827,7 +809,7 @@ export async function apply(ctx, rawConfig) {
       sendError(res, 403, 'private-network-required', 'only loopback or private overlay sources are accepted')
       return false
     }
-    if (!loopback && !isSecureRequest(req)) {
+    if (hasRemoteListener && !isSecureRequest(req)) {
       sendError(res, 426, 'tls-required', 'all phone-facing bridge requests require a TLS-protected listener')
       return false
     }
@@ -858,6 +840,16 @@ export async function apply(ctx, rawConfig) {
     routes.set(path, handler(action, options))
   }
   const mobileSessions = new Map()
+  const phoneMcp = createPhoneMcpGateway({
+    registry,
+    isLoopbackRequest,
+    logger: ctx.logger,
+  })
+  register('node/events', (req, res, device, signal) => phoneMcp.handleNodeEvents(req, res, device, signal))
+  register('node/rpc/ack', (req, res, device) => phoneMcp.handleNodeRpcAck(req, res, device))
+  register('node/rpc/result', (req, res, device) => phoneMcp.handleNodeRpcResult(req, res, device))
+  register('node/transfer/upload', (req, res, device) => phoneMcp.handleTransferUpload(req, res, device))
+  register('node/transfer/download', (req, res, device) => phoneMcp.handleTransferDownload(req, res, device))
   const pendingInteractions = new Map()
   const terminalAttachments = new Map()
   const eventDisposers = []
@@ -866,7 +858,9 @@ export async function apply(ctx, rawConfig) {
     if (signal?.aborted) return reject(signal.reason || new Error('request aborted'))
     const interactionId = randomUUID()
     let settled = false
+    let timer
     const cleanupPending = () => {
+      clearTimeout(timer)
       signal?.removeEventListener('abort', onAbort)
       pendingInteractions.delete(interactionId)
     }
@@ -888,6 +882,8 @@ export async function apply(ctx, rawConfig) {
     }
     const publicValue = { interactionId, kind, sessionId, createdAt: Date.now(), ...details }
     pendingInteractions.set(interactionId, { value: publicValue, finish })
+    timer = setTimeout(() => finish(delegate), interactionTimeoutMs)
+    timer.unref?.()
     signal?.addEventListener('abort', onAbort, { once: true })
   })
   const leaveMobileSession = sessionId => {
@@ -911,38 +907,18 @@ export async function apply(ctx, rawConfig) {
 
   register('pairing-code/rotate', async (req, res, _device, signal) => {
     if (!allowMethod(req, res, 'POST')) return
-    const result = await serializePairing(async () => {
-      signal.throwIfAborted()
-      const snapshot = snapshotState()
-      do { pairingCode = newPairingCode() } while (registry.hasUsedPairingCode(pairingCode))
-      registry.setPairingCode(pairingCode)
-      pairingCodeExpiresAt = Date.now() + rawConfig.pairingCodeTtlMs
-      rotateCode = false
-      try {
-        await persist(signal)
-        return { pairingCode, expiresAt: pairingCodeExpiresAt }
-      } catch (error) {
-        restoreState(snapshot)
-        throw error
-      }
-    })
-    const url = hostUrl()
-    return sendJson(res, 200, {
-      ok: true,
-      instanceId: registry.instanceId,
-      ...result,
-      certificatePin,
-      hostUrl: url,
-      pairUri: buildPairUri({ hostUrl: url, pairingCode: result.pairingCode, instanceId: registry.instanceId, certificatePin }),
+    return serializePairing(async () => {
+      await rotatePairingCode({ force: true, signal })
+      return sendJson(res, 200, { ok: true, ...(await buildPairPayload()) })
     })
   })
 
   register('pair', async (req, res, _device, signal) => {
     if (!allowMethod(req, res, 'POST')) return
-    if (!loopback && !isPrivateRemoteAddress(requestRemoteAddress(req))) {
+    if (!isPrivateRemoteAddress(requestRemoteAddress(req))) {
       return sendError(res, 403, 'private-network-required', 'only loopback or private overlay sources are accepted')
     }
-    if (!loopback && !isSecureRequest(req)) {
+    if (hasRemoteListener && !isSecureRequest(req)) {
       return sendError(res, 426, 'tls-required', 'pairing requires a TLS-protected listener')
     }
     const remoteAddress = requestRemoteAddress(req)
@@ -953,17 +929,19 @@ export async function apply(ctx, rawConfig) {
       res.setHeader('retry-after', String(Math.ceil(retryAfterMs / 1000)))
       return sendError(res, 429, 'pairing-rate-limited', 'too many pairing attempts; try again later')
     }
-    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const body = await readJsonBody(req, MAX_CONFIG_BYTES)
     if (typeof body.pairingNonce !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(body.pairingNonce)
       || Object.keys(body).some(key => !['pairingCode', 'pairingNonce', 'deviceName'].includes(key))) {
       return sendError(res, 400, 'bad-request', 'a 32-byte base64url pairingNonce is required')
     }
     const result = await serializePairing(async () => {
       signal.throwIfAborted()
-      expireCode()
+      await rotatePairingCode({ signal })
       const snapshot = snapshotState()
+      const previousCount = registry.devices.size
       const paired = registry.pair(body.pairingCode, body.deviceName, body.pairingNonce)
       if (!paired) return null
+      if (registry.devices.size === previousCount) return paired
       try {
         rotateCode = true
         expireCode()
@@ -983,11 +961,12 @@ export async function apply(ctx, rawConfig) {
   register('instance', async (req, res) => {
     if (!allowMethod(req, res, 'GET')) return
     const liveRoutes = await currentRoutes()
-    return sendJson(res, 200, { ok: true, ...registry.publicInfo(), routes: liveRoutes })
+    const entries = routeEntries(liveRoutes, listener.address()?.port ?? rawConfig.listenPort)
+    return sendJson(res, 200, { ok: true, ...registry.publicInfo(), routes: liveRoutes, routeEntries: entries })
   })
   register('devices/revoke', async (req, res, device, signal, ownController) => {
     if (!allowMethod(req, res, 'POST')) return
-    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const body = await readJsonBody(req, MAX_CONFIG_BYTES)
     if (body.deviceId !== device.deviceId || Object.keys(body).some(key => key !== 'deviceId')) {
       return sendError(res, 403, 'device-owner-required', 'a device may revoke only its own pairing')
     }
@@ -1029,10 +1008,20 @@ export async function apply(ctx, rawConfig) {
     const url = new URL(req.url || '/', 'http://dsh-native-bridge.invalid')
     const clientRev = url.searchParams.get('rev') || ''
     const value = await ctx.sessionController.list({}, signal)
+    const waiting = new Set(Array.from(pendingInteractions.values(), entry => entry.value.sessionId))
     const items = (Array.isArray(value.items) ? value.items : [])
       .filter(s => s && s.origin !== 'subagent' && !s.parentSessionId && !s.blank)
       .map(normalizeSessionRow)
-    const revision = stableRevision(items.map(s => [s.sessionId, s.title || '', s.updatedAt || 0, Boolean(s.running), s.cwd || '']))
+      .map(row => {
+        const questions = row.projections?.values?.userQuestions?.active
+        return waiting.has(row.sessionId) || (Array.isArray(questions) && questions.length > 0)
+          ? { ...row, hasPendingInput: true }
+          : row
+      })
+    const revision = stableRevision(items.map(s => [
+      s.sessionId, s.title || '', s.updatedAt || 0, Boolean(s.running), s.cwd || '',
+      Boolean(s.hasPendingInput), Boolean(s.hasError), s.workspaceId || '',
+    ]))
     if (clientRev && clientRev === revision) {
       return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, unchanged: true, revision })
     }
@@ -1074,7 +1063,7 @@ export async function apply(ctx, rawConfig) {
     if (!allowMethod(req, res, 'POST')) return
     const wsRegistry = getOptionalService(ctx, 'workspaceRegistry')
     if (!wsRegistry) return sendError(res, 503, 'workspace-unavailable', 'workspace service is unavailable')
-    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const body = await readJsonBody(req, MAX_CONFIG_BYTES)
     const dir = safeDirPath(body.path)
     if (!dir) return sendError(res, 400, 'bad-request', 'an absolute directory path is required')
     const title = typeof body.title === 'string' && body.title.trim() ? body.title.trim() : undefined
@@ -1089,7 +1078,7 @@ export async function apply(ctx, rawConfig) {
     if (!allowMethod(req, res, 'POST')) return
     const wsRegistry = getOptionalService(ctx, 'workspaceRegistry')
     if (!wsRegistry) return sendError(res, 503, 'workspace-unavailable', 'workspace service is unavailable')
-    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const body = await readJsonBody(req, MAX_CONFIG_BYTES)
     const workspaceId = typeof body.workspaceId === 'string' ? body.workspaceId : ''
     const title = typeof body.title === 'string' ? body.title.trim() : ''
     if (!workspaceId || !title || title.length > 120) {
@@ -1107,7 +1096,7 @@ export async function apply(ctx, rawConfig) {
     if (!allowMethod(req, res, 'POST')) return
     const wsRegistry = getOptionalService(ctx, 'workspaceRegistry')
     if (!wsRegistry) return sendError(res, 503, 'workspace-unavailable', 'workspace service is unavailable')
-    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const body = await readJsonBody(req, MAX_CONFIG_BYTES)
     const workspaceId = typeof body.workspaceId === 'string' ? body.workspaceId : ''
     if (!workspaceId) return sendError(res, 400, 'bad-request', 'workspaceId is required')
     const deleted = await wsRegistry.delete(workspaceId)
@@ -1118,7 +1107,7 @@ export async function apply(ctx, rawConfig) {
     if (!allowMethod(req, res, 'POST')) return
     const wsRegistry = getOptionalService(ctx, 'workspaceRegistry')
     if (!wsRegistry) return sendError(res, 503, 'workspace-unavailable', 'workspace service is unavailable')
-    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const body = await readJsonBody(req, MAX_CONFIG_BYTES)
     const sessionId = safeSessionId(body.sessionId)
     if (!sessionId) return sendError(res, 400, 'session-required', 'sessionId is required')
     try {
@@ -1135,7 +1124,7 @@ export async function apply(ctx, rawConfig) {
     if (!allowMethod(req, res, 'POST')) return
     const wsRegistry = getOptionalService(ctx, 'workspaceRegistry')
     if (!wsRegistry) return sendError(res, 503, 'workspace-unavailable', 'workspace service is unavailable')
-    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const body = await readJsonBody(req, MAX_CONFIG_BYTES)
     const sessionId = safeSessionId(body.sessionId)
     if (!sessionId) return sendError(res, 400, 'session-required', 'sessionId is required')
     await wsRegistry.unarchiveSession(sessionId)
@@ -1145,7 +1134,7 @@ export async function apply(ctx, rawConfig) {
     if (!allowMethod(req, res, 'POST')) return
     const wsRegistry = getOptionalService(ctx, 'workspaceRegistry')
     if (!wsRegistry) return sendError(res, 503, 'workspace-unavailable', 'workspace service is unavailable')
-    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const body = await readJsonBody(req, MAX_CONFIG_BYTES)
     const sessionId = safeSessionId(body.sessionId)
     if (!sessionId) return sendError(res, 400, 'session-required', 'sessionId is required')
     await wsRegistry.pinSession(sessionId)
@@ -1155,7 +1144,7 @@ export async function apply(ctx, rawConfig) {
     if (!allowMethod(req, res, 'POST')) return
     const wsRegistry = getOptionalService(ctx, 'workspaceRegistry')
     if (!wsRegistry) return sendError(res, 503, 'workspace-unavailable', 'workspace service is unavailable')
-    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const body = await readJsonBody(req, MAX_CONFIG_BYTES)
     const sessionId = safeSessionId(body.sessionId)
     if (!sessionId) return sendError(res, 400, 'session-required', 'sessionId is required')
     await wsRegistry.unpinSession(sessionId)
@@ -1220,7 +1209,7 @@ export async function apply(ctx, rawConfig) {
   })
   register('directory/create', async (req, res) => {
     if (!allowMethod(req, res, 'POST')) return
-    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const body = await readJsonBody(req, MAX_CONFIG_BYTES)
     const parent = safeDirPath(body.path)
     const name = typeof body.name === 'string' ? body.name.trim() : ''
     if (!parent || !name || name === '.' || name === '..' || /[/\\\0]/.test(name) || name.length > 200) {
@@ -1255,6 +1244,8 @@ export async function apply(ctx, rawConfig) {
     return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, available: true, defaultId, items })
   })
   let cachedModelsPayload = null
+  let modelsInFlight = null
+  const catalogController = new AbortController()
   let cachedModelsAt = 0
   const MODELS_CACHE_TTL_MS = 20_000
 
@@ -1318,6 +1309,159 @@ export async function apply(ctx, rawConfig) {
     return { ok: true, instanceId: registry.instanceId, available: true, defaultSelection, providers }
   }
 
+  // --- Per-session context window limit (shared in-process with @frog755/dsh-context-limit) ---
+  const contextLimitFile = () => {
+    if (process.env.DSH_CONTEXT_LIMIT_FILE) return process.env.DSH_CONTEXT_LIMIT_FILE
+    const home = process.env.DSH_HOME || join(homedir(), '.dsh')
+    return join(home, 'context-limits.json')
+  }
+  const getContextLimitState = () => {
+    const st = globalThis.__dshContextLimitState || (globalThis.__dshContextLimitState = {
+      limits: {},
+      sessionLimits: {},
+      declared: {},
+      lastLog: undefined,
+    })
+    if (!st.limits || typeof st.limits !== 'object') st.limits = {}
+    if (!st.sessionLimits || typeof st.sessionLimits !== 'object') st.sessionLimits = {}
+    if (!st.declared || typeof st.declared !== 'object') st.declared = {}
+    return st
+  }
+  const resolveSessionModelSelection = (sessionId, queryProvider, queryModel) => {
+    if (queryProvider && queryModel) {
+      return { provider: queryProvider, model: queryModel, source: 'query' }
+    }
+    try {
+      const store = getOptionalService(ctx, 'sessions')
+      const liveSession = store && typeof store.get === 'function' ? store.get(sessionId) : null
+      if (liveSession) {
+        if (typeof liveSession.requestHeader === 'function') {
+          const hdr = liveSession.requestHeader()
+          const cfg = hdr && hdr.config
+          if (cfg && cfg.provider && cfg.model) {
+            return { provider: cfg.provider, model: cfg.model, source: 'session' }
+          }
+        }
+        const proj = getOptionalService(ctx, 'sessionProjections')
+        if (proj && typeof proj.stateOf === 'function') {
+          const sel = proj.stateOf(liveSession, 'modelSelection')
+          const next = sel && typeof sel === 'object' ? (sel.pending || sel.lastUsed) : null
+          if (next && next.provider && next.model) {
+            return { provider: next.provider, model: next.model, source: 'session' }
+          }
+        }
+      }
+    } catch { /* fallback to default */ }
+    try {
+      const defSvc = getOptionalService(ctx, 'agentDefaultModel')
+      const cur = defSvc && typeof defSvc.currentSelection === 'function' ? defSvc.currentSelection() : null
+      if (cur && cur.provider && cur.model) {
+        return { provider: cur.provider, model: cur.model, source: 'session-default' }
+      }
+    } catch { /* ignore */ }
+    return { provider: null, model: null, source: 'none' }
+  }
+  const resolveDeclaredWindow = async (st, provider, model) => {
+    if (!provider || !model) return null
+    const key = `${provider}/${model}`
+    if (typeof st.declared[key] === 'number' && st.declared[key] > 0) {
+      return st.declared[key]
+    }
+    try {
+      const llmSvc = getOptionalService(ctx, 'llm')
+      if (llmSvc && typeof llmSvc.resolveModelInfo === 'function') {
+        const info = await llmSvc.resolveModelInfo(provider, model)
+        if (typeof st.declared[key] === 'number' && st.declared[key] > 0) {
+          return st.declared[key]
+        }
+        const w = info?.context?.contextWindow
+        if (typeof w === 'number' && w > 0) {
+          st.declared[key] = w
+          return w
+        }
+      }
+    } catch { /* ignore */ }
+    return null
+  }
+  const normalizeContextLimitValue = value => {
+    if (value === null || value === undefined || value === '' || value === 0) return null
+    const n = Number(value)
+    if (!Number.isSafeInteger(n) || n <= 0) return undefined
+    return n
+  }
+
+  register('context-limit', async (req, res) => {
+    if (req.method === 'GET') {
+      const url = new URL(req.url || '/', 'http://dsh-native-bridge.invalid')
+      const sessionId = safeSessionId(url.searchParams.get('sessionId'))
+      if (!sessionId) return sendError(res, 400, 'session-required', 'sessionId is required')
+      const queryProvider = (url.searchParams.get('provider') || '').trim()
+      const queryModel = (url.searchParams.get('model') || '').trim()
+      const st = getContextLimitState()
+      const sel = resolveSessionModelSelection(sessionId, queryProvider, queryModel)
+      const modelKey = sel.provider && sel.model ? `${sel.provider}/${sel.model}` : null
+      const scopedKey = modelKey ? `${sessionId}:${modelKey}` : ''
+      const declared = await resolveDeclaredWindow(st, sel.provider, sel.model)
+      let limit = null
+      let scope = 'default'
+      if (scopedKey && Object.hasOwn(st.sessionLimits, scopedKey)) {
+        limit = st.sessionLimits[scopedKey]
+        scope = 'session'
+      } else if (modelKey && st.limits[modelKey] !== undefined) {
+        limit = st.limits[modelKey]
+        scope = 'model'
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        instanceId: registry.instanceId,
+        sessionId,
+        provider: sel.provider,
+        model: sel.model,
+        key: modelKey,
+        limit,
+        declared,
+        scope,
+      })
+    }
+    if (req.method === 'POST') {
+      const body = await readJsonBody(req, MAX_CONFIG_BYTES)
+      const sessionId = safeSessionId(body.sessionId)
+      if (!sessionId) return sendError(res, 400, 'session-required', 'sessionId is required')
+      const queryProvider = typeof body.provider === 'string' ? body.provider.trim() : ''
+      const queryModel = typeof body.model === 'string' ? body.model.trim() : ''
+      const parsedLimit = normalizeContextLimitValue(body.limit)
+      if (parsedLimit === undefined) {
+        return sendError(res, 400, 'bad-request', 'limit must be a positive integer or null')
+      }
+      const st = getContextLimitState()
+      const sel = resolveSessionModelSelection(sessionId, queryProvider, queryModel)
+      if (!sel.provider || !sel.model) {
+        return sendError(res, 400, 'model-unresolved', 'cannot resolve model for this session')
+      }
+      const modelKey = `${sel.provider}/${sel.model}`
+      const scopedKey = `${sessionId}:${modelKey}`
+      const declared = await resolveDeclaredWindow(st, sel.provider, sel.model)
+      if (parsedLimit !== null && typeof declared === 'number' && declared > 0 && parsedLimit >= declared) {
+        return sendError(res, 400, 'limit-exceeds-declared', `上下文上限须小于模型声明值 (${declared.toLocaleString('en-US')})`)
+      }
+      // Write strictly to sessionLimits so changes are isolated per session without polluting other sessions.
+      await saveSessionLimit(contextLimitFile(), st, scopedKey, parsedLimit)
+      return sendJson(res, 200, {
+        ok: true,
+        instanceId: registry.instanceId,
+        sessionId,
+        provider: sel.provider,
+        model: sel.model,
+        key: modelKey,
+        limit: parsedLimit,
+        declared,
+        scope: 'session',
+      })
+    }
+    res.setHeader('allow', 'GET, POST')
+    return sendError(res, 405, 'method-not-allowed', 'GET or POST required')
+  })
+
   register('models', async (req, res, _device, signal) => {
     if (!allowMethod(req, res, 'GET')) return
     const url = new URL(req.url || '/', 'http://dsh-native-bridge.invalid')
@@ -1325,6 +1469,16 @@ export async function apply(ctx, rawConfig) {
     if (!fresh && cachedModelsPayload && Date.now() - cachedModelsAt < MODELS_CACHE_TTL_MS) {
       return sendJson(res, 200, cachedModelsPayload)
     }
+    if (!modelsInFlight) {
+      modelsInFlight = loadModels(catalogController.signal).finally(() => { modelsInFlight = null })
+    }
+    const payload = await modelsInFlight
+    signal.throwIfAborted()
+    return sendJson(res, 200, payload)
+  })
+
+  async function loadModels(signal) {
+    signal.throwIfAborted()
 
     // 1. DSH 0.2.2+ direct sessionController.modelCatalog() (includes exact per-model reasoning.efforts).
     if (ctx.sessionController && typeof ctx.sessionController.modelCatalog === 'function') {
@@ -1333,9 +1487,10 @@ export async function apply(ctx, rawConfig) {
         if (formatted && formatted.providers.length > 0) {
           cachedModelsPayload = formatted
           cachedModelsAt = Date.now()
-          return sendJson(res, 200, formatted)
+          return formatted
         }
       } catch {
+        signal.throwIfAborted()
         // Fall through to gateway / llm service.
       }
     }
@@ -1363,9 +1518,10 @@ export async function apply(ctx, rawConfig) {
           if (formatted && formatted.providers.length > 0) {
             cachedModelsPayload = formatted
             cachedModelsAt = Date.now()
-            return sendJson(res, 200, formatted)
+            return formatted
           }
         } catch {
+          signal.throwIfAborted()
           // Try next endpoint.
         }
       }
@@ -1383,42 +1539,45 @@ export async function apply(ctx, rawConfig) {
       defaultSelection = null
     }
     if (!llm || typeof llm.listProviders !== 'function') {
-      return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, available: false, defaultSelection, providers: [] })
+      return { ok: true, instanceId: registry.instanceId, available: false, defaultSelection, providers: [] }
     }
     const rawProviders = llm.listProviders()
-    const providers = await Promise.all((Array.isArray(rawProviders) ? rawProviders : []).map(async info => {
+    const providers = await mapLimit(Array.isArray(rawProviders) ? rawProviders : [], 2, async info => {
       const id = info.provider || info.id
       let models = []
       try {
         models = await llm.listModels(id)
       } catch {
+        signal.throwIfAborted()
         models = []
       }
-      const mappedModels = await Promise.all((Array.isArray(models) ? models : []).map(async m => {
+      const mappedModels = await mapLimit(Array.isArray(models) ? models : [], 4, async m => {
         let enriched = m
         if (!extractReasoningEfforts(m) && typeof llm.resolveModelInfo === 'function' && m?.id) {
           try {
             const resolved = await llm.resolveModelInfo(id, m.id, signal)
             if (resolved && typeof resolved === 'object') enriched = { ...m, ...resolved }
           } catch {
+            signal.throwIfAborted()
             // Keep base model info if adapter cannot resolve per-model reasoning.
           }
         }
         return mapModelEntry(id, enriched)
-      }))
+      }, signal)
       return {
         provider: id,
         displayName: info.displayName || info.name || id,
         models: mappedModels,
       }
-    }))
+    }, signal)
+    signal.throwIfAborted()
     cachedModelsPayload = { ok: true, instanceId: registry.instanceId, available: true, defaultSelection, providers }
     cachedModelsAt = Date.now()
-    return sendJson(res, 200, cachedModelsPayload)
-  })
+    return cachedModelsPayload
+  }
   register('session/rename', async (req, res) => {
     if (!allowMethod(req, res, 'POST')) return
-    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const body = await readJsonBody(req, MAX_CONFIG_BYTES)
     const sessionId = safeSessionId(body.sessionId)
     const title = typeof body.title === 'string' ? body.title.trim() : ''
     if (!sessionId || !title || title.length > 200) {
@@ -1429,7 +1588,7 @@ export async function apply(ctx, rawConfig) {
   })
   register('session/fork', async (req, res) => {
     if (!allowMethod(req, res, 'POST')) return
-    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const body = await readJsonBody(req, MAX_CONFIG_BYTES)
     const sessionId = safeSessionId(body.sessionId)
     if (!sessionId) return sendError(res, 400, 'session-required', 'sessionId is required')
     const reqBody = { sessionId }
@@ -1444,7 +1603,7 @@ export async function apply(ctx, rawConfig) {
   })
   register('session/select-model', async (req, res) => {
     if (!allowMethod(req, res, 'POST')) return
-    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const body = await readJsonBody(req, MAX_CONFIG_BYTES)
     const sessionId = safeSessionId(body.sessionId)
     const provider = typeof body.provider === 'string' ? body.provider.trim() : ''
     const model = typeof body.model === 'string' ? body.model.trim() : ''
@@ -1493,7 +1652,16 @@ export async function apply(ctx, rawConfig) {
       if (entry.name === '.git' || entry.name === 'node_modules') return showHidden
       return showHidden || !entry.name.startsWith('.')
     })
-    const entries = await Promise.all(filtered.map(async entry => {
+    filtered.sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name))
+    const offset = Number(url.searchParams.get('offset') ?? 0)
+    const limit = url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : null
+    if (!Number.isSafeInteger(offset) || offset < 0
+      || (limit !== null && (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000))) {
+      return sendError(res, 400, 'bad-page-size', 'offset must be non-negative and limit must be 1-1000')
+    }
+    // Omitted limit preserves the original full-list response for older clients.
+    const page = filtered.slice(offset, limit === null ? undefined : offset + limit)
+    const entries = await mapLimit(page, 12, async entry => {
       const fullPath = join(resolved.target, entry.name)
       const isDir = entry.isDirectory()
       let size = 0
@@ -1507,11 +1675,7 @@ export async function apply(ctx, rawConfig) {
         kind: isDir ? 'dir' : 'file',
         size,
       }
-    }))
-    entries.sort((a, b) => {
-      if (a.kind !== b.kind) return a.kind === 'dir' ? -1 : 1
-      return a.name.localeCompare(b.name)
-    })
+    }, signal)
     const rel = relative(resolved.root, resolved.target)
     return sendJson(res, 200, {
       ok: true,
@@ -1520,6 +1684,8 @@ export async function apply(ctx, rawConfig) {
       currentPath: resolved.target,
       relativePath: rel,
       parentRelativePath: rel ? (dirname(rel) === '.' ? '' : dirname(rel)) : null,
+      total: filtered.length,
+      nextOffset: offset + entries.length < filtered.length ? offset + entries.length : null,
       entries,
     })
   })
@@ -1566,7 +1732,7 @@ export async function apply(ctx, rawConfig) {
     if (!top.ok) {
       return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, isRepo: false })
     }
-    const status = await runGit(cwd, ['status', '--porcelain=v1', '-b'], signal)
+    const status = await runGit(cwd, STATUS_ARGS, signal)
     if (!status.ok) return sendError(res, 500, 'git-error', status.message)
     const parsed = parseGitStatusPorcelain(status.stdout)
     return sendJson(res, 200, {
@@ -1584,10 +1750,10 @@ export async function apply(ctx, rawConfig) {
     const filePath = url.searchParams.get('path') || ''
     const staged = url.searchParams.get('staged') === '1'
     if (!cwd) return sendError(res, 400, 'bad-request', 'an absolute cwd is required')
-    const args = ['diff', ...(staged ? ['--cached'] : []), ...(filePath ? ['--', filePath] : [])]
-    const out = await runGit(cwd, args, signal)
+    const args = ['--literal-pathspecs', 'diff', ...(staged ? ['--cached'] : []), ...(filePath ? ['--', filePath] : [])]
+    const out = await readGitDiff(cwd, args, signal, MAX_GIT_DIFF_CHARS)
     if (!out.ok) return sendError(res, 400, 'git-error', out.message)
-    const truncated = out.stdout.length > MAX_GIT_DIFF_CHARS
+    const truncated = out.truncated
     return sendJson(res, 200, {
       ok: true,
       instanceId: registry.instanceId,
@@ -1616,24 +1782,18 @@ export async function apply(ctx, rawConfig) {
     const url = new URL(req.url || '/', 'http://dsh-native-bridge.invalid')
     const cwd = safeDirPath(url.searchParams.get('cwd') || '')
     if (!cwd) return sendError(res, 400, 'bad-request', 'an absolute cwd is required')
-    const out = await runGit(cwd, ['branch', '--format=%(HEAD)%x1f%(refname:short)%x1f%(upstream:short)'], signal)
+    const out = await runGit(cwd, BRANCH_ARGS, signal)
     if (!out.ok) return sendError(res, 400, 'git-error', out.message)
-    let current = ''
-    const branches = out.stdout.split(/\r?\n/).filter(Boolean).map(line => {
-      const [head, name, upstream] = line.split('\x1f')
-      const isCurrent = head === '*'
-      if (isCurrent) current = name
-      return { name, current: isCurrent, upstream: upstream || undefined }
-    })
+    const { current, branches } = parseBranches(out.stdout)
     return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, current, branches })
   })
   register('git/stage', async (req, res, _device, signal) => {
     if (!allowMethod(req, res, 'POST')) return
-    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const body = await readJsonBody(req, 256 * 1024)
     const cwd = safeDirPath(body.cwd || '')
     if (!cwd) return sendError(res, 400, 'bad-request', 'an absolute cwd is required')
     const paths = Array.isArray(body.paths) ? body.paths.filter(p => typeof p === 'string' && p.length > 0 && !p.includes('\0')) : []
-    const args = body.all === true ? ['add', '-A'] : paths.length > 0 ? ['add', '--', ...paths] : null
+    const args = body.all === true ? ['add', '-A'] : paths.length > 0 ? ['--literal-pathspecs', 'add', '--', ...paths] : null
     if (!args) return sendError(res, 400, 'bad-request', 'paths or all:true is required')
     const out = await runGit(cwd, args, signal)
     if (!out.ok) return sendError(res, 400, 'git-error', out.message)
@@ -1641,11 +1801,11 @@ export async function apply(ctx, rawConfig) {
   })
   register('git/unstage', async (req, res, _device, signal) => {
     if (!allowMethod(req, res, 'POST')) return
-    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const body = await readJsonBody(req, 256 * 1024)
     const cwd = safeDirPath(body.cwd || '')
     if (!cwd) return sendError(res, 400, 'bad-request', 'an absolute cwd is required')
     const paths = Array.isArray(body.paths) ? body.paths.filter(p => typeof p === 'string' && p.length > 0 && !p.includes('\0')) : []
-    const args = body.all === true ? ['reset', 'HEAD'] : paths.length > 0 ? ['reset', 'HEAD', '--', ...paths] : null
+    const args = body.all === true ? ['reset', 'HEAD'] : paths.length > 0 ? ['--literal-pathspecs', 'reset', 'HEAD', '--', ...paths] : null
     if (!args) return sendError(res, 400, 'bad-request', 'paths or all:true is required')
     const out = await runGit(cwd, args, signal)
     if (!out.ok) return sendError(res, 400, 'git-error', out.message)
@@ -1653,7 +1813,7 @@ export async function apply(ctx, rawConfig) {
   })
   register('git/commit', async (req, res, _device, signal) => {
     if (!allowMethod(req, res, 'POST')) return
-    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const body = await readJsonBody(req, 256 * 1024)
     const cwd = safeDirPath(body.cwd || '')
     const message = typeof body.message === 'string' ? body.message.trim() : ''
     if (!cwd || !message || message.length > 4000) {
@@ -1665,20 +1825,39 @@ export async function apply(ctx, rawConfig) {
   })
   register('git/checkout', async (req, res, _device, signal) => {
     if (!allowMethod(req, res, 'POST')) return
-    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const body = await readJsonBody(req, 256 * 1024)
     const cwd = safeDirPath(body.cwd || '')
     const branch = typeof body.branch === 'string' ? body.branch.trim() : ''
     if (!cwd || !branch || branch.startsWith('-') || /[\s\0~^:?*[\]\\]/.test(branch)) {
       return sendError(res, 400, 'bad-request', 'cwd and a valid branch name are required')
     }
-    const args = body.create === true ? ['checkout', '-b', branch] : ['checkout', branch]
+    const valid = await runGit(cwd, ['check-ref-format', '--branch', branch], signal)
+    if (!valid.ok || valid.stdout.trim() !== branch) {
+      return sendError(res, 400, 'bad-branch', 'a literal local branch name is required')
+    }
+    const status = await runGit(cwd, STATUS_ARGS, signal)
+    if (!status.ok) return sendError(res, 400, 'git-error', status.message)
+    const before = parseGitStatusPorcelain(status.stdout)
+    if (before.staged.length || before.unstaged.length || before.untracked.length) {
+      return sendError(res, 409, 'git-working-tree-dirty', '工作区有未提交的更改，请先提交或暂存到 stash，再切换分支。')
+    }
+    const args = body.create === true ? ['switch', '-c', branch] : ['switch', '--no-guess', branch]
     const out = await runGit(cwd, args, signal)
+    if (!out.ok && /not a git command|unknown subcommand|不是一个 git 命令/i.test(out.message)) {
+      return sendError(res, 501, 'git-switch-unavailable', '切换分支需要 Git 2.23 或更高版本。')
+    }
     if (!out.ok) return sendError(res, 400, 'git-error', out.message)
-    return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, branch })
+    const actual = await runGit(cwd, ['symbolic-ref', '--short', 'HEAD'], signal)
+    if (!actual.ok || actual.stdout.trim() !== branch) {
+      return sendError(res, 409, 'git-branch-unconfirmed', '分支操作已执行，但无法确认当前分支，请刷新仓库状态。')
+    }
+    return sendJson(res, 200, {
+      ok: true, instanceId: registry.instanceId, branch: actual.stdout.trim(), previousBranch: before.branch,
+    })
   })
   register('session/new', async (req, res, _device, signal) => {
     if (!allowMethod(req, res, 'POST')) return
-    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const body = await readJsonBody(req, MAX_CONFIG_BYTES)
     if (Object.keys(body).some(key => !['sessionId', 'cwd', 'agentPreset', 'workspaceId'].includes(key))) {
       return sendError(res, 400, 'bad-request', 'only sessionId, cwd, workspaceId and agentPreset are accepted')
     }
@@ -1735,7 +1914,7 @@ export async function apply(ctx, rawConfig) {
     }
     return sendJson(res, 201, { ok: true, instanceId: registry.instanceId, ...created })
   })
-  let lastKnownCommands = []
+  const commandCatalogCache = new Map()
   async function activateSessionForCatalog(sessionId) {
     if (typeof ctx.sessionController?.follow !== 'function') return false
     const ctrl = new AbortController()
@@ -1767,6 +1946,7 @@ export async function apply(ctx, rawConfig) {
         if (Array.isArray(res?.skills)) return res.skills
       }
     } catch {
+      signal?.throwIfAborted()
       // Fall through to gateway.
     }
     try {
@@ -1786,6 +1966,7 @@ export async function apply(ctx, rawConfig) {
         if (Array.isArray(res?.skills)) return res.skills
       }
     } catch {
+      signal?.throwIfAborted()
       // Ignore if skill catalog is not mounted.
     }
     return []
@@ -1813,10 +1994,16 @@ export async function apply(ctx, rawConfig) {
       description: command.description,
       ...(command.input ? { input: command.input } : {}),
     }))
-    if (mapped.length > 0) {
-      lastKnownCommands = mapped
+    const cacheKey = JSON.stringify([sessionId, agent?.presetId ?? null, agent?.catalogRevision ?? null])
+    const now = Date.now()
+    for (const [key, entry] of commandCatalogCache) {
+      if (entry.until <= now) commandCatalogCache.delete(key)
     }
-    const items = mapped.length > 0 ? mapped : lastKnownCommands
+    if (mapped.length > 0) {
+      if (commandCatalogCache.size >= 128) commandCatalogCache.delete(commandCatalogCache.keys().next().value)
+      commandCatalogCache.set(cacheKey, { items: mapped, until: now + 20_000 })
+    }
+    const items = mapped.length > 0 ? mapped : commandCatalogCache.get(cacheKey)?.items ?? []
     const rawSkills = await listSessionSkills(sessionId, signal)
     const skills = (Array.isArray(rawSkills) ? rawSkills : [])
       .filter(s => s && typeof s.name === 'string' && s.name)
@@ -1827,7 +2014,7 @@ export async function apply(ctx, rawConfig) {
         ...(typeof s.path === 'string' ? { path: s.path } : {}),
         ...(typeof s.modelInvocable === 'boolean' ? { modelInvocable: s.modelInvocable } : {}),
       }))
-    return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, sessionId, items, skills })
+    return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, sessionId, items, skills, loading: mapped.length === 0 })
   })
   register('files/upload', async (req, res, _device, signal) => {
     if (!allowMethod(req, res, 'POST')) return
@@ -1849,8 +2036,11 @@ export async function apply(ctx, rawConfig) {
     const uploadDir = resolveInsideRoot(cwd, '.dsh-uploads')
     if (!uploadDir) return sendError(res, 403, 'path-outside-root', 'upload path escapes workspace root')
     await mkdir(uploadDir.target, { recursive: true })
-    const targetFile = join(uploadDir.target, `${Date.now()}-${safeName}`)
-    await writeFile(targetFile, buf)
+    if (!(await verifyRealPathInsideRoot(uploadDir.root, uploadDir.target))) {
+      return sendError(res, 403, 'path-outside-root', 'upload directory escapes workspace root')
+    }
+    const targetFile = join(uploadDir.target, `${randomUUID()}-${safeName}`)
+    await writeFile(targetFile, buf, { flag: 'wx', mode: 0o600, signal })
     return sendJson(res, 201, {
       ok: true,
       instanceId: registry.instanceId,
@@ -1860,19 +2050,7 @@ export async function apply(ctx, rawConfig) {
     })
   })
   const ALLOWED_IMAGE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
-  const commandIdempotencyCache = new Map()
-  const COMMAND_IDEMPOTENCY_TTL_MS = 10 * 60_000
-  const COMMAND_IDEMPOTENCY_MAX = 256
-  function pruneCommandCache(now = Date.now()) {
-    for (const [k, entry] of commandIdempotencyCache) {
-      if (now - entry.createdAt > COMMAND_IDEMPOTENCY_TTL_MS) commandIdempotencyCache.delete(k)
-    }
-    while (commandIdempotencyCache.size >= COMMAND_IDEMPOTENCY_MAX) {
-      const oldest = commandIdempotencyCache.keys().next().value
-      if (oldest === undefined) break
-      commandIdempotencyCache.delete(oldest)
-    }
-  }
+  const runSendOnce = createRequestCache()
   register('session/send', async (req, res, device, signal) => {
     if (!allowMethod(req, res, 'POST')) return
     const body = await readJsonBody(req, MAX_BODY_BYTES)
@@ -1909,76 +2087,64 @@ export async function apply(ctx, rawConfig) {
     if (text === null && content[0]?.type === 'text' && isSlashCommand(content[0].text)) {
       return sendError(res, 400, 'bad-request', 'slash commands must be sent as a single text block')
     }
-    if (text !== null && isSlashCommand(text)) {
-      const cmdCacheKey = body.requestId ? `${device.deviceId}:${sessionId}:${body.requestId}` : ''
-      if (cmdCacheKey) {
-        pruneCommandCache()
-        const cached = commandIdempotencyCache.get(cmdCacheKey)
-        if (cached) {
-          const payload = await cached.promise
-          return sendJson(res, 200, { ...payload, deduplicated: true })
-        }
-      }
-      const runCommand = async () => {
-        const execution = await ctx.commands.execute(await agentFor(ctx.sessionController, sessionId), text, [], signal)
-        if (!execution) return null
-        return {
-          ok: true,
-          instanceId: registry.instanceId,
-          kind: 'command',
-          commandId: execution.commandId,
-          result: execution.result,
-        }
-      }
-      const pendingPromise = runCommand()
-      if (cmdCacheKey) {
-        commandIdempotencyCache.set(cmdCacheKey, { createdAt: Date.now(), promise: pendingPromise })
-      }
-      let payload
-      try {
-        payload = await pendingPromise
-      } catch (error) {
-        if (cmdCacheKey) commandIdempotencyCache.delete(cmdCacheKey)
-        throw error
-      }
-      if (payload) {
-        return sendJson(res, 200, payload)
-      }
-      if (cmdCacheKey) commandIdempotencyCache.delete(cmdCacheKey)
-      // If not a registered slash command, check if it matches a user-invocable skill and forward as prompt.
-      const cmdToken = text.trim().slice(1).split(/\s+/)[0].toLowerCase()
-      const skills = await listSessionSkills(sessionId, signal)
-      const isSkill = skills.some(s => typeof s?.name === 'string' && s.name.toLowerCase() === cmdToken)
-      if (!isSkill) {
-        return sendError(res, 404, 'command-not-found', 'unknown slash command')
-      }
+    const sel = body.modelSelection
+    if (sel != null && (typeof sel.provider !== 'string' || !sel.provider.trim()
+      || typeof sel.model !== 'string' || !sel.model.trim())) {
+      return sendError(res, 400, 'bad-model-selection', 'modelSelection requires provider and model')
     }
-    if (body.modelSelection && typeof body.modelSelection === 'object') {
-      const sel = body.modelSelection
-      if (typeof sel.provider === 'string' && sel.provider.trim() && typeof sel.model === 'string' && sel.model.trim()) {
-        try {
-          await ctx.sessionController.selectModel({
-            sessionId,
-            provider: sel.provider.trim(),
-            model: sel.model.trim(),
-            ...(typeof sel.reasoningEffort === 'string' && sel.reasoningEffort.trim()
-              ? { reasoningEffort: sel.reasoningEffort.trim() }
-              : {}),
+    const requestedModel = sel == null ? null : {
+      provider: sel.provider.trim(), model: sel.model.trim(),
+      ...(typeof sel.reasoningEffort === 'string' && sel.reasoningEffort.trim()
+        ? { reasoningEffort: sel.reasoningEffort.trim() } : {}),
+    }
+    const mode = body.mode === 'steer' ? 'steer' : 'queue'
+    const key = body.requestId ? `${device.deviceId}:${sessionId}:${body.requestId}` : ''
+    const input = [content, requestedModel, mode, body.clientTimeZone ?? null]
+    const response = await runSendOnce(key, input, async () => {
+      signal.throwIfAborted()
+      if (text !== null && isSlashCommand(text)) {
+        const agent = await agentFor(ctx.sessionController, sessionId)
+        signal.throwIfAborted()
+        const execution = await ctx.commands.execute(agent, text, [], signal)
+        if (execution) {
+          return { status: 200, body: {
+            ok: true, instanceId: registry.instanceId, kind: 'command',
+            commandId: execution.commandId, result: execution.result,
+          } }
+        }
+        const token = text.trim().slice(1).split(/\s+/)[0].toLowerCase()
+        const skills = await listSessionSkills(sessionId, signal)
+        if (!skills.some(s => typeof s?.name === 'string' && s.name.toLowerCase() === token)) {
+          throw Object.assign(new Error('unknown slash command'), { statusCode: 404, code: 'command-not-found' })
+        }
+      }
+      if (requestedModel) {
+        if (typeof ctx.sessionController.selectModel !== 'function') {
+          throw Object.assign(new Error('当前 DSH 版本不支持切换模型'), {
+            statusCode: 409, code: 'model-selection-unsupported',
           })
-        } catch {
-          // Proceed with existing session model if selectModel is unsupported.
+        }
+        signal.throwIfAborted()
+        const selection = await ctx.sessionController.selectModel({ sessionId, ...requestedModel })
+        if (selection?.error || selection?.ok === false) {
+          throw Object.assign(new Error('模型切换失败，消息未发送'), {
+            statusCode: 409, code: 'model-selection-failed',
+          })
         }
       }
-    }
-    const requestId = nativeRequestId(device.deviceId, body.requestId)
-    const result = await ctx.sessionController.prompt({
-      requestId,
-      sessionId,
-      mode: body.mode === 'steer' ? 'steer' : 'queue',
-      content,
-      ...(typeof body.clientTimeZone === 'string' ? { clientTimeZone: body.clientTimeZone } : {}),
-    }, signal)
-    return sendJson(res, 202, { ok: true, instanceId: registry.instanceId, kind: 'prompt', ...result, requestId })
+      signal.throwIfAborted()
+      const requestId = nativeRequestId(device.deviceId, body.requestId)
+      const result = await ctx.sessionController.prompt({
+        requestId, sessionId, mode, content,
+        ...(typeof body.clientTimeZone === 'string' ? { clientTimeZone: body.clientTimeZone } : {}),
+      }, signal)
+      return { status: 202, body: {
+        ok: true, instanceId: registry.instanceId, kind: 'prompt', ...result, requestId,
+        requestedModel, effectiveModel: result?.effectiveModel ?? null, fallbackUsed: result?.fallbackUsed ?? null,
+      } }
+    })
+    signal.throwIfAborted()
+    return sendJson(res, response.status, response.body)
   })
   register('session/follow', async (req, res, _device, signal) => {
     if (!allowMethod(req, res, 'GET')) return
@@ -2005,19 +2171,11 @@ export async function apply(ctx, rawConfig) {
       })
       res.flushHeaders?.()
       // Send an immediate frame so HTTP/2 proxies (Cloudflare/Nginx) and Android OkHttp flush the stream right away.
-      res.write(': connected\n\n')
-      res.write(`event: session/heartbeat\ndata: ${JSON.stringify({ type: 'session/heartbeat', sessionId, at: Date.now() })}\n\n`)
-      keepaliveTimer = setInterval(() => {
-        if (res.destroyed || res.writableEnded) return
-        try {
-          res.write(': keepalive\n\n')
-          res.write(`event: session/heartbeat\ndata: ${JSON.stringify({ type: 'session/heartbeat', sessionId, at: Date.now() })}\n\n`)
-        } catch {
-          clearInterval(keepaliveTimer)
-          if (!res.destroyed) res.destroy()
-        }
-      }, HEARTBEAT_MS)
-      keepaliveTimer.unref?.()
+      const heartbeat = () => ({
+        event: 'session/heartbeat', data: { type: 'session/heartbeat', sessionId, at: Date.now() }, signal,
+      })
+      await writeSseEvent(res, heartbeat())
+      keepaliveTimer = startSseHeartbeat(res, heartbeat, HEARTBEAT_MS)
       const stream = ctx.sessionController.follow({
         address: sessionAddress(sessionId),
         maxMessages: Math.min(200, requestedMax),
@@ -2069,29 +2227,73 @@ export async function apply(ctx, rawConfig) {
   })
   register('session/stop', async (req, res) => {
     if (!allowMethod(req, res, 'POST')) return
-    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const body = await readJsonBody(req, MAX_CONFIG_BYTES)
     const sessionId = safeSessionId(body.sessionId)
     if (!sessionId) return sendError(res, 400, 'session-required', 'sessionId is required')
     return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, ...ctx.sessionController.cancel({ sessionId }) })
   })
-  register('interactions', async (req, res) => {
+  register('interactions', async (req, res, _device, signal) => {
     if (!allowMethod(req, res, 'GET')) return
     const url = new URL(req.url || '/', 'http://dsh-native-bridge.invalid')
     const sessionId = safeSessionId(url.searchParams.get('sessionId'))
     if (!sessionId) return sendError(res, 400, 'session-required', 'sessionId is required')
     const items = [...pendingInteractions.values()].map(item => item.value).filter(item => item.sessionId === sessionId)
+    const seenCallIds = new Set(items.map(item => item.callId).filter(Boolean))
+    if (typeof ctx.sessionController?.state === 'function') {
+      try {
+        const state = await ctx.sessionController.state({ sessionId }, signal)
+        const activeQuestions = state?.projections?.values?.userQuestions?.active
+        if (Array.isArray(activeQuestions)) {
+          for (const entry of activeQuestions) {
+            const callId = safeCallId(entry?.callId)
+            if (!callId || seenCallIds.has(callId)) continue
+            const questions = Array.isArray(entry?.questions) ? entry.questions.map(publicQuestion).filter(q => q.id && q.question) : []
+            if (questions.length === 0) continue
+            seenCallIds.add(callId)
+            items.push({
+              interactionId: `q:${callId}`,
+              kind: 'question',
+              sessionId,
+              callId,
+              createdAt: Date.now(),
+              questions,
+            })
+          }
+        }
+      } catch {
+        // Best-effort projection lookup; keep in-memory pendingInteractions.
+      }
+    }
     return sendJson(res, 200, { ok: true, instanceId: registry.instanceId, sessionId, items })
   })
   register('interactions/respond', async (req, res, _device, signal) => {
     if (!allowMethod(req, res, 'POST')) return
-    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const body = await readJsonBody(req, 256 * 1024)
     const sessionId = safeSessionId(body.sessionId)
     if (typeof body.interactionId !== 'string' || !sessionId
       || Object.keys(body).some(key => !['interactionId', 'sessionId', 'outcome', 'answer'].includes(key))) {
       return sendError(res, 400, 'bad-request', 'interactionId, sessionId and a valid outcome or answer are required')
     }
     const pending = pendingInteractions.get(body.interactionId)
-    if (!pending) return sendError(res, 409, 'interaction-expired', 'interaction is no longer pending')
+    if (!pending) {
+      if (body.interactionId.startsWith('q:')) {
+        const callId = safeCallId(body.interactionId.slice(2))
+        if (!callId || !validAnswerShape(body.answer)) {
+          return sendError(res, 400, 'bad-answer', 'answer must contain valid structured question responses')
+        }
+        signal.throwIfAborted()
+        const accepted = ctx.userQuestions.answer(await agentFor(ctx.sessionController, sessionId), callId, body.answer)
+        if (!accepted) return sendError(res, 409, 'interaction-expired', 'question is no longer pending')
+        return sendJson(res, 200, {
+          ok: true,
+          instanceId: registry.instanceId,
+          sessionId,
+          interactionId: body.interactionId,
+          accepted: true,
+        })
+      }
+      return sendError(res, 409, 'interaction-expired', 'interaction is no longer pending')
+    }
     if (pending.value.sessionId !== sessionId) return sendError(res, 403, 'interaction-session-mismatch', 'interaction belongs to another Session')
     signal.throwIfAborted()
     if (pending.value.kind === 'approval') {
@@ -2117,7 +2319,7 @@ export async function apply(ctx, rawConfig) {
   })
   register('question/answer', async (req, res, _device, signal) => {
     if (!allowMethod(req, res, 'POST')) return
-    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const body = await readJsonBody(req, 256 * 1024)
     const sessionId = safeSessionId(body.sessionId)
     const callId = safeCallId(body.callId)
     if (!sessionId || !callId || !validAnswerShape(body.answer)
@@ -2153,7 +2355,7 @@ export async function apply(ctx, rawConfig) {
   })
   register('terminal/new', async (req, res, _device, signal) => {
     if (!allowMethod(req, res, 'POST')) return
-    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const body = await readJsonBody(req, MAX_CONFIG_BYTES)
     if (Object.keys(body).some(key => !['sessionId', 'terminalId', 'cols', 'rows', 'shellPath'].includes(key))) {
       return sendError(res, 400, 'bad-request', 'only sessionId, terminalId, cols, rows and shellPath are accepted')
     }
@@ -2182,7 +2384,7 @@ export async function apply(ctx, rawConfig) {
   })
   register('terminal/rename', async (req, res) => {
     if (!allowMethod(req, res, 'POST')) return
-    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const body = await readJsonBody(req, MAX_CONFIG_BYTES)
     const sessionId = safeSessionId(body.sessionId)
     const terminalId = safeTerminalId(body.terminalId)
     const title = typeof body.title === 'string' ? body.title.trim() : ''
@@ -2198,7 +2400,7 @@ export async function apply(ctx, rawConfig) {
   })
   register('terminal/close', async (req, res) => {
     if (!allowMethod(req, res, 'POST')) return
-    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const body = await readJsonBody(req, MAX_CONFIG_BYTES)
     const sessionId = safeSessionId(body.sessionId)
     const terminalId = safeTerminalId(body.terminalId)
     if (!sessionId || !terminalId || Object.keys(body).some(key => !['sessionId', 'terminalId'].includes(key))) {
@@ -2244,17 +2446,7 @@ export async function apply(ctx, rawConfig) {
         'x-dsh-heartbeat-ms': String(HEARTBEAT_MS),
       })
       res.flushHeaders?.()
-      res.write(': connected\n\n')
-      keepaliveTimer = setInterval(() => {
-        if (res.destroyed || res.writableEnded) return
-        try {
-          res.write(': keepalive\n\n')
-        } catch {
-          clearInterval(keepaliveTimer)
-          if (!res.destroyed) res.destroy()
-        }
-      }, HEARTBEAT_MS)
-      keepaliveTimer.unref?.()
+      keepaliveTimer = startSseHeartbeat(res, () => ({ comment: 'keepalive', signal }), HEARTBEAT_MS)
       await writeSseEvent(res, {
         event: 'attached',
         data: { attachmentId, sessionId, terminalId },
@@ -2283,7 +2475,7 @@ export async function apply(ctx, rawConfig) {
   })
   register('terminal/input', async (req, res, device) => {
     if (!allowMethod(req, res, 'POST')) return
-    const body = await readJsonBody(req, MAX_BODY_BYTES)
+    const body = await readJsonBody(req, 6 * MAX_TERMINAL_INPUT_BYTES + MAX_CONFIG_BYTES)
     const sessionId = safeSessionId(body.sessionId)
     const terminalId = safeTerminalId(body.terminalId)
     const attachmentId = typeof body.attachmentId === 'string' ? body.attachmentId : ''
@@ -2416,12 +2608,16 @@ export async function apply(ctx, rawConfig) {
   const cleanup = async () => {
     if (cleaned) return
     cleaned = true
+    catalogController.abort()
+    commandCatalogCache.clear()
+    qrCache = null
     disposeEventListeners()
     for (const pending of pendingInteractions.values()) pending.finish(delegate)
     pendingInteractions.clear()
     mobileSessions.clear()
     for (const attachment of terminalAttachments.values()) attachment.queue.close()
     terminalAttachments.clear()
+    phoneMcp.close()
     disposeRoutes()
     for (const controller of activeRequests.keys()) controller.abort()
     const closing = closeServer()
@@ -2473,6 +2669,12 @@ export async function apply(ctx, rawConfig) {
       path: route('web/config'),
       auth: 'anonymous',
       handler: webConfigHandler,
+    }))
+    routeDisposers.push(webServer.register({
+      kind: 'exact',
+      path: '/tether/mcp',
+      auth: 'anonymous',
+      handler: (req, res) => phoneMcp.handleMcpRequest(req, res),
     }))
     await new Promise((resolve, reject) => {
       const onError = error => { listener.off('listening', onListening); reject(error) }

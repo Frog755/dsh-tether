@@ -1,5 +1,4 @@
 import { createHash, createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto'
-import { once } from 'node:events'
 import { isIP } from 'node:net'
 
 export const PROTOCOL_VERSION = '0.1'
@@ -142,7 +141,9 @@ export function safeTerminalId(value) {
 }
 
 export function createInputQueue({ maxItems = 64, maxBytes = 256 * 1024 } = {}) {
-  const items = []
+  const items = new Array(maxItems)
+  let head = 0
+  let count = 0
   let queuedBytes = 0
   let closed = false
   let waiter = null
@@ -156,7 +157,8 @@ export function createInputQueue({ maxItems = 64, maxBytes = 256 * 1024 } = {}) 
   const close = () => {
     if (closed) return
     closed = true
-    items.length = 0
+    items.fill(undefined)
+    count = 0
     queuedBytes = 0
     wake()
   }
@@ -164,10 +166,11 @@ export function createInputQueue({ maxItems = 64, maxBytes = 256 * 1024 } = {}) 
   const push = item => {
     if (closed) throw Object.assign(new Error('terminal attachment is closed'), { statusCode: 409, code: 'terminal-detached' })
     const bytes = Buffer.byteLength(JSON.stringify(item), 'utf8')
-    if (items.length >= maxItems || queuedBytes + bytes > maxBytes) {
+    if (count >= maxItems || queuedBytes + bytes > maxBytes) {
       throw Object.assign(new Error('terminal input buffer is full'), { statusCode: 429, code: 'terminal-input-full' })
     }
-    items.push({ item, bytes })
+    items[(head + count) % maxItems] = { item, bytes }
+    count++
     queuedBytes += bytes
     wake()
   }
@@ -179,11 +182,14 @@ export function createInputQueue({ maxItems = 64, maxBytes = 256 * 1024 } = {}) 
     [Symbol.asyncIterator]() {
       return {
         async next() {
-          while (!closed && items.length === 0) {
+          while (!closed && count === 0) {
             await new Promise(resolve => { waiter = resolve })
           }
-          if (items.length === 0) return { value: undefined, done: true }
-          const next = items.shift()
+          if (count === 0) return { value: undefined, done: true }
+          const next = items[head]
+          items[head] = undefined
+          head = (head + 1) % maxItems
+          count--
           queuedBytes -= next.bytes
           return { value: next.item, done: false }
         },
@@ -196,22 +202,70 @@ export function createInputQueue({ maxItems = 64, maxBytes = 256 * 1024 } = {}) 
   }
 }
 
-export async function writeSseEvent(res, { id, event, data, signal, maxBytes = 2 * 1024 * 1024, drainTimeoutMs = 5000 }) {
+const sseWriters = new WeakMap()
+
+function waitForDrain(res, signal, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      clearTimeout(timer)
+      res.off('drain', onDrain)
+      res.off('close', onClose)
+      res.off('error', onError)
+      signal?.removeEventListener('abort', onAbort)
+    }
+    const onDrain = () => { cleanup(); resolve() }
+    const onError = error => { cleanup(); reject(error) }
+    const onClose = () => onError(new Error('SSE connection closed'))
+    const onAbort = () => onError(signal.reason || new Error('SSE write aborted'))
+    const timer = setTimeout(() => onError(Object.assign(new Error('SSE drain timed out'), { name: 'TimeoutError' })), timeoutMs)
+    res.once('drain', onDrain)
+    res.once('close', onClose)
+    res.once('error', onError)
+    signal?.addEventListener('abort', onAbort, { once: true })
+    if (signal?.aborted) onAbort()
+    else if (res.destroyed || res.writableEnded) onClose()
+  })
+}
+
+async function writeFrame(res, { id, event, data, comment, signal, maxBytes = 2 * 1024 * 1024, drainTimeoutMs = 5000 }) {
   signal?.throwIfAborted()
-  const payload = `${id === undefined ? '' : `id: ${id}\n`}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
+  if (res.destroyed || res.writableEnded) throw new Error('SSE connection closed')
+  const payload = comment !== undefined
+    ? `: ${comment}\n\n`
+    : `${id === undefined ? '' : `id: ${id}\n`}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
   if (Buffer.byteLength(payload) > maxBytes) {
-    res.destroy()
     throw Object.assign(new Error('SSE frame exceeds the bridge limit'), { statusCode: 413 })
   }
-  if (!res.write(payload)) {
-    const drainSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(drainTimeoutMs)]) : AbortSignal.timeout(drainTimeoutMs)
-    try {
-      await once(res, 'drain', { signal: drainSignal })
-    } catch (error) {
-      if (!signal?.aborted) res.destroy()
-      throw error
-    }
+  if (!res.write(payload)) await waitForDrain(res, signal, drainTimeoutMs)
+}
+
+export function writeSseEvent(res, frame) {
+  const previous = sseWriters.get(res)
+  const task = previous
+    ? previous.then(() => writeFrame(res, frame))
+    : writeFrame(res, frame)
+  sseWriters.set(res, task)
+  const release = () => {
+    if (sseWriters.get(res) === task) sseWriters.delete(res)
   }
+  void task.then(release, () => {
+    release()
+    if (!res.destroyed) res.destroy()
+  })
+  return task
+}
+
+export function startSseHeartbeat(res, makeFrame, intervalMs = 15_000) {
+  const timer = setInterval(() => {
+    if (res.destroyed || res.writableEnded) {
+      clearInterval(timer)
+      return
+    }
+    if (sseWriters.has(res)) return
+    void writeSseEvent(res, makeFrame()).catch(() => clearInterval(timer))
+  }, intervalMs)
+  timer.unref?.()
+  return timer
 }
 
 export function routeFor(prefix, suffix = '') {
@@ -369,7 +423,7 @@ export class PairingRegistry {
   }
 }
 
-export async function readJsonBody(req, maxBytes = 1024 * 1024) {
+export async function readJsonValue(req, maxBytes = 1024 * 1024) {
   const chunks = []
   let size = 0
   for await (const chunk of req) {
@@ -380,12 +434,18 @@ export async function readJsonBody(req, maxBytes = 1024 * 1024) {
   }
   if (size === 0) return {}
   try {
-    const value = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('JSON body must be an object')
-    return value
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'))
   } catch (error) {
     throw Object.assign(new Error('invalid JSON body', { cause: error }), { statusCode: 400 })
   }
+}
+
+export async function readJsonBody(req, maxBytes = 1024 * 1024) {
+  const value = await readJsonValue(req, maxBytes)
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw Object.assign(new Error('JSON body must be an object'), { statusCode: 400 })
+  }
+  return value
 }
 
 export function sendJson(res, status, body) {
