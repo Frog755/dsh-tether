@@ -1,3 +1,7 @@
+export function drawerEdgeWidth(screenWidth: number) {
+  return Math.min(144, Math.round(screenWidth / 3));
+}
+
 // Apply the same travel threshold in either direction, even on slow drags.
 export function drawerTarget(start: number, progress: number, velocityX: number): 0 | 1 {
   'worklet';

@@ -39,7 +39,8 @@ import { ChatActivityRow, ChatSkeleton } from '../components/ChatActivityRow.tsx
 import { CommandPanel } from '../components/CommandPanel.tsx';
 import { ContextLimitSheet } from '../components/ContextLimitSheet.tsx';
 import { latestSequence, newTurns, readingOffset } from '../core/chatPresentation.ts';
-import { drawerTarget } from '../features/chat/drawerGesture.ts';
+import { DrawerPanContext } from '../features/chat/DrawerPanContext.ts';
+import { drawerEdgeWidth, drawerTarget } from '../features/chat/drawerGesture.ts';
 import { getDrawerWidth, DrawerModal, type DrawerCacheData } from '../components/DrawerModal.tsx';
 import { DshIcon } from '../components/DshIcon.tsx';
 import { MessageRow } from '../components/MessageRow.tsx';
@@ -90,8 +91,6 @@ import type {
 import { useOverlayController, type OverlayKind } from '../hooks/useOverlayController.ts';
 import type { ThemeToggleOrigin } from '../services/themeTransition.ts';
 import type { AppTheme } from '../theme.ts';
-
-const DRAWER_EDGE_ACTIVATION_WIDTH = Platform.OS === 'android' ? 64 : 32;
 
 interface Props {
   onArchive: ArchiveAction;
@@ -246,6 +245,7 @@ export function ChatScreen({
   const gestureActiveSV = useSharedValue(0);
   const { width, height } = useWindowDimensions();
   const drawerWidth = getDrawerWidth(width);
+  const activationWidth = Platform.OS === 'android' ? drawerEdgeWidth(width) : 32;
   const drawerGestureTokenSV = useSharedValue(0);
   const hostDragActiveSV = useSharedValue(0);
   const contentOpacity = useSharedValue(1);
@@ -393,7 +393,7 @@ export function ChatScreen({
       Gesture.Pan()
         .enabled(!sessionMenuOpen && !overlay.isBlockingOverlayOpen)
         .maxPointers(1)
-        .hitSlop(showDrawer ? 0 : { left: 0, width: DRAWER_EDGE_ACTIVATION_WIDTH })
+        .hitSlop(showDrawer ? 0 : { left: 0, width: activationWidth })
         .activeOffsetX(showDrawer ? -10 : 10)
         .failOffsetY([-12, 12])
         .onStart(() => {
@@ -470,6 +470,7 @@ export function ChatScreen({
       overlay.isBlockingOverlayOpen,
       sessionMenuOpen,
       showDrawer,
+      activationWidth,
       drawerWidth,
       startProgressSV,
     ],
@@ -1523,46 +1524,48 @@ export function ChatScreen({
               </Animated.ScrollView>
             ) : (
               <Animated.View style={[styles.container, contentFadeStyle]}>
-                <FlatList
-                  ref={listRef}
-                  inverted
-                  data={reversedMessages}
-                  keyExtractor={keyExtractor}
-                  renderItem={renderMessageItem}
-                  contentContainerStyle={styles.listContent}
-                  initialNumToRender={8}
-                  maxToRenderPerBatch={5}
-                  windowSize={5}
-                  updateCellsBatchingPeriod={24}
-                  removeClippedSubviews={false}
-                  overScrollMode="never"
-                  maintainVisibleContentPosition={{
-                    minIndexForVisible: 0,
-                  }}
-                  onContentSizeChange={() => {
-                    if (isSearchActive || touchingList.current || Date.now() < jumpUntil.current) return;
-                    if (isNearBottomRef.current && preferences.followReplies) scrollToBottomCoalesced(false);
-                  }}
-                  onLayout={e => adjustReadingPosition(e.nativeEvent.layout.height)}
-                  onScrollBeginDrag={beginReading}
-                  onScrollEndDrag={e => {
-                    handleListScroll(e);
-                    touchingList.current = false;
-                  }}
-                  onMomentumScrollBegin={() => { momentum.current = true; }}
-                  onMomentumScrollEnd={e => {
-                    momentum.current = false;
-                    jumpUntil.current = 0;
-                    handleListScroll(e);
-                  }}
-                  onScroll={handleListScroll}
-                  onScrollToIndexFailed={() => {}}
-                  scrollEventThrottle={16}
-                  keyboardDismissMode="on-drag"
-                  keyboardShouldPersistTaps="handled"
-                  ListHeaderComponent={listHeaderElement}
-                  ListFooterComponent={listFooterElement}
-                />
+                <DrawerPanContext.Provider value={drawerPan}>
+                  <FlatList
+                    ref={listRef}
+                    inverted
+                    data={reversedMessages}
+                    keyExtractor={keyExtractor}
+                    renderItem={renderMessageItem}
+                    contentContainerStyle={styles.listContent}
+                    initialNumToRender={8}
+                    maxToRenderPerBatch={5}
+                    windowSize={5}
+                    updateCellsBatchingPeriod={24}
+                    removeClippedSubviews={false}
+                    overScrollMode="never"
+                    maintainVisibleContentPosition={{
+                      minIndexForVisible: 0,
+                    }}
+                    onContentSizeChange={() => {
+                      if (isSearchActive || touchingList.current || Date.now() < jumpUntil.current) return;
+                      if (isNearBottomRef.current && preferences.followReplies) scrollToBottomCoalesced(false);
+                    }}
+                    onLayout={e => adjustReadingPosition(e.nativeEvent.layout.height)}
+                    onScrollBeginDrag={beginReading}
+                    onScrollEndDrag={e => {
+                      handleListScroll(e);
+                      touchingList.current = false;
+                    }}
+                    onMomentumScrollBegin={() => { momentum.current = true; }}
+                    onMomentumScrollEnd={e => {
+                      momentum.current = false;
+                      jumpUntil.current = 0;
+                      handleListScroll(e);
+                    }}
+                    onScroll={handleListScroll}
+                    onScrollToIndexFailed={() => {}}
+                    scrollEventThrottle={16}
+                    keyboardDismissMode="on-drag"
+                    keyboardShouldPersistTaps="handled"
+                    ListHeaderComponent={listHeaderElement}
+                    ListFooterComponent={listFooterElement}
+                  />
+                </DrawerPanContext.Provider>
                 {!isSearchActive && (showScrollBottom || (readThrough != null && (isGenerating || unseen > 0))) ? (
                   <Pressable
                     accessibilityRole="button"

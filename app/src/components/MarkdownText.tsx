@@ -5,10 +5,12 @@ import {
   ScrollView,
   StyleSheet,
   Text,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { WebView } from 'react-native-webview';
 import * as Clipboard from 'expo-clipboard';
+import { ChatTable } from './ChatTable.tsx';
 import type { AppTheme } from '../theme.ts';
 import {
   parseMarkdownBlocksIncremental,
@@ -27,6 +29,7 @@ interface Props {
   textColor?: string;
   fontSize?: number;
   streaming?: boolean;
+  onLongPress?: () => void;
 }
 
 const DSH_UI_LANGS = new Set(['dsh-ui', 'ui', 'widget']);
@@ -212,7 +215,7 @@ const CodeBlock = React.memo(function CodeBlock({
           </View>
         </RichContentBoundary>
       ) : (
-        <ScrollView horizontal nestedScrollEnabled showsHorizontalScrollIndicator={false}>
+        <ScrollView horizontal nestedScrollEnabled showsHorizontalScrollIndicator>
           <Text selectable={Platform.OS !== 'android'} style={[styles.codeBody, { color: theme.text }]}>
             {content}
           </Text>
@@ -229,6 +232,7 @@ const MarkdownBlockView = React.memo(function MarkdownBlockView({
   color,
   fontSize,
   lineHeight,
+  proseWidth,
 }: {
   block: MarkdownBlock;
   index: number;
@@ -236,6 +240,7 @@ const MarkdownBlockView = React.memo(function MarkdownBlockView({
   color: string;
   fontSize: number;
   lineHeight: number;
+  proseWidth: number;
 }) {
   if (block.type === 'code') {
     return <CodeBlock lang={block.lang} content={block.content} closed={block.closed} theme={theme} />;
@@ -244,19 +249,20 @@ const MarkdownBlockView = React.memo(function MarkdownBlockView({
     return <View style={[styles.hr, { backgroundColor: theme.border }]} />;
   }
   if (block.type === 'heading') {
-    const scale = block.level === 1 ? 1.28 : block.level === 2 ? 1.16 : block.level === 3 ? 1.08 : 1.0;
+    const scale = block.level === 1 ? 1.32 : block.level === 2 ? 1.2 : block.level === 3 ? 1.1 : 1.0;
     const hSize = Math.round(fontSize * scale);
     return (
       <Text
         accessibilityRole="header"
+        textBreakStrategy="balanced"
         selectable={Platform.OS !== 'android'}
         style={{
           color,
+          maxWidth: proseWidth,
           fontSize: hSize,
           fontWeight: '700',
           lineHeight: Math.round(hSize * 1.38),
-          marginTop: index === 0 ? 0 : 10,
-          marginBottom: 4,
+          marginTop: index === 0 ? 0 : Math.round(fontSize * 0.85),
         }}
       >
         {renderInlineMarkdownNodes(block.content, theme, color, hSize, `h-${index}`)}
@@ -266,7 +272,7 @@ const MarkdownBlockView = React.memo(function MarkdownBlockView({
   if (block.type === 'quote') {
     return (
       <View
-        style={[styles.quote, { borderLeftColor: theme.accent, backgroundColor: theme.accentSoft }]}
+        style={[styles.quote, { maxWidth: proseWidth, borderLeftColor: theme.accent, backgroundColor: theme.surface }]}
       >
         <Text selectable={Platform.OS !== 'android'} style={{ color: theme.textSecondary, fontSize, lineHeight }}>
           {renderInlineMarkdownNodes(block.content, theme, theme.textSecondary, fontSize, `q-${index}`)}
@@ -276,10 +282,11 @@ const MarkdownBlockView = React.memo(function MarkdownBlockView({
   }
   if (block.type === 'list') {
     return (
-      <View style={styles.list}>
+      <View style={[styles.list, { maxWidth: proseWidth }]}>
         {block.items.map((item, itemIdx) => (
           <View key={itemIdx} style={styles.listItem}>
-            <Text style={{ color: theme.accent, fontSize, lineHeight, width: 22 }}>
+            <Text style={{ color: theme.accent, fontSize, lineHeight, minWidth: 20,
+              paddingRight: 8, fontVariant: ['tabular-nums'] }}>
               {block.ordered ? `${itemIdx + 1}.` : '•'}
             </Text>
             <Text selectable={Platform.OS !== 'android'} style={{ flex: 1, color, fontSize, lineHeight }}>
@@ -292,41 +299,19 @@ const MarkdownBlockView = React.memo(function MarkdownBlockView({
   }
   if (block.type === 'table') {
     return (
-      <ScrollView
-        horizontal
-        nestedScrollEnabled
-        showsHorizontalScrollIndicator
-        style={[styles.tableWrap, { borderColor: theme.border }]}
-      >
-        <View>
-          <View style={[styles.tableRow, { backgroundColor: theme.surfaceAlt, borderBottomColor: theme.border }]}>
-            {block.headers.map((h, ci) => (
-              <Text key={ci} style={[styles.tableCell, styles.tableHeaderText, { color }]}>
-                {renderInlineMarkdownNodes(h, theme, color, 13, `th-${index}-${ci}`)}
-              </Text>
-            ))}
-          </View>
-          {block.rows.map((row, ri) => (
-            <View
-              key={ri}
-              style={[
-                styles.tableRow,
-                { borderBottomColor: ri === block.rows.length - 1 ? 'transparent' : theme.divider },
-              ]}
-            >
-              {row.map((cell, ci) => (
-                <Text key={ci} style={[styles.tableCell, { color: theme.textSecondary }]}>
-                  {renderInlineMarkdownNodes(cell, theme, theme.textSecondary, 13, `td-${index}-${ri}-${ci}`)}
-                </Text>
-              ))}
-            </View>
-          ))}
-        </View>
-      </ScrollView>
+      <ChatTable
+        headers={block.headers}
+        rows={block.rows}
+        alignments={block.alignments}
+        theme={theme}
+        color={color}
+        fontSize={Math.max(13, fontSize - 1)}
+        renderInline={renderInlineMarkdownNodes}
+      />
     );
   }
   return (
-    <Text selectable={Platform.OS !== 'android'} style={{ color, fontSize, lineHeight, marginVertical: 2 }}>
+    <Text selectable={Platform.OS !== 'android'} style={{ color, fontSize, lineHeight, maxWidth: proseWidth, marginBottom: 3 }}>
       {renderInlineMarkdownNodes(block.content, theme, color, fontSize, `p-${index}`)}
     </Text>
   );
@@ -338,9 +323,13 @@ export const MarkdownText = React.memo(function MarkdownText({
   textColor,
   fontSize = 16,
   streaming = false,
+  onLongPress,
 }: Props) {
   const color = textColor ?? theme.text;
-  const lineHeight = Math.round(fontSize * 1.56);
+  // Keep prose near 40 full-width characters on tablets. Tables and code can use the full row.
+  const { fontScale, width } = useWindowDimensions();
+  const proseWidth = Math.round(40 * fontSize * fontScale);
+  const lineHeight = Math.round(fontSize * (width >= proseWidth ? 1.7 : 1.62));
   const parseStateRef = useRef<IncrementalMarkdownState | null>(null);
 
   const blocks = useMemo(() => {
@@ -351,17 +340,35 @@ export const MarkdownText = React.memo(function MarkdownText({
 
   return (
     <View style={styles.container}>
-      {blocks.map((block, idx) => (
-        <MarkdownBlockView
-          key={`${block.type}-${block.startOffset}`}
-          block={block}
-          index={idx}
-          theme={theme}
-          color={color}
-          fontSize={fontSize}
-          lineHeight={lineHeight}
-        />
-      ))}
+      {blocks.map((block, idx) => {
+        const key = `${block.type}-${block.startOffset}`;
+        const content = (
+          <MarkdownBlockView
+            key={key}
+            block={block}
+            index={idx}
+            theme={theme}
+            color={color}
+            fontSize={fontSize}
+            lineHeight={lineHeight}
+            proseWidth={proseWidth}
+          />
+        );
+        // Keep the reply menu's responder out of tables, code and interactive widgets.
+        if (!onLongPress || block.type === 'table' || block.type === 'code' || block.type === 'hr') {
+          return content;
+        }
+        return (
+          <Pressable
+            key={key}
+            accessibilityHint="长按打开回复操作菜单，可复制、选择文字或查看源码"
+            delayLongPress={360}
+            onLongPress={onLongPress}
+          >
+            {content}
+          </Pressable>
+        );
+      })}
       {streaming ? (
         <View
           accessibilityElementsHidden
@@ -384,7 +391,7 @@ export const MarkdownText = React.memo(function MarkdownText({
 });
 
 const styles = StyleSheet.create({
-  container: { gap: 4 },
+  container: { gap: 6, minWidth: 0 },
   codeWrap: { borderWidth: 1, borderRadius: 12, overflow: 'hidden', marginVertical: 6 },
   codeHeader: {
     flexDirection: 'row',
@@ -422,19 +429,15 @@ const styles = StyleSheet.create({
   },
   hr: { height: StyleSheet.hairlineWidth, marginVertical: 8 },
   quote: {
-    borderLeftWidth: 3,
+    borderLeftWidth: 2,
     paddingHorizontal: 12,
     paddingVertical: 8,
     borderTopRightRadius: 8,
     borderBottomRightRadius: 8,
     marginVertical: 4,
   },
-  list: { gap: 4, marginVertical: 2 },
+  list: { gap: 6, marginVertical: 2 },
   listItem: { flexDirection: 'row', alignItems: 'flex-start' },
-  tableWrap: { borderWidth: 1, borderRadius: 10, marginVertical: 6 },
-  tableRow: { flexDirection: 'row', borderBottomWidth: StyleSheet.hairlineWidth },
-  tableCell: { paddingHorizontal: 10, paddingVertical: 8, fontSize: 13, lineHeight: 19, minWidth: 88, maxWidth: 240 },
-  tableHeaderText: { fontWeight: '700' },
   streamingCursorRow: {
     flexDirection: 'row',
     alignItems: 'center',

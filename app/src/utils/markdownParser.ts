@@ -4,7 +4,7 @@ export type MarkdownBlock =
   | { type: 'quote'; content: string; startOffset: number; endOffset: number }
   | { type: 'hr'; startOffset: number; endOffset: number }
   | { type: 'list'; ordered: boolean; items: string[]; startOffset: number; endOffset: number }
-  | { type: 'table'; headers: string[]; rows: string[][]; startOffset: number; endOffset: number }
+  | { type: 'table'; headers: string[]; rows: string[][]; alignments: ('left' | 'center' | 'right')[]; startOffset: number; endOffset: number }
   | { type: 'paragraph'; content: string; startOffset: number; endOffset: number };
 
 export interface IncrementalMarkdownState {
@@ -213,6 +213,9 @@ export function parseMarkdownBlocks(src: string, baseOffset = 0): MarkdownBlock[
     if (line.includes('|') && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1].text)) {
       const startOffset = current.startOffset;
       const headers = splitTableRow(line);
+      const alignments = splitTableRow(lines[i + 1].text).map(spec =>
+        spec.endsWith(':') ? (spec.startsWith(':') ? 'center' : 'right') : 'left',
+      );
       i += 2;
       const rows: string[][] = [];
       while (i < lines.length && lines[i].text.includes('|') && lines[i].text.trim() && !matchOpeningFence(lines[i].text)) {
@@ -222,6 +225,7 @@ export function parseMarkdownBlocks(src: string, baseOffset = 0): MarkdownBlock[
       blocks.push({
         type: 'table',
         headers,
+        alignments,
         rows,
         startOffset,
         endOffset: lines[i - 1].endOffset,

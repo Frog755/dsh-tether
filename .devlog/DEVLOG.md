@@ -130,3 +130,17 @@
 - **核心操作**　整合多宿主同步、消息恢复、抽屉与输入面板、分档推理滑杆、审批、阅读器、Git 和终端改动。补齐原生模块和插件包，移除旧收藏与笔记入口。公开构建使用 Android 信任链，手机工具默认关闭，首次启用默认询问。
 - **结果**　类型检查及 69 项 App、24 项插件、28 项路由和 2 项 DSH 合同测试通过。四架构 APK 在 Android 15 模拟器从版本码 1 覆盖安装到 2 并启动。沿用 Android Debug 签名，供测试使用。
 - **关联文件**　`app/android/`、`app/src/`、`host-plugin/`、`README.md`。
+
+## 2026-12-27 · r6 聊天表格与显示缩放
+
+- **背景**　宽表横滑无法读到末列，表头与内容错位。复测还发现系统字体和密度恢复后文字会被裁切。
+- **核心操作**　三处表格共用列宽估算和横向滚动，支持单元格换行、Markdown 对齐和位置指示。调整正文行宽、标题间距与数字排版。Android 重建 Activity 时在初始化 React 界面前刷新显示参数。
+- **结果**　类型检查和 74 项 App 测试通过。Android 15 模拟器验证表格横滑、长按、纵向滚动和显示参数热切换。540 dpi、1.3 倍字下可上下滑动避开悬浮按钮。无示例的 x86_64 包覆盖安装后启动通过。arm64-v8a 包与其 JS 一致，未验证真机。
+- **关联文件**　`app/src/components/ChatTable.tsx`、`app/src/utils/tableLayout.ts`、`app/test/chatTable.test.ts`、`app/android/app/src/main/java/com/frog755/dshnative/MainActivity.kt`。
+
+## 2026-12-27 · r7 安卓聊天手势
+
+- **背景**　真机反馈 11 列宽表滑动停滞，按住任意文字或表格时整条回复变色。侧栏起滑范围偏窄。
+- **核心操作**　把长按菜单限定在正文、标题、列表与引用。宽表固定手势接收区域，在 UI 线程按每次移动量更新表格与位置条，横拖优先于侧栏，竖向滑动交给消息列表。Android 侧栏接受左侧三分之一内起滑，最宽 144 dp。
+- **结果**　类型检查、76 项 App 测试和 Android 15 模拟器复测通过。原 11 列消息可连续斜拖到末列并反向回退，触摸表格或文字未再整块变色。正文长按、纵向阅读、侧栏开关正常。两个架构的 JS、DEX 一致。待真机确认。
+- **关联文件**　`ChatTable.tsx`、`MessageRow.tsx`、`MarkdownText.tsx`、`ChatScreen.tsx`、`DrawerPanContext.ts`、`drawerGesture.ts`、`tableLayout.ts`、`chatTable.test.ts`、`drawer.test.ts`。

@@ -196,6 +196,7 @@ export const MessageRow = React.memo(function MessageRow({
   onLongPressMessage,
 }: MessageRowProps) {
   const { width: windowWidth } = useWindowDimensions();
+  const openReplyActions = React.useCallback(() => onLongPressMessage?.(item), [item, onLongPressMessage]);
   const [toolShowFull, setToolShowFull] = useState(false);
 
   const userBubbleMaxWidth = useMemo(
@@ -205,7 +206,7 @@ export const MessageRow = React.memo(function MessageRow({
 
   // 1. User message
   if (item.role === 'user') {
-    const userLineHeight = Math.round(fontSize * 1.5);
+    const userLineHeight = Math.round(fontSize * 1.55);
     return (
       <View style={[styles.userMsgBlock, { maxWidth: userBubbleMaxWidth }]}>
         <Pressable
@@ -481,6 +482,7 @@ export const MessageRow = React.memo(function MessageRow({
   }
 
   // 5. Assistant message
+  const thinkingSize = Math.max(13, fontSize - 2);
   const usageLabel = !item.streaming && item.text ? formatTokenCount(item.totalTokens) : '';
   const timeLabel = !item.streaming && item.text ? formatMessageTime(item.timestamp) : '';
 
@@ -523,7 +525,7 @@ export const MessageRow = React.memo(function MessageRow({
           <ScrollView nestedScrollEnabled showsVerticalScrollIndicator style={styles.thinkingScroll}>
             <Text
               selectable={Platform.OS !== 'android'}
-              style={{ color: theme.textMuted, fontSize: Math.max(13, fontSize - 2), lineHeight: 20 }}
+              style={{ color: theme.textMuted, fontSize: thinkingSize, lineHeight: Math.round(thinkingSize * 1.55) }}
             >
               {item.thinking}
             </Text>
@@ -552,24 +554,13 @@ export const MessageRow = React.memo(function MessageRow({
       ) : null}
 
       {item.text ? (
-        <Pressable
-          accessibilityHint={onLongPressMessage ? '长按打开回复操作菜单，可复制、选择文字或查看源码' : undefined}
-          accessibilityLiveRegion="none"
-          delayLongPress={360}
-          onLongPress={onLongPressMessage && !item.streaming ? () => onLongPressMessage(item) : undefined}
-          style={({ pressed }) =>
-            onLongPressMessage && !item.streaming && pressed
-              ? [styles.assistantPressActive, { backgroundColor: theme.surfaceAlt }]
-              : undefined
-          }
-        >
-          <MarkdownText
-            text={item.text}
-            streaming={Boolean(item.streaming)}
-            theme={theme}
-            fontSize={fontSize}
-          />
-        </Pressable>
+        <MarkdownText
+          text={item.text}
+          streaming={Boolean(item.streaming)}
+          theme={theme}
+          fontSize={fontSize}
+          onLongPress={onLongPressMessage && !item.streaming ? openReplyActions : undefined}
+        />
       ) : item.streaming ? (
         <Text
           accessibilityLiveRegion="none"
@@ -598,7 +589,7 @@ export const MessageRow = React.memo(function MessageRow({
             {onLongPressMessage ? (
               <TouchIconButton
                 label="更多回复操作"
-                onPress={() => onLongPressMessage(item)}
+                onPress={openReplyActions}
               >
                 <DshIcon name="DotsHorizontalMoreMenu" size={18} color={theme.textMuted} />
               </TouchIconButton>
@@ -650,14 +641,13 @@ const styles = StyleSheet.create({
     fontWeight: '500',
   },
   assistantBubble: {
+    minWidth: 0,
     alignSelf: 'stretch',
     paddingVertical: 4,
     marginBottom: 16,
   },
-  assistantPressActive: {
-    borderRadius: 10,
-  },
   assistantActionRow: {
+    paddingTop: 2,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
@@ -670,6 +660,9 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   assistantMetaRight: {
+    flexWrap: 'wrap',
+    maxWidth: '100%',
+    justifyContent: 'flex-end',
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
@@ -682,10 +675,12 @@ const styles = StyleSheet.create({
     gap: 4,
   },
   metaText: {
+    fontVariant: ['tabular-nums'],
     fontSize: 12,
     fontWeight: '400',
   },
   metaTime: {
+    fontVariant: ['tabular-nums'],
     fontSize: 12,
     fontWeight: '400',
   },

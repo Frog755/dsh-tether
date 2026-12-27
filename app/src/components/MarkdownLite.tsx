@@ -1,6 +1,7 @@
 import React, { useMemo } from 'react';
 import { Linking, Platform, ScrollView, StyleSheet, Text, View } from 'react-native';
 import * as Clipboard from 'expo-clipboard';
+import { ChatTable } from './ChatTable.tsx';
 import type { AppTheme } from '../theme.ts';
 import { parseMarkdownBlocks, tokenizeInlineMarkdown } from '../utils/markdownParser.ts';
 
@@ -30,12 +31,12 @@ export function renderInlineMarkdownNodes(
             key={key}
             style={{
               fontFamily: 'monospace',
-              fontSize: Math.max(12, fontSize - 1),
+              fontSize: Math.max(12, Math.round(fontSize * 0.9)),
               backgroundColor: theme.codeBg,
               color: theme.accent,
             }}
           >
-            {` ${tok.value} `}
+            {`\u2009${tok.value}\u2009`}
           </Text>
         );
       case 'bold':
@@ -124,6 +125,7 @@ export const MarkdownLite = React.memo(function MarkdownLite({
             <Text
               key={idx}
               accessibilityRole="header"
+              textBreakStrategy="balanced"
               selectable={Platform.OS !== 'android'}
               style={{
                 color,
@@ -155,7 +157,7 @@ export const MarkdownLite = React.memo(function MarkdownLite({
             <View key={idx} style={styles.list}>
               {block.items.map((item, itemIdx) => (
                 <View key={itemIdx} style={styles.listItem}>
-                  <Text style={{ color: theme.accent, fontSize, lineHeight, width: 20 }}>
+                  <Text style={{ color: theme.accent, fontSize, lineHeight, minWidth: 20, paddingRight: 8 }}>
                     {block.ordered ? `${itemIdx + 1}.` : '•'}
                   </Text>
                   <Text selectable={Platform.OS !== 'android'} style={{ flex: 1, color, fontSize, lineHeight }}>
@@ -168,38 +170,16 @@ export const MarkdownLite = React.memo(function MarkdownLite({
         }
         if (block.type === 'table') {
           return (
-            <ScrollView
+            <ChatTable
               key={idx}
-              horizontal
-              nestedScrollEnabled
-              showsHorizontalScrollIndicator
-              style={[styles.tableWrap, { borderColor: theme.border }]}
-            >
-              <View>
-                <View style={[styles.tableRow, { backgroundColor: theme.surfaceAlt, borderBottomColor: theme.border }]}>
-                  {block.headers.map((h, ci) => (
-                    <Text key={ci} style={[styles.tableCell, styles.tableHeaderText, { color }]}>
-                      {renderInlineMarkdownNodes(h, theme, color, 13, `ml-th-${idx}-${ci}`)}
-                    </Text>
-                  ))}
-                </View>
-                {block.rows.map((row, ri) => (
-                  <View
-                    key={ri}
-                    style={[
-                      styles.tableRow,
-                      { borderBottomColor: ri === block.rows.length - 1 ? 'transparent' : theme.divider },
-                    ]}
-                  >
-                    {row.map((cell, ci) => (
-                      <Text key={ci} style={[styles.tableCell, { color: theme.textSecondary }]}>
-                        {renderInlineMarkdownNodes(cell, theme, theme.textSecondary, 13, `ml-td-${idx}-${ri}-${ci}`)}
-                      </Text>
-                    ))}
-                  </View>
-                ))}
-              </View>
-            </ScrollView>
+              headers={block.headers}
+              rows={block.rows}
+              alignments={block.alignments}
+              theme={theme}
+              color={color}
+              fontSize={Math.max(13, fontSize - 1)}
+              renderInline={renderInlineMarkdownNodes}
+            />
           );
         }
         return (
@@ -236,8 +216,4 @@ const styles = StyleSheet.create({
   },
   list: { gap: 3 },
   listItem: { flexDirection: 'row', alignItems: 'flex-start' },
-  tableWrap: { borderWidth: StyleSheet.hairlineWidth, borderRadius: 8, marginVertical: 4 },
-  tableRow: { flexDirection: 'row', borderBottomWidth: StyleSheet.hairlineWidth },
-  tableCell: { paddingHorizontal: 10, paddingVertical: 6, fontSize: 13, minWidth: 84, maxWidth: 220 },
-  tableHeaderText: { fontWeight: '700' },
 });

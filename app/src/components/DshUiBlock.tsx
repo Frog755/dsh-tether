@@ -8,6 +8,7 @@ import {
   useWindowDimensions,
   View,
 } from 'react-native';
+import { ChatTable } from './ChatTable.tsx';
 import type { AppTheme } from '../theme.ts';
 import {
   isChartNodeType,
@@ -379,60 +380,7 @@ const DshUiNode = React.memo(function DshUiNode({
     return (
       <View style={styles.section}>
         {title ? <Text style={[styles.blockTitle, { color: theme.text }]}>{title}</Text> : null}
-        <ScrollView
-          horizontal
-          nestedScrollEnabled
-          showsHorizontalScrollIndicator
-          style={[styles.tableWrap, { borderColor: theme.border, backgroundColor: theme.surface }]}
-        >
-          <View>
-            {columns.length > 0 ? (
-              <View style={[styles.tableRow, { backgroundColor: theme.surfaceAlt, borderBottomColor: theme.border }]}>
-                {columns.map((col, ci) => (
-                  <Text
-                    key={ci}
-                    selectable={Platform.OS !== 'android'}
-                    style={[
-                      styles.tableCell,
-                      styles.tableHeaderText,
-                      { color: theme.text, width: ci === 0 ? 112 : 168 },
-                    ]}
-                  >
-                    {col}
-                  </Text>
-                ))}
-              </View>
-            ) : null}
-            {rows.map((row, ri) => (
-              <View
-                key={ri}
-                style={[
-                  styles.tableRow,
-                  {
-                    borderBottomColor: ri === rows.length - 1 ? 'transparent' : theme.divider,
-                  },
-                ]}
-              >
-                {row.map((cell, ci) => (
-                  <Text
-                    key={ci}
-                    selectable={Platform.OS !== 'android'}
-                    style={[
-                      styles.tableCell,
-                      {
-                        color: ci === 0 ? theme.text : theme.textSecondary,
-                        fontWeight: ci === 0 ? '600' : '400',
-                        width: ci === 0 ? 112 : 168,
-                      },
-                    ]}
-                  >
-                    {cell}
-                  </Text>
-                ))}
-              </View>
-            ))}
-          </View>
-        </ScrollView>
+        <ChatTable headers={columns} rows={rows} theme={theme} />
       </View>
     );
   }
@@ -761,10 +709,6 @@ const styles = StyleSheet.create({
   root: { padding: 12, gap: 12 },
   section: { gap: 8 },
   blockTitle: { fontSize: 15, fontWeight: '600', lineHeight: 22 },
-  tableWrap: { borderWidth: StyleSheet.hairlineWidth, borderRadius: 10, overflow: 'hidden' },
-  tableRow: { flexDirection: 'row', borderBottomWidth: StyleSheet.hairlineWidth },
-  tableCell: { paddingHorizontal: 10, paddingVertical: 8, fontSize: 13, lineHeight: 19 },
-  tableHeaderText: { fontWeight: '700', fontSize: 13 },
   callout: { borderLeftWidth: 3, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 10 },
   badge: { borderRadius: 999, paddingHorizontal: 10, paddingVertical: 4 },
   statCard: { borderWidth: StyleSheet.hairlineWidth, borderRadius: 12, paddingHorizontal: 12, paddingVertical: 10 },

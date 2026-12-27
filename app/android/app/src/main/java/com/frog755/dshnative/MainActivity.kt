@@ -10,6 +10,7 @@ import androidx.core.view.WindowInsetsAnimationCompat
 import androidx.core.view.WindowInsetsCompat
 
 import com.facebook.react.ReactActivity
+import com.facebook.react.uimanager.DisplayMetricsHolder
 import com.facebook.react.ReactActivityDelegate
 import com.facebook.react.defaults.DefaultNewArchitectureEntryPoint.fabricEnabled
 import com.facebook.react.defaults.DefaultReactActivityDelegate
@@ -22,6 +23,9 @@ class MainActivity : ReactActivity() {
     // coloring the background, status bar, and navigation bar.
     // This is required for expo-splash-screen.
     setTheme(R.style.AppTheme);
+    // Android recreates the activity on density/font changes but keeps the RN host.
+    // Refresh SP and DIP conversion before Fabric measures the replacement surface.
+    DisplayMetricsHolder.initDisplayMetrics(this)
     super.onCreate(null)
     // True edge-to-edge fullscreen behind transparent status & navigation bars.
     WindowCompat.setDecorFitsSystemWindows(window, false)
