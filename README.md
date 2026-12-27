@@ -113,7 +113,7 @@ Web 控制台专为日常简单操作设计（仅限本机 loopback 访问）：
 ### 1. 下载与安装
 1. 前往本仓库的 **[GitHub Releases](https://github.com/Frog755/dsh-tether/releases/latest)** 页面。
 2. 下载最新的 Android 安装包 `tether-v*-android.apk`（通用架构包，支持 `arm64-v8a` 真机与 `x86_64` 模拟器）。
-3. 对照同一版本的 `SHA256SUMS` 校验文件。v0.1.1 沿用 v0.1.0 的 Android Debug 签名，供测试使用。仅从本仓库下载。签名相同可尝试覆盖安装，签名冲突时请先备份数据。
+3. 下载同名的 `.apk.sha256` 文件校验安装包。例如，在两个文件所在的目录运行 `sha256sum -c tether-v0.1.2-android.apk.sha256`。v0.1.2 沿用 v0.1.1 的 Android Debug 签名，供测试使用。仅从本仓库下载。签名相同可覆盖安装，签名冲突时请先备份数据。
 
 ### 2. 扫码配对与开始使用
 1. 确保电脑端 DSH 与 **DSH Tether** 插件已启动，并在电脑浏览器打开 `http://127.0.0.1:<DSH_WEB_PORT>/tether`。

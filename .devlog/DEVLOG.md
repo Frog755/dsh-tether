@@ -144,3 +144,10 @@
 - **核心操作**　把长按菜单限定在正文、标题、列表与引用。宽表固定手势接收区域，在 UI 线程按每次移动量更新表格与位置条，横拖优先于侧栏，竖向滑动交给消息列表。Android 侧栏接受左侧三分之一内起滑，最宽 144 dp。
 - **结果**　类型检查、76 项 App 测试和 Android 15 模拟器复测通过。原 11 列消息可连续斜拖到末列并反向回退，触摸表格或文字未再整块变色。正文长按、纵向阅读、侧栏开关正常。两个架构的 JS、DEX 一致。待真机确认。
 - **关联文件**　`ChatTable.tsx`、`MessageRow.tsx`、`MarkdownText.tsx`、`ChatScreen.tsx`、`DrawerPanContext.ts`、`drawerGesture.ts`、`tableLayout.ts`、`chatTable.test.ts`、`drawer.test.ts`。
+
+## 2026-12-27 · Tether 0.1.2
+
+- **背景**　用户在 Android 真机确认 r7 后，批准把表格、排版与会话手势修复并入主线。
+- **核心操作**　合入 r6、r7，Android 版本升至 0.1.2，版本码 3。同步 Expo、Gradle 与 npm 包元数据，修正下载校验说明。宿主插件仍为 0.1.1。
+- **结果**　应用类型检查、76 项应用测试、24 项插件测试、28 项宿主路由测试和 2 项合同测试通过。四架构通用包通过校验，在 Android 15 模拟器从 r7 覆盖升级并启动。沿用 v0.1.1 调试签名，供测试使用。
+- **关联文件**　`app/app.json`、`app/android/app/build.gradle`、`app/package.json`、`app/package-lock.json`、`README.md`。
