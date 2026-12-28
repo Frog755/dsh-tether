@@ -2,7 +2,7 @@ import { base64, x25519Keygen } from './vendor.js'
 import { parseWireJson } from './codec.js'
 
 export const SERVER = 'https://dsh.r2049.cn'
-export const VERSION = '0.2.0'
+export const VERSION = '0.2.1'
 export const deviceIdPattern = /^(?:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|[0-9A-HJKMNP-TV-Z]{26})$/i
 const origin = /^https:\/\/[a-z0-9.-]+(?::[0-9]{1,5})?$/i
 
@@ -67,7 +67,44 @@ export class Account {
     return task
   }
 
-  login({ email, password, code, name }) {
+  async providers() {
+    const { items } = await this.api('auth/oauth/providers')
+    if (!Array.isArray(items)) throw new Error('DSH Remote 登录平台列表无效')
+    const seen = new Set()
+    return items.filter(({ id, displayName, qrStartUrl }) => {
+      if (typeof id !== 'string' || !/^[a-z0-9_-]{1,128}$/i.test(id) || seen.has(id) ||
+          typeof displayName !== 'string' || !displayName.trim() || displayName.length > 128 ||
+          qrStartUrl !== '/api/v1/auth/oauth/qr/start?provider=' + id) return false
+      seen.add(id)
+      return true
+    }).map(({ id, displayName }) => ({ id, displayName }))
+  }
+
+  async startLogin(id) {
+    if (typeof id !== 'string' || !/^[a-z0-9_-]{1,128}$/i.test(id)) throw new Error('DSH Remote 登录平台无效')
+    const { qrId, expiresIn, scanUrl, provider } = await this.api('auth/oauth/qr/start?provider=' + id, {})
+    if (typeof qrId !== 'string' || !/^[a-z0-9_-]{20,256}$/i.test(qrId) ||
+        typeof scanUrl !== 'string' || !scanUrl.startsWith(this.server + '/') || /[\s\\]/.test(scanUrl) ||
+        !Number.isSafeInteger(expiresIn) || expiresIn <= 0 || (provider ?? id) !== id) {
+      throw new Error('DSH Remote 授权链接无效')
+    }
+    return { qrId, scanUrl, expiresAt: Date.now() + expiresIn * 1000 }
+  }
+
+  async pollLogin(session, name, active) {
+    const expired = new Error('DSH Remote 授权已过期，请重新选择平台')
+    if (session.expiresAt <= Date.now()) throw expired
+    const { status, token } = await this.api('auth/oauth/qr/' + encodeURIComponent(session.qrId))
+    if (!active() || status === 'pending') return false
+    if (status === 'expired') throw expired
+    if (status !== 'complete' || typeof token !== 'string' || token.length < 16) {
+      throw new Error('DSH Remote 授权未完成，请重试')
+    }
+    await this.login({ name, accountToken: token })
+    return true
+  }
+
+  login({ email, password, code, name, accountToken }) {
     return this.update(async previous => {
       const { role, server } = this
       const keys = previous ? null : x25519Keygen(this.rng)
@@ -81,7 +118,7 @@ export class Account {
         if (!/^[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(code)) throw new Error('主机匹配码格式应为 XXXX-XXXX')
         tokens = await this.api('devices/register-with-code', { ...body, code })
       } else {
-        const { token } = await this.api('auth/login', { email, password })
+        const token = accountToken ?? (await this.api('auth/login', { email, password })).token
         if (typeof token !== 'string' || !token) throw new Error('请使用支持邮箱密码登录的账号')
         tokens = await this.api(previous ? 'devices/reauthorize' : 'devices/register', body, token)
       }

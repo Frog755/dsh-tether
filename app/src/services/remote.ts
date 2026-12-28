@@ -35,3 +35,21 @@ export async function remoteHosts(login?: { email: string; password: string }): 
   if (!account.state) return null;
   return account.directory();
 }
+
+export type Provider = { id: string; displayName: string };
+export type LoginSession = { qrId: string; scanUrl: string; expiresAt: number };
+
+export async function remoteProviders(): Promise<Provider[]> {
+  return (await getService()).account.providers();
+}
+
+export async function startRemoteLogin(provider: Provider): Promise<LoginSession> {
+  return (await getService()).account.startLogin(provider.id);
+}
+
+export async function pollRemoteLogin(session: LoginSession, active: () => boolean): Promise<boolean> {
+  const { account, client } = await getService();
+  if (!active() || !await account.pollLogin(session, 'Tether Android', active)) return false;
+  client.close();
+  return true;
+}

@@ -216,7 +216,7 @@ export function PairingScreen({
           pairingCode: code,
           pairingNonce,
           deviceName: resolvedDeviceName,
-          timeoutMs: 10_000,
+          timeoutMs: normalizedUrl.startsWith('dshremote://') ? 30_000 : 10_000,
         });
 
         if (!mountedRef.current || attemptId !== pairAttemptIdRef.current) return;
