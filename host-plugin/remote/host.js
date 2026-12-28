@@ -1,3 +1,4 @@
+import { endpoint, streamChannel } from './stream.js'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { Readable } from 'node:stream'
 import { EventEmitter } from 'node:events'
@@ -68,6 +69,7 @@ export async function createRemoteHost(credentials, name, dispatch) {
     role: 'host', state: stored?.payload, rng: randomBytes, uuid: randomUUID,
     save: payload => credentials.modifyRecord(key, () => ({ kind: 'grant', payload })),
   })
+  let loginSession
   let control, timer, generation = 0, delay = 2000
   let status = '未启用', disposed = false
   function stop() {
@@ -105,16 +107,53 @@ export async function createRemoteHost(credentials, name, dispatch) {
   return {
     stop() { disposed = true; stop() },
     info: () => ({ enabled: Boolean(account.state?.enabled), registered: !!account.state, status, name: account.state?.device.name }),
-    async configure({ action, code, email, password }) {
-      if (action === 'login') {
+    async configure({ action, code, email, password, provider, attempt }) {
+      if (action === 'providers') return { items: await account.providers() }
+      if (action === 'start') {
+        loginSession = { ...await account.startLogin(provider), attempt: randomUUID() }
+        return { attempt: loginSession.attempt, scanUrl: loginSession.scanUrl }
+      }
+      if (action === 'poll') {
+        if (!loginSession || attempt !== loginSession.attempt) throw new Error('DSH Remote 请重新选择登录平台')
+        if (!await account.pollLogin(loginSession, 'Tether · ' + name, () => !disposed)) return { pending: true }
+      } else if (action === 'login') {
         if (typeof WebSocket === 'undefined') throw new Error('请使用 Node.js 22 或更高版本')
         await account.login({ name: 'Tether · ' + name, code, email, password })
       } else if (account.state && (action === 'disable' || action === 'enable')) {
         await account.update(state => ({ ...state, enabled: action === 'enable' }))
       } else throw new Error('请先登记此电脑')
+      loginSession = undefined
       if (disposed) return
       stop()
       void start(generation)
     },
   }
+}
+
+// Registration only advertises the endpoint. Remote enforces its local grant
+// and authenticated peer, then Tether independently checks pairing and tokens.
+export function registerRemoteStream(ctx, dispatch) {
+  let registered = false
+  ctx.inject?.(['dsHarnessRemote'], scope => {
+    if (!scope.dsHarnessRemote?.registerPluginStream) return
+    const handler = async (stream, deviceId) => {
+      const channel = streamChannel({ deviceId }, packet => stream.write(packet), () => stream.close())
+      serveChannel(channel, dispatch)
+      try {
+        while (!channel.closed) {
+          const bytes = await stream.read()
+          if (bytes === null) break
+          channel.receive(bytes)
+        }
+      } finally { channel.close() }
+    }
+    try {
+      scope.dsHarnessRemote.registerPluginStream(scope, endpoint, handler)
+      registered = true
+      scope.effect?.(() => () => { registered = false })
+    } catch {
+      ctx.logger?.warn?.('Remote stream registration failed. Load DSH Tether by package name dsh-native-bridge.')
+    }
+  })
+  return () => registered
 }

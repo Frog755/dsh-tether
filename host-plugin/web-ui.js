@@ -12,6 +12,7 @@ export function renderTetherWebUiHtml({ apiPrefix = '/api/companion/v1' } = {}) 
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>DSH Tether 控制台</title>
   <style>
+    [hidden] { display: none !important; }
     :root {
       color-scheme: light dark;
       --bg: #f6f8fc;
@@ -533,9 +534,21 @@ export function renderTetherWebUiHtml({ apiPrefix = '/api/companion/v1' } = {}) 
           </form>
 
           <details class="advanced">
-            <summary>DSH Remote 中继 · <span id="remoteStatus">未启用</span></summary>
-            <p class="hint">可选 · 使用 dsh.r2049.cn 账号，无需公网地址。手机端选择「DSH Remote」，登录同一账号，选择本机并输入上方 8 位配对码。</p>
-            <form id="remoteForm">
+            <summary>DSH Remote 连接 · <span id="pluginStatus">检测中</span></summary>
+            <p class="hint">已安装 ds-harness-remote 时，请在 Remote 侧栏选择平台登录，在「设置 → 第三方插件授权」允许 dsh-native-bridge（stream tether/companion）。手机登录同一账号，选择本机并输入上方 8 位配对码。</p>
+            <details id="standalone">
+              <summary>独立中继 · <span id="remoteStatus">未启用</span></summary>
+              <p class="hint">不用 Remote 插件时，可在这里单独登记 Tether 主机。会占用一个设备名额。</p>
+              <form id="remoteForm">
+              <div class="field">
+                <label>选择登录平台</label>
+                <div class="actions" id="providers"></div>
+                <div id="authorization" hidden>
+                  <a id="authorize" target="_blank" rel="noopener noreferrer" class="btn btn-primary">前往浏览器授权</a>
+                  <button class="btn" id="cancelAuth" type="button">返回</button>
+                  <p class="hint">完成授权后本页会自动连接。</p>
+                </div>
+              </div>
               <div class="field" id="remoteCodeField">
                 <label for="remoteCode">官网一次性主机匹配码</label>
                 <input id="remoteCode" placeholder="XXXX-XXXX" maxlength="9" autocomplete="off" />
@@ -552,7 +565,8 @@ export function renderTetherWebUiHtml({ apiPrefix = '/api/companion/v1' } = {}) 
                 <button id="remoteToggle" class="btn" type="button" hidden>暂停</button>
                 <button id="remoteLogin" class="btn btn-primary" type="submit">连接中继</button>
               </div>
-            </form>
+              </form>
+            </details>
           </details>
           <details class="advanced">
             <summary>高级网络配置</summary>
@@ -749,6 +763,7 @@ export function renderTetherWebUiHtml({ apiPrefix = '/api/companion/v1' } = {}) 
         const previous = state;
         state = data;
         const remote = data.remote;
+        $('pluginStatus').textContent = remote.pluginStream ? '已接入插件' : '未接入插件';
         $('remoteStatus').textContent = [remote.status, remote.name].filter(Boolean).join(' · ');
         $('remoteToggle').hidden = !remote.registered;
         $('remoteToggle').textContent = remote.enabled ? '暂停中继' : '恢复中继';
@@ -1065,6 +1080,62 @@ export function renderTetherWebUiHtml({ apiPrefix = '/api/companion/v1' } = {}) 
         }
       }
 
+      const remoteAction = (action, values = {}) => api('/web/remote', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-tether-action': 'remote' },
+        body: JSON.stringify({ action, ...values }),
+      });
+      let loginRun = 0;
+      function resetLogin() {
+        loginRun++;
+        $('authorization').hidden = true;
+        $('authorize').removeAttribute('href');
+        $('providers').hidden = false;
+      }
+      $('cancelAuth').onclick = resetLogin;
+      async function authorize(provider) {
+        const run = ++loginRun;
+        $('remoteError').textContent = '';
+        $('providers').hidden = true;
+        try {
+          const { attempt, scanUrl } = await remoteAction('start', { provider: provider.id });
+          if (run !== loginRun) return;
+          $('authorize').href = scanUrl;
+          $('authorize').textContent = '使用 ' + provider.displayName + ' 授权';
+          $('authorization').hidden = false;
+          while (run === loginRun) {
+            await new Promise(resolve => setTimeout(resolve, 2000));
+            if (run !== loginRun) return;
+            const result = await remoteAction('poll', { attempt });
+            if (run !== loginRun) return;
+            if (!result.pending) {
+              renderState(result);
+              resetLogin();
+              return;
+            }
+          }
+        } catch (err) {
+          if (run !== loginRun) return;
+          resetLogin();
+          $('remoteError').textContent = err.message;
+        }
+      }
+      $('standalone').ontoggle = async () => {
+        if (!$('standalone').open) return resetLogin();
+        $('providers').textContent = '正在加载平台…';
+        try {
+          const { items } = await remoteAction('providers');
+          $('providers').replaceChildren(...items.map(provider => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'btn';
+            btn.textContent = provider.displayName;
+            btn.onclick = () => authorize(provider);
+            return btn;
+          }));
+        } catch { $('providers').textContent = '无法加载登录平台，重新展开以重试。'; }
+      };
+
       async function configureRemote(action) {
         if (mutating || !state) return;
         setMutating(true);
@@ -1076,11 +1147,8 @@ export function renderTetherWebUiHtml({ apiPrefix = '/api/companion/v1' } = {}) 
         } : {};
         $('remotePassword').value = $('remoteCode').value = '';
         try {
-          renderState(await api('/web/remote', {
-            method: 'POST',
-            headers: { 'content-type': 'application/json', 'x-tether-action': 'remote' },
-            body: JSON.stringify({ action, ...values }),
-          }));
+          resetLogin();
+          renderState(await remoteAction(action, values));
         } catch (err) {
           $('remoteError').textContent = err.message;
         } finally { setMutating(false); }

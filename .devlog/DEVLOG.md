@@ -165,3 +165,10 @@
 - **主要操作** 把共享的 `host-plugin/remote` 加入打包任务输入，重建通用包与 ARM64 包，核对内嵌服务地址、架构和签名。
 - **影响结果** 类型检查、78 项应用测试、28 项插件测试、28 项宿主路由测试和两个版本的契约测试通过。Android 15 模拟器在独立测试服务上通过第二台主机配对、实时消息、重启和中继恢复验证。通用包从 0.1.2 覆盖升级后保留设备，扫码和中继入口均可用。
 - **关联文件** `app/android/app/build.gradle`、`app/metro.config.js`、`app/test/remote.test.ts`、`host-plugin/test/remote.test.mjs`。
+
+## [2026-12-29] Tether 0.2.1 平台登录与插件授权
+
+- **背景** 已登录 Remote 的电脑可以复用设备登记。手机需要支持服务端提供的登录平台。
+- **主要操作** 手机和独立中继支持浏览器授权。DSH Tether 向 Remote 注册 `tether/companion`，电脑只需授予该流权限。手机仍须通过 Tether 配对和设备鉴权。
+- **验证** 类型检查及 139 项测试通过。上游本地环境验证了授权前拒绝、配对、会话列表、多帧事件、取消与撤权。Android 15 模拟器从 0.2.0 升级后保留设备，从手机界面进入 GitHub 的 DeepSeek Harness Remote 登录页并取消。未使用个人账号登录。
+- **关联文件** `host-plugin/remote/stream.js`、`host-plugin/remote/account.js`、`app/src/components/RemotePairing.tsx`、`host-plugin/test/remote.test.mjs`。

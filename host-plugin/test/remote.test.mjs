@@ -4,6 +4,7 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { Account, gatewayUrl, SERVER } from '../remote/account.js'
 import { Channel, envelope } from '../remote/channel.js'
 import { parseWireJson } from '../remote/codec.js'
+import { negotiate, streamChannel } from '../remote/stream.js'
 import { serveChannel, remotePeer } from '../remote/host.js'
 import { base64, x25519Keygen } from '../remote/vendor.js'
 
@@ -97,4 +98,62 @@ test('concurrent refresh is serialized and a changed peer key cannot replace a l
   await account.verify(matching.deviceId)
   matching.identityKey = base64.encode(randomBytes(32))
   await assert.rejects(account.verify(matching.deviceId), /公钥/)
+})
+
+test('provider login validates browser destination and ignores cancelled authorization', async () => {
+  const account = new Account({ role: 'client' })
+  const provider = { id: 'test', displayName: 'Example', qrStartUrl: '/api/v1/auth/oauth/qr/start?provider=test' }
+  account.api = async () => ({ items: [provider, provider, { ...provider, id: 'other' }] })
+  assert.deepEqual(await account.providers(), [{ id: 'test', displayName: 'Example' }])
+
+  const qrId = randomUUID()
+  const start = { qrId, expiresIn: 60, provider: 'test', scanUrl: SERVER + '.example.org/login' }
+  account.api = async () => start
+  await assert.rejects(account.startLogin('test'), /授权链接无效/)
+  start.scanUrl = SERVER + '/login'
+  const session = await account.startLogin('test')
+  const token = randomUUID()
+  account.api = async () => ({ status: 'complete', token })
+  const logins = []
+  account.login = async value => logins.push(value)
+  assert.equal(await account.pollLogin(session, 'Phone', () => false), false)
+  assert.deepEqual(logins, [])
+  assert.equal(await account.pollLogin(session, 'Phone', () => true), true)
+  assert.deepEqual(logins, [{ name: 'Phone', accountToken: token }])
+})
+
+test('plugin stream reassembles split headers and UTF-8 payloads in order', async () => {
+  const frames = []
+  const stream = streamChannel({}, async packet => frames.push(packet), () => {})
+  const received = []
+  stream.onmessage = message => received.push(message)
+  const messages = ['你好'.repeat(15000), 'done'].map(text => envelope(randomUUID(), 'event', { text }))
+  for (const message of messages) stream.post(message)
+  await new Promise(resolve => setImmediate(resolve))
+  const wire = Buffer.concat(frames)
+  stream.receive(wire.subarray(0, 2))
+  for (let i = 2; i < wire.length; i += 1021) stream.receive(wire.subarray(i, i + 1021))
+  assert.deepEqual(received, messages)
+  assert.throws(() => stream.receive(new Uint8Array(4)), /长度无效/)
+})
+
+test('only the legacy empty 400 selects standalone Tether when opening a stream', async () => {
+  const raw = {
+    peer: { deviceId: randomUUID() },
+    close() { this.onclose() },
+    post({ id, payload }) {
+      if (payload.method === 'harness.transport.describe') {
+        this.onmessage(envelope(randomUUID(), 'rpc.response', { requestId: id, result: this.description }))
+      } else {
+        assert.equal(payload.method, 'plugin.stream')
+        assert.equal(payload.params.endpoint, 'tether/companion')
+        assert.equal(payload.params.packageName, 'dsh-native-bridge')
+        this.onmessage(envelope(randomUUID(), 'rpc.error', { requestId: id }))
+      }
+    },
+  }
+  raw.description = { status: 400, body: '' }
+  assert.equal(await negotiate(raw, randomUUID), raw)
+  raw.description = { capabilities: ['plugin.stream.v1'] }
+  await assert.rejects(negotiate(raw, randomUUID), /第三方插件授权/)
 })

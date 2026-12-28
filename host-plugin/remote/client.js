@@ -1,3 +1,4 @@
+import { negotiate } from './stream.js'
 import { Control, envelope } from './channel.js'
 
 export class RemoteClient {
@@ -18,11 +19,13 @@ export class RemoteClient {
     const url = await this.account.gateway(hostId)
     let control = this.controls.get(url)
     if (!control || control.closed) {
-      control = new Control(this.account, url, channel => this.attach(channel))
+      control = new Control(this.account, url, () => {})
       this.controls.set(url, control)
     }
     await control.ready.promise
-    return control.connect(peer)
+    const channel = await negotiate(await control.connect(peer), this.account.uuid)
+    this.attach(channel)
+    return channel
   }
 
   channel(hostId) {

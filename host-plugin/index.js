@@ -1,4 +1,4 @@
-import { createRemoteHost, remotePeer } from './remote/host.js'
+import { createRemoteHost, registerRemoteStream, remotePeer } from './remote/host.js'
 import { createServer } from 'node:http'
 import { createServer as createSecureServer } from 'node:https'
 import { createHash, randomUUID, X509Certificate } from 'node:crypto'
@@ -665,7 +665,7 @@ export async function apply(ctx, rawConfig) {
       qrCache = next
     }
     const devices = registry.publicInfo().pairedDevices
-    const remoteInfo = remote.info()
+    const remoteInfo = { ...remote.info(), pluginStream: hasRemoteStream() }
     const revision = stableRevision([qrCache.id, pair.expiresAt, devices, uiPrefs, pair.routeEntries, remoteInfo])
     const serverTime = Date.now()
     if (clientRevision === revision) return { ok: true, unchanged: true, revision, serverTime }
@@ -2565,6 +2565,7 @@ export async function apply(ctx, rawConfig) {
     if (!action) return sendError(res, 404, 'not-found', 'route was not found')
     return action(req, res)
   }
+  const hasRemoteStream = registerRemoteStream(ctx, dispatcher)
   const remote = await createRemoteHost(credentials, uiPrefs.displayName || registry.instanceId, dispatcher)
   let configuring = false
   const webRemoteHandler = async (req, res) => {
@@ -2577,10 +2578,11 @@ export async function apply(ctx, rawConfig) {
     configuring = true
     try {
       const body = await readJsonBody(req, MAX_CONFIG_BYTES)
-      await remote.configure(body)
+      const result = await remote.configure(body)
+      if (result) return sendJson(res, 200, { ok: true, ...result })
       return sendJson(res, 200, await buildWebStatusPayload())
     } catch (error) {
-      const message = error.status ? error.message : '请检查网络、登录信息和 Node.js 版本（需要 22 或以上）'
+      const message = error.status || error.message?.startsWith('DSH Remote') ? error.message : '请检查网络、登录信息和 Node.js 版本（需要 22 或以上）'
       return sendError(res, 400, 'remote-config', message)
     } finally { configuring = false }
   }

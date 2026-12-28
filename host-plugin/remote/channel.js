@@ -177,6 +177,8 @@ export class Control {
     const ch = this.channels.get(id)
     if (type === 'error' || type === 'connect.rejected') {
       if (ch) return this.drop(ch)
+      // A revoked stream may already be gone when the gateway retires its link.
+      if (id && p.code === 'CONNECTION_REPLACED') return
       if (!this.host) this.close(new Error('DSH Remote 连接失败，请确认目标电脑在线'))
       return
     }
