@@ -1,3 +1,4 @@
+import { createRemoteHost, remotePeer } from './remote/host.js'
 import { createServer } from 'node:http'
 import { createServer as createSecureServer } from 'node:https'
 import { createHash, randomUUID, X509Certificate } from 'node:crypto'
@@ -664,7 +665,8 @@ export async function apply(ctx, rawConfig) {
       qrCache = next
     }
     const devices = registry.publicInfo().pairedDevices
-    const revision = stableRevision([qrCache.id, pair.expiresAt, devices, uiPrefs, pair.routeEntries])
+    const remoteInfo = remote.info()
+    const revision = stableRevision([qrCache.id, pair.expiresAt, devices, uiPrefs, pair.routeEntries, remoteInfo])
     const serverTime = Date.now()
     if (clientRevision === revision) return { ok: true, unchanged: true, revision, serverTime }
     return {
@@ -680,6 +682,7 @@ export async function apply(ctx, rawConfig) {
       extraListenHosts: boundHosts.filter(h => h !== rawConfig.listenHost),
       listenPort: port,
       devices,
+      remote: remoteInfo,
       basicConfig: {
         displayName: uiPrefs.displayName || '',
         pairingCodeTtlMs: effectivePairingCodeTtlMs(),
@@ -805,11 +808,11 @@ export async function apply(ctx, rawConfig) {
   }
   const routes = new Map()
   const authorize = (req, res) => {
-    if (!isPrivateRemoteAddress(requestRemoteAddress(req))) {
+    if (!req[remotePeer] && !isPrivateRemoteAddress(requestRemoteAddress(req))) {
       sendError(res, 403, 'private-network-required', 'only loopback or private overlay sources are accepted')
       return false
     }
-    if (hasRemoteListener && !isSecureRequest(req)) {
+    if (!req[remotePeer] && hasRemoteListener && !isSecureRequest(req)) {
       sendError(res, 426, 'tls-required', 'all phone-facing bridge requests require a TLS-protected listener')
       return false
     }
@@ -915,13 +918,13 @@ export async function apply(ctx, rawConfig) {
 
   register('pair', async (req, res, _device, signal) => {
     if (!allowMethod(req, res, 'POST')) return
-    if (!isPrivateRemoteAddress(requestRemoteAddress(req))) {
+    if (!req[remotePeer] && !isPrivateRemoteAddress(requestRemoteAddress(req))) {
       return sendError(res, 403, 'private-network-required', 'only loopback or private overlay sources are accepted')
     }
-    if (hasRemoteListener && !isSecureRequest(req)) {
+    if (!req[remotePeer] && hasRemoteListener && !isSecureRequest(req)) {
       return sendError(res, 426, 'tls-required', 'pairing requires a TLS-protected listener')
     }
-    const remoteAddress = requestRemoteAddress(req)
+    const remoteAddress = req[remotePeer] || requestRemoteAddress(req)
     const gate = pairingLimiter.take(remoteAddress)
     const globalGate = globalPairingLimiter.take('global')
     if (!gate.allowed || !globalGate.allowed) {
@@ -960,6 +963,8 @@ export async function apply(ctx, rawConfig) {
 
   register('instance', async (req, res) => {
     if (!allowMethod(req, res, 'GET')) return
+    // A relay-only pairing must not start probing addresses on the phone's LAN.
+    if (req[remotePeer]) return sendJson(res, 200, { ok: true, ...registry.publicInfo() })
     const liveRoutes = await currentRoutes()
     const entries = routeEntries(liveRoutes, listener.address()?.port ?? rawConfig.listenPort)
     return sendJson(res, 200, { ok: true, ...registry.publicInfo(), routes: liveRoutes, routeEntries: entries })
@@ -2560,6 +2565,25 @@ export async function apply(ctx, rawConfig) {
     if (!action) return sendError(res, 404, 'not-found', 'route was not found')
     return action(req, res)
   }
+  const remote = await createRemoteHost(credentials, uiPrefs.displayName || registry.instanceId, dispatcher)
+  let configuring = false
+  const webRemoteHandler = async (req, res) => {
+    if (!allowMethod(req, res, 'POST')) return
+    if (!isLoopbackRequest(req) || req.headers['x-tether-action'] !== 'remote' ||
+        (req.headers.origin && !['http://', 'https://'].some(scheme => req.headers.origin === scheme + req.headers.host))) {
+      return sendError(res, 403, 'loopback-required', '请在本机控制台操作')
+    }
+    if (configuring) return sendError(res, 409, 'busy', '请等待上次操作完成')
+    configuring = true
+    try {
+      const body = await readJsonBody(req, MAX_CONFIG_BYTES)
+      await remote.configure(body)
+      return sendJson(res, 200, await buildWebStatusPayload())
+    } catch (error) {
+      const message = error.status ? error.message : '请检查网络、登录信息和 Node.js 版本（需要 22 或以上）'
+      return sendError(res, 400, 'remote-config', message)
+    } finally { configuring = false }
+  }
   const listener = cert && key
     ? createSecureServer({ cert, key, minVersion: 'TLSv1.2' }, dispatcher)
     : createServer(dispatcher)
@@ -2608,6 +2632,7 @@ export async function apply(ctx, rawConfig) {
   const cleanup = async () => {
     if (cleaned) return
     cleaned = true
+    remote.stop()
     catalogController.abort()
     commandCatalogCache.clear()
     qrCache = null
@@ -2663,6 +2688,12 @@ export async function apply(ctx, rawConfig) {
       path: route('web/devices/revoke'),
       auth: 'anonymous',
       handler: webRevokeDeviceHandler,
+    }))
+    routeDisposers.push(webServer.register({
+      kind: 'exact',
+      path: route('web/remote'),
+      auth: 'anonymous',
+      handler: webRemoteHandler,
     }))
     routeDisposers.push(webServer.register({
       kind: 'exact',

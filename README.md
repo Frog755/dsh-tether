@@ -6,11 +6,26 @@
 
 ---
 
+## 使用 DSH Remote 中继（可选）
+
+如果没有公网地址，可以让电脑和手机主动连接 [DSH Remote](https://dsh.r2049.cn)。该功能默认关闭。继续使用原来的扫码配对、局域网、虚拟组网、自建 HTTPS 中转或公网隧道时，无需 DSH Remote 账号。
+
+1. 将电脑插件和 Android App 都升级到 **0.2.0**。中继需要 Node.js 22.13+ 和支持邮箱密码登录的 DSH Remote 账号。请在官网确认可用的设备名额，电脑与手机分别登记，手机连接多台电脑会复用自己的身份。
+2. 打开电脑本机的 `http://127.0.0.1:<DSH_WEB_PORT>/tether`，展开「DSH Remote 中继」。输入官网的一次性主机匹配码（`XXXX-XXXX`），也可用邮箱密码登录。点击「连接中继」，等待「在线」。原有的「公网中转地址」专供自建 HTTPS 中转使用，保持原值即可。
+3. 打开 Tether 的添加设备页，点「使用 DSH Remote 中继」，登录同一账号。选中已启用 DSH Tether 的在线电脑，输入该电脑控制台当前的 **8 位数字配对码**。如已添加过该实例，配对后会保留已保存的通道。可在设备管理中调整优先级或禁用通道。
+4. 电脑端可随时「暂停中继」或「恢复中继」。暂停会保留设备登记和自建连接。要取消手机对 Tether 的访问，请在电脑上撤销该手机的配对。远端账号设备名额由官网管理。
+
+### 协议与隐私
+
+采用 [ds-harness-remote v1](https://github.com/liguobao/ds-harness-remote/blob/92d6850/docs/protocol.md) 的设备注册、账号授权、网关发现、Control WebSocket 中继和 Noise IK。首次连接依赖服务端提供的设备公钥，随后在两端固定公钥。服务商可见账号、设备信息、在线状态及流量元数据。Tether 配对码、请求、响应与事件均在加密通道内传输。登录密码和网页登录令牌不写入 Tether 存储，设备凭据和私钥保存在 DSH 凭据库及 Android SecureStore 中。
+
+业务层使用 Tether 自己的 `tether.request` / `tether.cancel` RPC 和 `tether.data` 事件，要求两端都使用 Tether。仅安装上游 Remote 插件的电脑无法处理这些请求。当前使用兼容的 Control Relay 路径，每条加密消息上限 4 MiB。手机工具的原生后台 MCP 连接仍需原有 HTTP(S) 通道。上游协议与依赖授权见 `host-plugin/remote/`。重建随包依赖可在 `scripts/remote-deps` 中执行 `npm ci && npm run build`。
+
 ## 核心优势
 
 - **原生级移动交互体验**：基于 React Native + Reanimated 打造，支持流式 SSE 实时输出、模型切换、按模型能力动态显示的推理强度滑杆、工作区文件与 Git Diff 语法高亮，以及内置离线 xterm.js 的远程 PTY 终端。
 - **多路线自动测速与无缝切换**：同一宿主同时支持 **局域网（LAN）**、**虚拟组网（EasyTier）**、**443 WSS 二进制多路复用中转** 与 **Cloudflare 隧道**，Wi-Fi 与蜂窝网络切换时自动优选低延迟路线，无需重复配对。
-- **宿主插件零外部依赖**：`host-plugin/` 不依赖任何第三方 npm 包（内置纯 JS 二维码 SVG 生成器与自包含前端控制台），免 `allowBuilds` 构建授权，同时兼容 DSH `0.2.2+` 与 `0.3.0+`。
+- **宿主插件开箱即用**：`host-plugin/` 内置二维码生成器、控制台和中继所用的 Noise 依赖，免 `allowBuilds` 构建授权，同时兼容 DSH `0.2.2+` 与 `0.3.0+`。
 - **日常极简操作，进阶交给 Agent**：本机 Web 控制台（`/tether`）只保留扫码配对、基础配置与设备撤销等高频操作；TLS 证书签发、虚拟组网、443 中转与 systemd 托管等细节配置，直接把内置提示词发给 DSH / AI Agent 即可全自动完成。
 - **端到端安全设计**：非本机监听要求 TLS，8 位一次性配对码使用加盐 HMAC 校验，设备 Token 仅存 SHA-256 哈希，Web 控制台严格限定本机 loopback 访问，不暴露 DSH Web 原生入口。
 
@@ -37,7 +52,7 @@
 ```text
 .
 ├── app/            # 手机端 App 源码（Tether，React Native + Expo + TypeScript）
-├── host-plugin/    # DSH Web 端宿主桥接插件源码（DSH Tether / dsh-native-bridge，零外部依赖）
+├── host-plugin/    # DSH Web 端宿主桥接插件源码（DSH Tether / dsh-native-bridge，依赖随包提供）
 ├── scripts/        # 辅助部署脚本（证书初始化、二维码输出、443 WSS 中转、Cloudflare 隧道）
 └── docs/           # 设计说明与安装验证文档
 ```
@@ -49,7 +64,7 @@
 ### 1. 环境要求
 - Node.js `>= 20`
 - DSH `0.2.2+` 或 `0.3.0+`（插件同时兼容 DSH 0.2.x 与 0.3.x）
-- 宿主插件 `host-plugin/` **零第三方 npm 依赖**，克隆即可直接加载。
+- 宿主插件 `host-plugin/` **无需额外安装 npm 依赖**，克隆即可直接加载。
 
 ### 2. 安装与挂载插件
 
@@ -112,8 +127,8 @@ Web 控制台专为日常简单操作设计（仅限本机 loopback 访问）：
 
 ### 1. 下载与安装
 1. 前往本仓库的 **[GitHub Releases](https://github.com/Frog755/dsh-tether/releases/latest)** 页面。
-2. 下载最新的 Android 安装包 `tether-v*-android.apk`（通用架构包，支持 `arm64-v8a` 真机与 `x86_64` 模拟器）。
-3. 下载同名的 `.apk.sha256` 文件校验安装包。例如，在两个文件所在的目录运行 `sha256sum -c tether-v0.1.2-android.apk.sha256`。v0.1.2 沿用 v0.1.1 的 Android Debug 签名，供测试使用。仅从本仓库下载。签名相同可覆盖安装，签名冲突时请先备份数据。
+2. 下载最新的 Android 安装包 `tether-v*-android.apk`（通用包）。仅用于 ARM64 真机时，可下载较小的 `tether-v*-arm64-v8a.apk`。
+3. 下载同名的 `.apk.sha256` 文件校验安装包。例如，在两个文件所在的目录运行 `sha256sum -c tether-v0.2.0-android.apk.sha256`。v0.2.0 沿用 v0.1.2 的 Android Debug 签名，供测试使用。仅从本仓库下载。签名相同可覆盖安装，签名冲突时请先备份数据。
 
 ### 2. 扫码配对与开始使用
 1. 确保电脑端 DSH 与 **DSH Tether** 插件已启动，并在电脑浏览器打开 `http://127.0.0.1:<DSH_WEB_PORT>/tether`。
@@ -140,6 +155,7 @@ export JAVA_HOME="/path/to/jdk17"
 export ANDROID_HOME="$HOME/Android/Sdk"
 cd android
 ./gradlew assembleRelease
+# 同时生成通用包与各 ABI 安装包可使用 ./gradlew assembleRelease -PtetherSplitApks
 # 输出路径: app/android/app/build/outputs/apk/release/app-release.apk
 ```
 

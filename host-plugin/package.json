@@ -1,6 +1,6 @@
 {
   "name": "dsh-native-bridge",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "DSH Tether — Host bridge plugin and Web pairing console for the Tether mobile client.",
   "license": "MIT",
   "repository": {
@@ -36,6 +36,7 @@
     "README.md",
     "test",
     "services",
+    "remote",
     "web"
   ],
   "engines": {
@@ -43,7 +44,7 @@
     "node": ">=18.17"
   },
   "scripts": {
-    "test": "node --test test/core.test.mjs test/phone-mcp.test.mjs test/reliability.test.mjs",
+    "test": "node --test test/core.test.mjs test/phone-mcp.test.mjs test/reliability.test.mjs test/remote.test.mjs",
     "test:host": "node --test test/host-routes.test.mjs",
     "test:contracts": "node --test test/dsh-version-contract.test.mjs"
   },

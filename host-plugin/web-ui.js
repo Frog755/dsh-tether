@@ -533,6 +533,28 @@ export function renderTetherWebUiHtml({ apiPrefix = '/api/companion/v1' } = {}) 
           </form>
 
           <details class="advanced">
+            <summary>DSH Remote 中继 · <span id="remoteStatus">未启用</span></summary>
+            <p class="hint">可选 · 使用 dsh.r2049.cn 账号，无需公网地址。手机端选择「DSH Remote」，登录同一账号，选择本机并输入上方 8 位配对码。</p>
+            <form id="remoteForm">
+              <div class="field" id="remoteCodeField">
+                <label for="remoteCode">官网一次性主机匹配码</label>
+                <input id="remoteCode" placeholder="XXXX-XXXX" maxlength="9" autocomplete="off" />
+              </div>
+              <details>
+                <summary>使用邮箱登录或续期</summary>
+                <div class="field"><label for="remoteEmail">DSH Remote 邮箱</label>
+                  <input id="remoteEmail" type="email" autocomplete="username" /></div>
+                <div class="field"><label for="remotePassword">密码</label>
+                  <input id="remotePassword" type="password" autocomplete="current-password" /></div>
+              </details>
+              <p id="remoteError" class="inline-error" role="alert"></p>
+              <div class="actions form-actions">
+                <button id="remoteToggle" class="btn" type="button" hidden>暂停</button>
+                <button id="remoteLogin" class="btn btn-primary" type="submit">连接中继</button>
+              </div>
+            </form>
+          </details>
+          <details class="advanced">
             <summary>高级网络配置</summary>
           <div class="agent-box">
             <p>证书、虚拟组网与中转服务由宿主配置。可复制说明交给 Agent 协助设置。</p>
@@ -726,6 +748,12 @@ export function renderTetherWebUiHtml({ apiPrefix = '/api/companion/v1' } = {}) 
       function renderState(data) {
         const previous = state;
         state = data;
+        const remote = data.remote;
+        $('remoteStatus').textContent = [remote.status, remote.name].filter(Boolean).join(' · ');
+        $('remoteToggle').hidden = !remote.registered;
+        $('remoteToggle').textContent = remote.enabled ? '暂停中继' : '恢复中继';
+        $('remoteCodeField').hidden = remote.registered;
+        $('remoteLogin').textContent = remote.registered ? '重新登录' : '连接中继';
         failures = 0;
         if (Number.isFinite(data.serverTime)) clockOffset = data.serverTime - Date.now();
         nextPoll = Date.now() + Math.min(5000, Math.max(1000, remainingMs()));
@@ -1037,6 +1065,31 @@ export function renderTetherWebUiHtml({ apiPrefix = '/api/companion/v1' } = {}) 
         }
       }
 
+      async function configureRemote(action) {
+        if (mutating || !state) return;
+        setMutating(true);
+        $('remoteError').textContent = '';
+        const values = action === 'login' ? {
+          code: $('remoteCode').value.trim().toUpperCase(),
+          email: $('remoteEmail').value.trim(),
+          password: $('remotePassword').value,
+        } : {};
+        $('remotePassword').value = $('remoteCode').value = '';
+        try {
+          renderState(await api('/web/remote', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'x-tether-action': 'remote' },
+            body: JSON.stringify({ action, ...values }),
+          }));
+        } catch (err) {
+          $('remoteError').textContent = err.message;
+        } finally { setMutating(false); }
+      }
+      $('remoteForm').addEventListener('submit', ev => {
+        ev.preventDefault();
+        void configureRemote('login');
+      });
+      $('remoteToggle').addEventListener('click', () => configureRemote(state.remote.enabled ? 'disable' : 'enable'));
       $('rotateBtn').addEventListener('click', rotateCode);
       $('refreshBtn').addEventListener('click', () => loadStatus(true));
       $('configForm').addEventListener('submit', saveConfig);

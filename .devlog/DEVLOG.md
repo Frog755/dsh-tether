@@ -151,3 +151,17 @@
 - **核心操作**　合入 r6、r7，Android 版本升至 0.1.2，版本码 3。同步 Expo、Gradle 与 npm 包元数据，修正下载校验说明。宿主插件仍为 0.1.1。
 - **结果**　应用类型检查、76 项应用测试、24 项插件测试、28 项宿主路由测试和 2 项合同测试通过。四架构通用包通过校验，在 Android 15 模拟器从 r7 覆盖升级并启动。沿用 v0.1.1 调试签名，供测试使用。
 - **关联文件**　`app/app.json`、`app/android/app/build.gradle`、`app/package.json`、`app/package-lock.json`、`README.md`。
+
+## [2026-12-28] 可选 DSH Remote 中继
+
+- **背景** 用户希望在没有公网地址时也能从手机连接电脑，并保留自建方式。
+- **主要操作** 增加独立的账号设备登记、网关发现、Noise IK、RPC 和事件传输。在电脑控制台提供暂停与恢复，在 App 添加设备页提供账号登录、主机选择和 Tether 配对。
+- **影响结果** 默认不连接托管服务。上游单账号服务联调、协议向量、双版本契约和本机控制台切换均已验证。
+- **关联文件** `host-plugin/remote/`、`host-plugin/index.js`、`app/src/core/remote.ts`、`app/src/components/RemotePairing.tsx`、`README.md`。
+
+## [2026-12-29] Tether 0.2.0 Android 升级与中继验证
+
+- **背景** 模拟器联调和分发使用不同的服务地址，Gradle 默认只跟踪应用内的脚本。
+- **主要操作** 把共享的 `host-plugin/remote` 加入打包任务输入，重建通用包与 ARM64 包，核对内嵌服务地址、架构和签名。
+- **影响结果** 类型检查、78 项应用测试、28 项插件测试、28 项宿主路由测试和两个版本的契约测试通过。Android 15 模拟器在独立测试服务上通过第二台主机配对、实时消息、重启和中继恢复验证。通用包从 0.1.2 覆盖升级后保留设备，扫码和中继入口均可用。
+- **关联文件** `app/android/app/build.gradle`、`app/metro.config.js`、`app/test/remote.test.ts`、`host-plugin/test/remote.test.mjs`。

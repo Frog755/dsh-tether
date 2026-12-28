@@ -1,3 +1,4 @@
+import { isRemote } from './remote.ts';
 import type {
   AppPreferences,
   FontScalePreset,
@@ -51,12 +52,12 @@ export function sanitizeProfiles(raw: unknown): HostProfile[] {
         && typeof item === 'object'
         && typeof (item as HostProfile).instanceId === 'string'
         && Boolean((item as HostProfile).instanceId.trim())
-        && Boolean(sanitizeInviteUrl((item as HostProfile).baseUrl))
+        && (isRemote((item as HostProfile).baseUrl) || Boolean(sanitizeInviteUrl((item as HostProfile).baseUrl)))
         && typeof (item as HostProfile).deviceId === 'string'
       );
     })
     .map(profile => {
-      const rawEndpoints = getProfileEndpoints(profile).filter(ep => sanitizeInviteUrl(ep.url));
+      const rawEndpoints = getProfileEndpoints(profile).filter(ep => isRemote(ep.url) || sanitizeInviteUrl(ep.url));
       const bootstrap = getBootstrapEndpoints(profile.instanceId);
       const endpoints =
         bootstrap.length > 0

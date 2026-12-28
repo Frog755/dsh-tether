@@ -1,0 +1,100 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { randomBytes, randomUUID } from 'node:crypto'
+import { Account, gatewayUrl, SERVER } from '../remote/account.js'
+import { Channel, envelope } from '../remote/channel.js'
+import { parseWireJson } from '../remote/codec.js'
+import { serveChannel, remotePeer } from '../remote/host.js'
+import { base64, x25519Keygen } from '../remote/vendor.js'
+
+function identity(role, start) {
+  const bytes = offset => Uint8Array.from({ length: 32 }, (_, i) => offset + i)
+  const pair = x25519Keygen(() => bytes(start))
+  const device = { deviceId: 'noise-vector-' + role, role, identityKey: base64.encode(pair.publicKey) }
+  return { state: { device, privateKey: base64.encode(pair.secretKey) }, rng: () => bytes(start + 64) }
+}
+
+function pair() {
+  const client = identity('client', 0)
+  const host = identity('host', 32)
+  const outgoing = [], incoming = []
+  const id = 'noise-vector-connection'
+  const tx = new Channel(client, host.state.device, id, (_, p) => outgoing.push(p))
+  const rx = new Channel(host, client.state.device, id, (_, p) => incoming.push(p))
+  return { tx, rx, outgoing, incoming }
+}
+
+test('upstream v1 Noise IK vector (ds-harness-remote packages/protocol/fixtures/crypto/v1)', () => {
+  const { tx } = pair()
+  const buf = new Uint8Array(256)
+  const n = tx.handshake.writeMessage(Buffer.from('client-init'), buf)
+  assert.equal(base64.encode(buf.slice(0, n)), 'eaYx7t4b-cmPEgMs3q3Q56B5OY_HhriMyEbsia-FpRp-kjJIiJmQmwjR-nKoDj1SL3vwITlzJcTi-x6Vk919oaRIWCFMjsMQmpXAzkidWgV1MTVaK2PLopKyb8sR-tY1Foz-zbR5aoVUwtc')
+  const response = base64.decode('Z13VdO13iTELPS52gfN5C0ZsdzsVIf7PNld5WDcepS_C2QNpZJIbEbA4SFnxGH_ZLHRrScqJPg8')
+  const size = tx.handshake.readMessage(response, buf)
+  assert.equal(new TextDecoder().decode(buf.slice(0, size)), 'host-ack')
+  assert.equal(base64.encode(tx.handshake.finalize().sendVec(Buffer.from('client transport 0'))),
+    'sG_tz-hUa8eiulwCZPVQoe-Pg0FsJ-AN7VvOtq724CfMNw')
+})
+
+test('encrypted multi-frame Tether request, restricted dispatch, replay rejection', async () => {
+  const { tx, rx, outgoing, incoming } = pair()
+  tx.write(1)
+  rx.accept(outgoing.shift(), true)
+  tx.accept(incoming.shift(), false)
+  let calls = 0
+  serveChannel(rx, async (req, res) => {
+    assert.equal(req[remotePeer], 'noise-vector-client')
+    assert.equal(req.headers.authorization, 'Bearer sample')
+    assert.equal(req.socket, undefined)
+    for await (const chunk of req) assert.equal(chunk, '中文'.repeat(32000))
+    calls++
+    res.writeHead(200)
+    res.end('ok')
+  })
+  const message = path => envelope(randomUUID(), 'rpc.request', {
+    method: 'tether.request', params: { path, method: 'POST', authorization: 'Bearer sample', body: '中文'.repeat(32000) },
+  })
+  tx.post(message('/api/companion/v1/sessions'))
+  assert.ok(outgoing.length > 1)
+  assert.ok(!JSON.stringify(outgoing).includes('Bearer'))
+  const first = outgoing[0]
+  for (const p of outgoing.splice(0)) rx.receive(p)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(calls, 1)
+  tx.onmessage = m => assert.equal(m.payload.result.status, 200)
+  tx.receive(incoming.shift())
+  tx.post(message('https://example.org'))
+  for (const p of outgoing) rx.receive(p)
+  tx.onmessage = m => assert.equal(m.payload.result.status, 400)
+  tx.receive(incoming.shift())
+  assert.equal(calls, 1)
+  assert.throws(() => rx.receive(first))
+})
+
+test('validate gateway origin pairing and duplicate JSON keys', () => {
+  const direct = gatewayUrl(SERVER, { lane: 'standard' })
+  assert.equal(direct, 'wss://dsh.r2049.cn/ws/v1/connect')
+  assert.throws(() => gatewayUrl(SERVER, { lane: 'pro', apiBaseUrl: 'https://example.org', deviceWsUrl: direct }))
+  assert.throws(() => parseWireJson('{"v":1,"v":2}'))
+})
+
+test('concurrent refresh is serialized and a changed peer key cannot replace a local pin', async () => {
+  const matching = { deviceId: randomUUID(), membershipId: 'member', identityKey: base64.encode(randomBytes(32)), role: 'host' }
+  const account = new Account({ role: 'client', uuid: randomUUID, rng: randomBytes, save: async () => {} })
+  let refreshes = 0
+  const tokens = { accessToken: randomUUID(), refreshToken: randomUUID(),
+    accessTokenExpiresAt: Date.now() + 3600000, refreshTokenExpiresAt: Date.now() + 86400000 }
+  account.api = async path => {
+    if (path === 'auth/login') return { token: 'temporary' }
+    if (path === 'devices/register') return { ...tokens, accessTokenExpiresAt: 1 }
+    if (path === 'auth/refresh') { refreshes++; return tokens }
+    return matching
+  }
+  await account.login({ email: 'test', password: 'not-stored', name: 'test' })
+  assert.ok(!JSON.stringify(account.state).includes('not-stored'))
+  await Promise.all([account.token(), account.token()])
+  assert.equal(refreshes, 1)
+  await account.verify(matching.deviceId)
+  matching.identityKey = base64.encode(randomBytes(32))
+  await assert.rejects(account.verify(matching.deviceId), /公钥/)
+})
