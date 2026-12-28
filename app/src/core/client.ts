@@ -1,4 +1,5 @@
-import { consumeSseStream, consumeSseWithXhr } from './sse.ts';
+import { isRemote, remoteFetch } from './remote.ts';
+import { SseParser, consumeSseStream, consumeSseWithXhr } from './sse.ts';
 import type { ChannelHealthLedger } from './channelHealth.ts';
 import { DEFAULT_ROUTE_PREFIX } from './types.ts';
 import type {
@@ -48,6 +49,7 @@ export class BridgeApiError extends Error {
 
 export function normalizeBaseUrl(raw: string): string {
   let trimmed = raw.trim().replace(/\/+$/, '');
+  if (isRemote(trimmed)) return trimmed;
   if (!/^https?:\/\//i.test(trimmed)) {
     trimmed = `https://${trimmed}`;
   }
@@ -358,6 +360,7 @@ export function isQuickTunnelUrl(url: string): boolean {
 
 /** Suggest a clean, vendor-neutral category label when auto-importing or when left blank. */
 export function suggestEndpointLabel(url: string): string {
+  if (isRemote(url)) return 'DSH Remote';
   try {
     const normalized = normalizeBaseUrl(url);
     const parsed = new URL(normalized);
@@ -387,7 +390,7 @@ export function endpointsFromHostRoutes(
   if (routes) {
     if (routes.lan) rawList.push({ url: routes.lan, label: '局域网', source: 'auto' });
     if (routes.easytier) rawList.push({ url: routes.easytier, label: '虚拟组网', source: 'auto' });
-    if (routes.relay) rawList.push({ url: routes.relay, label: '服务器中转', source: 'auto' });
+    if (routes.relay) rawList.push({ url: routes.relay, label: isRemote(routes.relay) ? 'DSH Remote' : '服务器中转', source: 'auto' });
     if (routes.tunnel) rawList.push({ url: routes.tunnel, label: '公网隧道', source: 'auto' });
   }
   if (fallbackUrl) {
@@ -642,6 +645,7 @@ export async function probeAllEndpoints(
 }
 
 export function inferRouteKind(url: string): RouteKind {
+  if (isRemote(url)) return 'relay';
   try {
     const host = new URL(normalizeBaseUrl(url)).hostname;
     if (/^10\./.test(host)) return 'easytier';
@@ -800,7 +804,7 @@ export class DshBridgeClient {
     const effectiveTimeoutMs = timeoutMs ?? (isWrite ? (budgets?.writeGraceMs ?? 30_000) : (budgets?.requestMs ?? 15_000));
     const maxAttempts = !isWrite && suffix !== 'instance' && suffix !== 'pair' ? 2 : 1;
 
-    let response!: Response;
+    let response!: Pick<Response, 'status' | 'ok' | 'text'>;
     let text = '';
     let latencyMs = 0;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -820,12 +824,15 @@ export class DshBridgeClient {
 
       const startedAt = Date.now();
       try {
-        response = await this.fetchImpl(url, {
+        const options = {
           method,
           headers,
           ...(body === undefined ? {} : { body: JSON.stringify(body) }),
           signal: ctrl.signal,
-        });
+        };
+        response = isRemote(this.baseUrl)
+          ? await remoteFetch(this.baseUrl, url, options)
+          : await this.fetchImpl(url, options);
         text = await response.text();
         if (ctrl.signal.aborted) throw new Error('请求已取消');
         latencyMs = Date.now() - startedAt;
@@ -1396,6 +1403,15 @@ export class DshBridgeClient {
       onMessage(event, data);
     };
     try {
+      if (isRemote(this.baseUrl)) {
+        const parser = new SseParser();
+        const response = await remoteFetch(this.baseUrl, url, { headers, signal }, chunk => {
+          for (const msg of parser.push(chunk)) handleMessage(msg.event, msg.data);
+        });
+        if (!response.ok) throw new BridgeApiError(response.status, errorCode, errorLabel);
+        for (const msg of parser.flush()) handleMessage(msg.event, msg.data);
+        return;
+      }
       // On React Native Hermes, fetch().body is not a streaming ReadableStream;
       // prefer XHR incremental delivery unless caller injected a mock fetchImpl.
       if (!this.hasCustomFetch && typeof XMLHttpRequest === 'function') {

@@ -1,0 +1,11 @@
+{
+  "name": "remote-deps",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {"build": "node build.mjs"},
+  "dependencies": {
+    "@lukeburns/clatterjs": "1.0.0",
+    "@scure/base": "2.0.0",
+    "esbuild": "0.25.12"
+  }
+}

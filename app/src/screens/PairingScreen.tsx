@@ -1,3 +1,4 @@
+import { RemotePairing } from '../components/RemotePairing.tsx';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
@@ -518,6 +519,12 @@ export function PairingScreen({
               <Text style={{ color: theme.text, fontSize: 14, fontWeight: '600' }}>粘贴链接</Text>
             </TouchableOpacity>
           </View>
+
+          <RemotePairing theme={theme} busy={busy} pair={(host, code) => {
+            const target = { ...EMPTY_FORM, baseUrl: 'dshremote://' + host.deviceId, pairingCode: code, label: host.name };
+            setForm(target);
+            void performPair(target);
+          }} />
 
           {/* Pending incomplete pairing retry notice (no internal protocol jargon) */}
           {hasPendingRetry && !busy ? (

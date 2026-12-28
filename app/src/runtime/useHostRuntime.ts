@@ -1,5 +1,6 @@
+import { isRemote } from '../core/remote.ts';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { DshBridgeClient, inferRouteKind } from '../core/client.ts';
+import { DshBridgeClient, getProfileEndpoints, inferRouteKind } from '../core/client.ts';
 import { ChannelHealthLedger } from '../core/channelHealth.ts';
 import { reorderProfiles } from '../core/storage.ts';
 import type {
@@ -481,6 +482,16 @@ export function useHostRuntime({
 
   const handlePaired = useCallback(
     async (profile: HostProfile, deviceToken: string) => {
+      const existing = profilesRef.current.find(p => p.instanceId === profile.instanceId);
+      if (existing && (isRemote(profile.baseUrl) || getProfileEndpoints(existing).some(ep => isRemote(ep.url)))) {
+        const endpoints = getProfileEndpoints(existing);
+        for (const ep of getProfileEndpoints(profile)) {
+          if (!endpoints.some(saved => saved.url === ep.url)) endpoints.push(ep);
+        }
+        const active = endpoints.find(ep => ep.url === profile.baseUrl);
+        if (active) active.enabled = true;
+        profile = { ...profile, label: existing.label, endpoints, activeEndpointId: active?.id, routeMode: existing.routeMode };
+      }
       const next = [
         ...profilesRef.current.filter(p => p.instanceId !== profile.instanceId),
         profile,
