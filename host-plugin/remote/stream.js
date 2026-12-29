@@ -106,7 +106,7 @@ export async function negotiate(channel, uuid) {
   }
   try {
     const description = await rpc('harness.transport.describe', {})
-    // v0.2.0 Tether hosts return their empty 400 response to unknown RPCs.
+    // Built-in Tether hosts return this response; no separate plugin grant is needed.
     if (description?.status === 400 && description.body === '') return channel
     if (!description?.capabilities?.includes('plugin.stream.v1')) {
       throw new Error('请更新电脑的 ds-harness-remote 插件并允许 DSH Tether')

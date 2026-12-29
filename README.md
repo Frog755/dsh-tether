@@ -10,10 +10,17 @@
 
 如果没有公网地址，可以让电脑和手机主动连接 [DSH Remote](https://dsh.r2049.cn)。该功能默认关闭。继续使用原来的扫码配对、局域网、虚拟组网、自建 HTTPS 中转或公网隧道时，无需 DSH Remote 账号。
 
-手机使用 **Tether 0.2.2**，电脑可继续使用 DSH Tether 0.2.1。电脑端使用 Node.js 22.13+。先在电脑上选择一种连接方式，再用手机配对。
+### 电脑端：只安装 DSH Tether
 
-- **已安装 ds-harness-remote**（已验证 0.6.13）：在 Remote 侧栏登录，在「设置 → 第三方插件授权」中为 DSH Tether（`dsh-native-bridge`）只允许 `stream tether/companion`。无需另行登记独立中继。可以在这里撤销授权。
-- **独立中继**：打开本机的 `http://127.0.0.1:<DSH_WEB_PORT>/tether`，展开「DSH Remote 连接 → 独立中继」，选择平台并在浏览器中授权。也可输入官网的一次性主机匹配码（`XXXX-XXXX`）或邮箱密码，点击「连接中继」。独立登记会占用一个设备名额，可以随时暂停或恢复。自建 HTTPS 中转地址可保持原值。
+DSH Remote 的账号登录、设备登记和加密中继已内置在 **DSH Tether**，无需再安装 `ds-harness-remote`，也无需第三方插件授权。
+
+1. 从 [Releases](https://github.com/Frog755/dsh-tether/releases/latest) 下载 `tether-v*-host-plugin.zip`，解压后安装其中的 `host-plugin/`（也可使用本仓库的同名目录）。完整依赖已随包提供，无需 `npm install`。
+2. 在 DSH Web 打开「设置 → Tether 手机端」，或本机 `http://127.0.0.1:<DSH_WEB_PORT>/tether`。
+3. 在直接显示的 **DSH Remote** 区域选择平台，点击授权链接在浏览器完成登录。页面显示「在线」后，即可在手机上连接。也支持官网一次性主机匹配码和邮箱密码。
+
+Remote 需要电脑运行 Node.js **22.13+**。此电脑占用一个 Remote 设备名额；暂停后保留设备身份，恢复或重启无需重新配对。
+
+**已安装两个插件的用户**：原 Remote 插件连接仍兼容，可继续使用原账号和 `stream tether/companion` 授权。改用 Tether 内置 Remote 时，首次会另外登记一台电脑，先确认账号有空余名额；手机给原电脑添加这条新线路并验证可用后，可停用旧 Remote 插件，并在官网移除旧登记。只用于 Tether 的新安装直接使用内置连接即可。
 
 ### 在手机上连接电脑
 
@@ -34,7 +41,7 @@
 
 采用 [ds-harness-remote v1](https://github.com/liguobao/ds-harness-remote/blob/92d6850/docs/protocol.md) 的设备注册、账号授权、网关发现、Control WebSocket 中继和 Noise IK。首次连接依赖服务端提供的设备公钥，随后在两端固定公钥。服务商可见账号、设备信息、在线状态及流量元数据。Tether 配对码、请求、响应与事件均在加密通道内传输。登录密码和网页登录令牌不写入 Tether 存储，设备凭据和私钥保存在 DSH 凭据库及 Android SecureStore 中。
 
-手机通过 `plugin.stream.v1` 访问已授权的 DSH Tether 端点，也可连接独立中继。两种方式都需要电脑安装 DSH Tether，由它校验配对码和设备凭据，处理 `tether.request`、`tether.cancel` 和 `tether.data`。当前使用兼容的 Control Relay 路径，每条加密消息上限 4 MiB。手机工具的原生后台 MCP 连接仍需原有 HTTP(S) 通道。上游协议与依赖授权见 `host-plugin/remote/`。重建随包依赖可在 `scripts/remote-deps` 中执行 `npm ci && npm run build`。
+手机直接连接 Tether 内置 Remote；已有独立 Remote 插件的电脑仍可通过 `plugin.stream.v1` 访问已授权的 DSH Tether 端点。由 Tether 校验配对码和设备凭据，处理 `tether.request`、`tether.cancel` 和 `tether.data`。当前使用兼容的 Control Relay 路径，每条加密消息上限 4 MiB。手机工具的原生后台 MCP 连接仍需原有 HTTP(S) 通道。上游协议与依赖授权见 `host-plugin/remote/`。重建随包依赖可在 `scripts/remote-deps` 中执行 `npm ci && npm run build`。
 
 ## 核心优势
 
@@ -83,7 +90,9 @@
 
 ### 2. 安装与挂载插件
 
-克隆仓库到本机（或单独拷贝 `host-plugin/` 目录）：
+推荐下载 Release 的 `tether-v*-host-plugin.zip` 并解压，内含 `host-plugin/`、初始化脚本与说明。只安装 **DSH Tether** 即包含 Remote 登录和连接能力。
+
+也可克隆仓库到本机（或单独拷贝 `host-plugin/` 目录）：
 
 ```bash
 git clone https://github.com/Frog755/dsh-tether.git
@@ -143,7 +152,7 @@ Web 控制台专为日常简单操作设计（仅限本机 loopback 访问）：
 ### 1. 下载与安装
 1. 前往本仓库的 **[GitHub Releases](https://github.com/Frog755/dsh-tether/releases/latest)** 页面。
 2. 下载最新的 Android 安装包 `tether-v*-android.apk`（通用包）。仅用于 ARM64 真机时，可下载较小的 `tether-v*-arm64-v8a.apk`。
-3. 下载同名的 `.apk.sha256` 文件校验安装包。例如，在两个文件所在的目录运行 `sha256sum -c tether-v0.2.2-android.apk.sha256`。v0.2.2 沿用 v0.2.1 的 Android Debug 签名，供测试使用。仅从本仓库下载。签名相同可覆盖安装，签名冲突时请先备份数据。
+3. 下载同名的 `.apk.sha256` 文件校验安装包。例如，在两个文件所在的目录运行 `sha256sum -c tether-v0.2.3-android.apk.sha256`。v0.2.3 沿用 v0.2.2 的 Android Debug 签名，供测试使用。仅从本仓库下载。签名相同可覆盖安装，签名冲突时请先备份数据。
 
 ### 2. 扫码配对与开始使用
 1. 确保电脑端 DSH 与 **DSH Tether** 插件已启动，并在电脑浏览器打开 `http://127.0.0.1:<DSH_WEB_PORT>/tether`。

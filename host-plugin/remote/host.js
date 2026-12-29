@@ -106,8 +106,18 @@ export async function createRemoteHost(credentials, name, dispatch) {
   void start(generation)
   return {
     stop() { disposed = true; stop() },
-    info: () => ({ enabled: Boolean(account.state?.enabled), registered: !!account.state, status, name: account.state?.device.name }),
+    info: () => ({ enabled: Boolean(account.state?.enabled), registered: !!account.state,
+      supported: typeof WebSocket !== 'undefined',
+      status: typeof WebSocket === 'undefined' ? '需要 Node.js 22.13 或以上' : status,
+      name: account.state?.device.name }),
     async configure({ action, code, email, password, provider, attempt }) {
+      if (action === 'cancel') {
+        if (loginSession?.attempt === attempt) loginSession = undefined
+        return { cancelled: true }
+      }
+      if (['start', 'poll', 'login', 'enable'].includes(action) && typeof WebSocket === 'undefined') {
+        throw new Error('DSH Remote 需要 Node.js 22.13 或以上')
+      }
       if (action === 'providers') return { items: await account.providers() }
       if (action === 'start') {
         loginSession = { ...await account.startLogin(provider), attempt: randomUUID() }
@@ -115,9 +125,9 @@ export async function createRemoteHost(credentials, name, dispatch) {
       }
       if (action === 'poll') {
         if (!loginSession || attempt !== loginSession.attempt) throw new Error('DSH Remote 请重新选择登录平台')
-        if (!await account.pollLogin(loginSession, 'Tether · ' + name, () => !disposed)) return { pending: true }
+        if (!await account.pollLogin(loginSession, 'Tether · ' + name,
+          () => !disposed && loginSession?.attempt === attempt)) return { pending: true }
       } else if (action === 'login') {
-        if (typeof WebSocket === 'undefined') throw new Error('请使用 Node.js 22 或更高版本')
         await account.login({ name: 'Tether · ' + name, code, email, password })
       } else if (account.state && (action === 'disable' || action === 'enable')) {
         await account.update(state => ({ ...state, enabled: action === 'enable' }))

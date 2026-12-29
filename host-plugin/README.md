@@ -24,7 +24,7 @@ http://127.0.0.1:<DSH_WEB_PORT>/tether
 Web 控制台只保留用户最常使用的基础操作（全部接口严格限制 loopback 访问）：
 - **扫码配对**：直接展示可扫码的 SVG 二维码（内含多路线与 TLS 指纹）、8 位配对码倒计时、一键刷新配对码与复制配对链接。
 - **基础配置**：设置设备显示名称、配对码有效期（1 / 3 / 5 / 10 分钟）、可选的公网中转 HTTPS 地址，保存后立即生效并持久化。
-- **DSH Remote 中继（可选）** 使用 Node.js 22.13+。已安装 ds-harness-remote（已验证 0.6.13）时，在 Remote 侧栏登录，在第三方插件授权中只为 `dsh-native-bridge` 允许 `stream tether/companion`。也可在本机 `/tether` 的「DSH Remote 连接 → 独立中继」使用平台授权、主机匹配码或邮箱密码独立登记。手机使用 Tether 0.2.2，在「设备与网络线路」的已有电脑下点「添加连接线路 → DSH Remote」，或在新设备配对页登录。选择同一账号下的电脑并输入 `/tether` 显示的 8 位数字配对码。详见[项目说明](https://github.com/Frog755/dsh-tether#使用-dsh-remote-中继可选)。
+- **内置 DSH Remote**：只安装本插件即可。使用 Node.js 22.13+，在本机 `/tether` 的 **DSH Remote** 区域选择平台并在浏览器授权，或使用官网主机匹配码、邮箱密码。显示「在线」后，手机登录同一账号，选择电脑并输入 8 位配对码。无需另装 `ds-harness-remote` 或配置第三方插件授权。手机已有电脑可点「添加连接线路 → DSH Remote」。已有独立 Remote 插件的连接保持兼容；迁移步骤见[项目说明](https://github.com/Frog755/dsh-tether#使用-dsh-remote-中继可选)。
 - **已配对设备管理**：查看已配对手机列表，随时一键撤销设备权限。
 
 ---
