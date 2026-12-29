@@ -140,7 +140,7 @@ export function RemotePairing({ theme, busy, pair, routeFor, savedUrls }: Props)
           {button('取消授权并返回', () => setSession(undefined))}
         </> : !hosts ? <>
           <Text style={heading}>{useEmail ? '使用邮箱登录' : '选择登录平台'}</Text>
-          <Text style={hint}>在电脑的 Remote 插件登录，再用同一账号登录手机。平台授权将在浏览器中完成。</Text>
+          <Text style={hint}>在电脑「Tether 手机端 → DSH Remote」登录，再用同一账号登录手机。只需安装 DSH Tether，平台授权将在浏览器中完成。</Text>
           {!useEmail ? <>
             <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
               {providers.map(provider => (
@@ -161,7 +161,7 @@ export function RemotePairing({ theme, busy, pair, routeFor, savedUrls }: Props)
           </>}
         </> : <>
           <Text style={heading}>{routeFor ? '选择同一台电脑' : '选择电脑'}</Text>
-          {!hosts.length && !error && <Text style={hint}>尚未发现电脑，请确认电脑的 Remote 插件已登录同一账号。</Text>}
+          {!hosts.length && !error && <Text style={hint}>尚未发现电脑，请在电脑 Tether 的 DSH Remote 中登录同一账号，并确认显示「在线」。</Text>}
           {hosts.map(host => (
             <TouchableOpacity key={host.deviceId} disabled={!host.online || busy || loading} onPress={() => { select(host); setCode(''); }}
               style={{ padding: 12, borderRadius: 10, borderWidth: 1, backgroundColor: selected === host ? theme.accentSoft : theme.surface,
@@ -171,7 +171,7 @@ export function RemotePairing({ theme, busy, pair, routeFor, savedUrls }: Props)
           ))}
           {selected && <>
             {known ? <Text style={hint}>这条线路已保存，验证连通后即可使用。</Text> : <>
-            <Text style={hint}>首次连接请在电脑 Remote 设置的「第三方插件授权」中允许 DSH Tether，再打开电脑的 /tether 页面查看配对码。独立中继可直接配对。</Text>
+            <Text style={hint}>打开电脑 Tether（/tether）查看 8 位配对码。使用内置 Remote 可直接配对；沿用单独安装的 Remote 插件时，需先在其「第三方插件授权」中允许 DSH Tether。</Text>
             <TextInput style={field} accessibilityLabel="Tether 8 位配对码" placeholder="Tether 8 位配对码" placeholderTextColor={theme.textSecondary}
               keyboardType="number-pad" maxLength={8} value={code} onChangeText={v => setCode(v.replace(/\D/g, ''))} />
             </>}
