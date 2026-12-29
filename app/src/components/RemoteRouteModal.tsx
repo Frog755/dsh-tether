@@ -47,10 +47,10 @@ export function RemoteRouteModal({ theme, profile, onVerified, onClose }: Props)
     <Modal visible transparent animationType="fade" onRequestClose={() => { if (!busy) onClose(); }}>
       <ScrollView style={{ backgroundColor: theme.overlay }} keyboardShouldPersistTaps="handled"
         contentContainerStyle={{ flexGrow: 1, justifyContent: 'center', padding: 18 }}>
-        <View style={{ backgroundColor: theme.surface, borderRadius: 18, padding: 14, gap: 12 }}>
+        <View style={{ backgroundColor: theme.surface, borderRadius: 24, padding: 20, gap: 12 }}>
           <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
             <Text style={{ color: theme.text, fontSize: 18, fontWeight: '700' }}>DSH Remote</Text>
-            <TouchableOpacity accessibilityRole="button" disabled={busy} onPress={onClose} style={{ padding: 10 }}>
+            <TouchableOpacity accessibilityRole="button" disabled={busy} onPress={onClose} style={{ paddingHorizontal: 14, minHeight: 48, justifyContent: 'center', borderRadius: 14, backgroundColor: theme.surfaceAlt }}>
               <Text style={{ color: busy ? theme.textMuted : theme.accent }}>取消</Text>
             </TouchableOpacity>
           </View>

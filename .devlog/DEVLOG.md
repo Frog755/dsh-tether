@@ -187,3 +187,17 @@
 - **核心操作**：将内置 Remote 平台登录提升为控制台独立卡片，点击后才加载登录平台，补充重试和服务器端取消授权、运行时版本提示；手机同步为只安装 Tether 的引导。默认本机新安装可自动生成独立配对密钥，仅回环时隐藏手机无法使用的扫码链接。提供完整宿主 ZIP 生成脚本，保留旧独立插件连接。
 - **影响/结果**：Chrome 一次性账号授权与仅加载 Tether 的配对、会话、中文 SSE、取消、鉴权、控制台隔离、暂停恢复、重启复用原身份和配对、撤销测试通过；桌面和 390px 控制台无脚本错误或横向溢出。默认密钥、环境变量部署及密钥丢失回归验证通过。类型检查和 154 项测试通过，包含 DSH 0.2.2-rc.3 与 0.3.0-rc.4 契约。
 - **关联文件**：`host-plugin/web-ui.js`、`host-plugin/remote/host.js`、`host-plugin/test/builtin-remote.test.mjs`、`app/src/components/RemotePairing.tsx`、`scripts/package-host.py`、`README.md`。
+
+## [2026-12-29] Tether 手机恢复 Remote 登录与线路验证
+
+- **背景** 手机有登录记录，但刷新凭据返回 401。GitHub 授权成功后，恢复原设备授权返回 404。原版只提示请求失败，重复登录会回到同一步。现场响应未能区分服务端缺少接口和缺少原记录。
+- **主要操作** 对只读请求限制一次刷新重试，显示失败阶段。恢复 404 后允许用户明确确认并重新登录登记，复用本机身份及固定公钥。测速超时回收无其他请求的失效通道。更新登录、设备与设置的深浅色主题和系绳图标，增加本地构建后缀。
+- **验证** 类型检查和 164 项测试通过，包含两版 DSH 契约。ARM64 同签名覆盖原 0.2.3 后完成 GitHub 登录和登记，两套内置 Remote 均通过原设备鉴权。冷启动后再次测速，两套仍以 DSH Remote 为当前线路。配对集合未变，临时验证记录均已撤销。未推送、合并或发布。
+- **关联文件** `host-plugin/remote/account.js`、`host-plugin/remote/client.js`、`app/src/components/RemotePairing.tsx`、`app/src/screens/DevicesScreen.tsx`、`app/src/theme.ts`、`app/assets/`、`app/android/app/`。
+
+## [2026-12-29] Tether 0.2.4 发布准备
+
+- **背景** 真机已验证恢复登录和两套内置 Remote 线路，需要支持原版本覆盖升级。
+- **主要操作** 合入登录、通道、界面和系绳图标改动。同步应用、宿主与共享协议客户端版本，Android 版本码升至 8。补充旧设备恢复说明。
+- **验证** 发布前复查手机类型、应用及插件测试、宿主路由和两版 DSH 契约。正式包使用原签名，按架构提供下载。
+- **关联文件** `README.md`、`app/app.json`、`app/android/app/build.gradle`、`app/package.json`、`host-plugin/remote/account.js`、`host-plugin/package.json`。

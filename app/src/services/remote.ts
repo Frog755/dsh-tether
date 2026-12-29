@@ -26,10 +26,11 @@ const getService = () => service ??= createService().catch(error => { service = 
 
 installRelay(async (...args) => (await getService()).client.request(...args));
 
-export async function remoteHosts(login?: { email: string; password: string }): Promise<RemoteHost[] | null> {
+export async function remoteHosts(login?: { email: string; password: string; enroll?: boolean; active?: () => boolean }): Promise<RemoteHost[] | null> {
   const { account, client } = await getService();
   if (login) {
-    await account.login({ ...login, name: 'Tether Android' });
+    await account.login({ email: login.email, password: login.password, name: 'Tether Android' },
+      { enroll: login.enroll, active: login.active });
     client.close();
   }
   if (!account.state) return null;
@@ -47,9 +48,9 @@ export async function startRemoteLogin(provider: Provider): Promise<LoginSession
   return (await getService()).account.startLogin(provider.id);
 }
 
-export async function pollRemoteLogin(session: LoginSession, active: () => boolean): Promise<boolean> {
+export async function pollRemoteLogin(session: LoginSession, active: () => boolean, enroll = false): Promise<boolean> {
   const { account, client } = await getService();
-  if (!active() || !await account.pollLogin(session, 'Tether Android', active)) return false;
+  if (!active() || !await account.pollLogin(session, 'Tether Android', active, enroll)) return false;
   client.close();
   return true;
 }

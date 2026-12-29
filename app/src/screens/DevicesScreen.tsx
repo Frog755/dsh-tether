@@ -43,7 +43,7 @@ import type { AppTheme } from '../theme.ts';
 import { ActionSheetModal, TextPromptModal, type SheetAction } from '../components/ActionSheet.tsx';
 import { DshIcon } from '../components/DshIcon.tsx';
 import { RemoteRouteModal } from '../components/RemoteRouteModal.tsx';
-import { isRemote } from '../core/remote.ts';
+import { isRemote, probeFailureLabel } from '../core/remote.ts';
 import { attachRemoteRoute } from '../core/remoteRoute.ts';
 import { loadDeviceToken } from '../services/secureStore.ts';
 
@@ -118,6 +118,7 @@ export function DevicesScreen({
   const [probeStates, setProbeStates] = useState<Record<string, ProbeState>>({});
   const [probingEpMap, setProbingEpMap] = useState<Record<string, boolean>>({});
   const [expandedChannels, setExpandedChannels] = useState<Record<string, boolean>>({});
+  const [menuId, setMenuId] = useState<string | null>(null);
   const [renameTarget, setRenameTarget] = useState<HostProfile | null>(null);
   const [addTarget, setAddTarget] = useState<HostProfile | null>(null);
   const [remoteTarget, setRemoteTarget] = useState<HostProfile | null>(null);
@@ -651,6 +652,29 @@ export function DevicesScreen({
 
   const anyProbing = Object.values(probeStates).some(s => s.pending);
 
+  const menuIndex = profiles.findIndex(p => p.instanceId === menuId);
+  const target = profiles[menuIndex];
+  const hostActions: SheetAction[] = [];
+  if (target) {
+    hostActions.push(
+      { icon: 'Edit', label: '重命名设备', onPress: () => setRenameTarget(target) },
+      { icon: 'Copy', label: '复制当前线路地址', onPress: () => copyAddress(target) },
+    );
+    if (onReorderHosts && menuIndex > 0) {
+      hostActions.push({ label: '上移设备', onPress: () => onReorderHosts(menuIndex, menuIndex - 1) });
+    }
+    if (onReorderHosts && menuIndex < profiles.length - 1) {
+      hostActions.push({ label: '下移设备', onPress: () => onReorderHosts(menuIndex, menuIndex + 1) });
+    }
+    hostActions.push({
+      icon: 'Trash', label: '解绑此设备', destructive: true,
+      onPress: () => Alert.alert('解绑设备', `确定解绑「${target.label}」吗？解绑后需重新配对。`, [
+        { text: '取消', style: 'cancel' },
+        { text: '确认解绑', style: 'destructive', onPress: () => onRevokeHost(target) },
+      ]),
+    });
+  }
+
   return (
     <View style={[styles.container, { backgroundColor: theme.bg }]}>
       <View style={[styles.header, { backgroundColor: theme.bg, borderBottomColor: theme.divider }]}>
@@ -684,7 +708,7 @@ export function DevicesScreen({
       </View>
 
       <ScrollView contentContainerStyle={styles.scrollContent}>
-        {profiles.map((p, hostIdx) => {
+        {profiles.map(p => {
           const isActive = p.instanceId === activeProfile.instanceId;
           const endpoints = getProfileEndpoints(p);
           const mode = normalizeRouteMode(p.routeMode);
@@ -706,10 +730,10 @@ export function DevicesScreen({
           return (
             <View
               key={p.instanceId}
-              style={[styles.card, { backgroundColor: theme.surface, borderColor: theme.border }]}
+              style={[styles.card, { backgroundColor: theme.surface, borderColor: theme.border, elevation: isActive ? 4 : 1, shadowColor: '#192749' }]}
             >
               {/* Host Summary Header */}
-              <View style={styles.cardHead}>
+              <View style={[styles.cardHead, isActive && { backgroundColor: theme.accentSoft }]}>
                 <View style={{ flex: 1, minWidth: 0 }}>
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                     <Text
@@ -719,7 +743,7 @@ export function DevicesScreen({
                       {p.label}
                     </Text>
                     {isActive ? (
-                      <View style={[styles.badge, { backgroundColor: theme.accentSoft }]}>
+                      <View style={[styles.badge, { backgroundColor: theme.surface }]}>
                         <Text style={{ color: theme.accent, fontSize: 11, fontWeight: '700' }}>
                           当前
                         </Text>
@@ -758,6 +782,11 @@ export function DevicesScreen({
                     </Text>
                   ) : null}
                 </View>
+                <TouchableOpacity accessibilityRole="button" accessibilityLabel={`管理设备 ${p.label}`}
+                  style={[styles.touchIconBtn, { backgroundColor: theme.surface }]}
+                  onPress={() => setMenuId(p.instanceId)}>
+                  <DshIcon name="DotsHorizontalMoreMenu" size={20} color={theme.text} />
+                </TouchableOpacity>
               </View>
 
               {/* Mode Selector */}
@@ -778,13 +807,14 @@ export function DevicesScreen({
                       accessibilityRole="radio"
                       accessibilityLabel={opt.label}
                       accessibilityState={{ selected, checked: selected }}
-                      style={[styles.modePill, selected && { backgroundColor: theme.elevated }]}
+                      style={[styles.modePill, selected && { backgroundColor: theme.accent }]}
                       onPress={() => handleModeChange(p, opt.value)}
                       activeOpacity={0.75}
                     >
                       <Text
                         style={{
-                          color: selected ? theme.accent : theme.textMuted,
+                          color: selected ? theme.accentText : theme.textSecondary,
+                          textAlign: 'center',
                           fontSize: 13,
                           fontWeight: selected ? '700' : '500',
                         }}
@@ -795,7 +825,7 @@ export function DevicesScreen({
                   );
                 })}
               </View>
-              <Text style={{ color: theme.textMuted, fontSize: 12, marginTop: 6, paddingHorizontal: 2 }}>
+              <Text style={{ color: theme.textMuted, fontSize: 12, marginTop: 10, lineHeight: 19, paddingHorizontal: 2 }}>
                 {mode === 'manual' ? '按列表顺序连接，失败时尝试下一条线路'
                   : mode === 'auto' && hasRemote
                     ? (isRemote(p.baseUrl) ? '优先使用 DSH Remote。重连失败时才使用备用线路。'
@@ -808,37 +838,30 @@ export function DevicesScreen({
                 </Text>
               ) : null}
 
-              {/* Collapsible Channel Management Section (Report 6.10) */}
-              <TouchableOpacity
-                accessibilityRole="button"
-                accessibilityLabel={`${isExpanded ? '收起' : '展开'}管理连接线路，共 ${endpoints.length} 条`}
-                accessibilityState={{ expanded: isExpanded }}
-                style={[styles.collapseHeader, { borderTopColor: theme.divider }]}
-                onPress={() =>
-                  setExpandedChannels(prev => ({ ...prev, [p.instanceId]: !prev[p.instanceId] }))
-                }
-                activeOpacity={0.7}
-              >
-                <DshIcon
-                  name={isExpanded ? 'ChevronDown' : 'ChevronRight'}
-                  size={16}
-                  color={theme.textSecondary}
-                />
-                <Text style={{ color: theme.text, fontSize: 14, fontWeight: '600', flex: 1 }}>
-                  管理连接线路（{endpoints.length}）
-                </Text>
+              <View style={[styles.collapseHeader, { borderTopColor: theme.divider }]}>
+                <TouchableOpacity
+                  accessibilityRole="button"
+                  accessibilityLabel={`${isExpanded ? '收起' : '展开'}管理连接线路，共 ${endpoints.length} 条`}
+                  accessibilityState={{ expanded: isExpanded }}
+                  style={styles.expandButton}
+                  onPress={() => setExpandedChannels(prev => ({ ...prev, [p.instanceId]: !prev[p.instanceId] }))}
+                >
+                  <DshIcon name={isExpanded ? 'ChevronDown' : 'ChevronRight'} size={16} color={theme.textSecondary} />
+                  <Text style={{ color: theme.text, fontSize: 14, fontWeight: '600', flexShrink: 1 }}>
+                    管理连接线路（{endpoints.length}）
+                  </Text>
+                </TouchableOpacity>
                 <TouchableOpacity
                   accessibilityRole="button"
                   accessibilityLabel={`为 ${p.label} 测速`}
                   accessibilityState={{ busy: probing, disabled: probing }}
                   disabled={probing}
                   onPress={() => void probeHost(p)}
-                  style={styles.inlineProbeBtn}
-                  activeOpacity={0.7}
+                  style={[styles.inlineProbeBtn, { backgroundColor: theme.surfaceAlt }]}
                 >
-                  <Text style={{ color: theme.accent, fontSize: 13, fontWeight: '600' }}>测速</Text>
+                  <Text style={{ color: theme.accent, fontSize: 14, fontWeight: '600' }}>测速</Text>
                 </TouchableOpacity>
-              </TouchableOpacity>
+              </View>
 
               {isExpanded ? (
                 <View style={[styles.routeList, { borderTopColor: theme.divider }]}>
@@ -946,9 +969,7 @@ export function DevicesScreen({
                               style={{ color: theme.danger, fontSize: 12, fontWeight: '600' }}
                               numberOfLines={1}
                             >
-                              {probe.error === '连接超时' || probe.error === '需重新配对'
-                                ? probe.error
-                                : '不可达'}
+                              {probeFailureLabel(ep.url, probe.error)}
                             </Text>
                           ) : (
                             <Text style={{ color: theme.textMuted, fontSize: 12 }}>待测速</Text>
@@ -982,7 +1003,7 @@ export function DevicesScreen({
               <TouchableOpacity
                 accessibilityRole="button"
                 accessibilityLabel={`为 ${p.label} 添加连接线路`}
-                style={[styles.addChannelBtn, { borderColor: theme.border }]}
+                style={[styles.addChannelBtn, { backgroundColor: theme.accentSoft }]}
                 onPress={() => setAddTarget(p)}
                 activeOpacity={0.75}
               >
@@ -992,94 +1013,13 @@ export function DevicesScreen({
                 </Text>
               </TouchableOpacity>
 
-              {/* Host Actions */}
-              <View style={[styles.actions, { borderTopColor: theme.divider }]}>
-                {!isActive ? (
-                  <TouchableOpacity
-                    accessibilityRole="button"
-                    accessibilityLabel={`切换 ${p.label} 为当前设备`}
-                    style={[styles.actionBtn, { backgroundColor: theme.accent }]}
-                    onPress={() => onSelectHost(p.instanceId)}
-                    activeOpacity={0.8}
-                  >
-                    <Text style={{ color: theme.accentText, fontSize: 13, fontWeight: '700' }}>
-                      切换为当前
-                    </Text>
-                  </TouchableOpacity>
-                ) : null}
-                {profiles.length > 1 && onReorderHosts ? (
-                  <>
-                    <TouchableOpacity
-                      accessibilityRole="button"
-                      accessibilityLabel={`上移设备 ${p.label}`}
-                      accessibilityState={{ disabled: hostIdx === 0 }}
-                      style={[
-                        styles.actionBtn,
-                        { backgroundColor: theme.surfaceAlt, opacity: hostIdx === 0 ? 0.35 : 1 },
-                      ]}
-                      disabled={hostIdx === 0}
-                      onPress={() => onReorderHosts(hostIdx, hostIdx - 1)}
-                    >
-                      <Text style={{ color: theme.textSecondary, fontSize: 13 }}>上移</Text>
-                    </TouchableOpacity>
-                    <TouchableOpacity
-                      accessibilityRole="button"
-                      accessibilityLabel={`下移设备 ${p.label}`}
-                      accessibilityState={{ disabled: hostIdx === profiles.length - 1 }}
-                      style={[
-                        styles.actionBtn,
-                        {
-                          backgroundColor: theme.surfaceAlt,
-                          opacity: hostIdx === profiles.length - 1 ? 0.35 : 1,
-                        },
-                      ]}
-                      disabled={hostIdx === profiles.length - 1}
-                      onPress={() => onReorderHosts(hostIdx, hostIdx + 1)}
-                    >
-                      <Text style={{ color: theme.textSecondary, fontSize: 13 }}>下移</Text>
-                    </TouchableOpacity>
-                  </>
-                ) : null}
-                <TouchableOpacity
-                  accessibilityRole="button"
-                  accessibilityLabel={`重命名设备 ${p.label}`}
-                  style={[styles.actionBtn, { backgroundColor: theme.surfaceAlt }]}
-                  onPress={() => setRenameTarget(p)}
-                >
-                  <DshIcon name="Edit" size={14} color={theme.textSecondary} />
-                  <Text style={{ color: theme.textSecondary, fontSize: 13 }}>重命名</Text>
+              {!isActive && (
+                <TouchableOpacity accessibilityRole="button" accessibilityLabel={`切换 ${p.label} 为当前设备`}
+                  style={[styles.addChannelBtn, { backgroundColor: theme.accent }]}
+                  onPress={() => onSelectHost(p.instanceId)}>
+                  <Text style={{ color: theme.accentText, fontSize: 15, fontWeight: '700' }}>切换为当前</Text>
                 </TouchableOpacity>
-                <TouchableOpacity
-                  accessibilityRole="button"
-                  accessibilityLabel={`复制 ${p.label} 当前线路地址`}
-                  style={[styles.actionBtn, { backgroundColor: theme.surfaceAlt }]}
-                  onPress={() => copyAddress(p)}
-                >
-                  <DshIcon name="Copy" size={14} color={theme.textSecondary} />
-                  <Text style={{ color: theme.textSecondary, fontSize: 13 }}>复制地址</Text>
-                </TouchableOpacity>
-              </View>
-
-              {/* Dedicated Danger Zone for Host Unbind (Report 6.10) */}
-              <View style={[styles.dangerZone, { borderTopColor: theme.divider }]}>
-                <TouchableOpacity
-                  accessibilityRole="button"
-                  accessibilityLabel={`解绑设备 ${p.label}`}
-                  style={[styles.dangerBtn, { backgroundColor: theme.dangerSoft }]}
-                  onPress={() =>
-                    Alert.alert('解绑设备', `确定解绑「${p.label}」吗？解绑后需重新扫码配对。`, [
-                      { text: '取消', style: 'cancel' },
-                      { text: '确认解绑', style: 'destructive', onPress: () => onRevokeHost(p) },
-                    ])
-                  }
-                  activeOpacity={0.75}
-                >
-                  <DshIcon name="Trash" size={14} color={theme.danger} />
-                  <Text style={{ color: theme.danger, fontSize: 13, fontWeight: '600' }}>
-                    解绑此设备
-                  </Text>
-                </TouchableOpacity>
-              </View>
+              )}
             </View>
           );
         })}
@@ -1097,6 +1037,9 @@ export function DevicesScreen({
           </Text>
         </TouchableOpacity>
       </ScrollView>
+
+      <ActionSheetModal visible={Boolean(target)} theme={theme} title={target?.label}
+        actions={hostActions} onClose={() => setMenuId(null)} />
 
       <TextPromptModal
         visible={Boolean(renameTarget)}
@@ -1286,41 +1229,46 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     gap: 6,
   },
-  title: { fontSize: 18, fontWeight: '700', marginLeft: 4 },
-  scrollContent: { padding: 16, paddingBottom: 44, gap: 14 },
+  title: { flexShrink: 1, fontSize: 18, fontWeight: '700', marginLeft: 4 },
+  scrollContent: { padding: 16, paddingBottom: 44, gap: 20 },
   card: {
     borderWidth: StyleSheet.hairlineWidth,
-    borderRadius: 16,
+    borderRadius: 22,
     padding: 16,
   },
-  cardHead: { flexDirection: 'row', alignItems: 'flex-start', gap: 10 },
+  cardHead: { margin: -16, marginBottom: 0, padding: 16, borderTopLeftRadius: 21, borderTopRightRadius: 21, flexDirection: 'row', alignItems: 'flex-start', gap: 10 },
   badge: { borderRadius: 6, paddingHorizontal: 7, paddingVertical: 2 },
   statusPill: { borderRadius: 999, paddingHorizontal: 10, paddingVertical: 4 },
   miniTag: { borderRadius: 6, paddingHorizontal: 6, paddingVertical: 2 },
   modeRow: {
     flexDirection: 'row',
     gap: 4,
-    padding: 3,
-    borderRadius: 12,
-    marginTop: 14,
+    padding: 4,
+    borderRadius: 16,
+    marginTop: 20,
   },
   modePill: {
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
     minHeight: 48,
-    borderRadius: 9,
+    borderRadius: 12,
   },
   collapseHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     marginTop: 12,
-    paddingTop: 4,
+    paddingTop: 14,
+    paddingBottom: 2,
     minHeight: 48,
     borderTopWidth: StyleSheet.hairlineWidth,
     gap: 8,
   },
+  expandButton: { flex: 1, flexDirection: 'row', gap: 8, minHeight: 48, alignItems: 'center' },
   inlineProbeBtn: {
+    borderRadius: 14,
+    minWidth: 68,
+    alignItems: 'center',
     minHeight: 48,
     paddingHorizontal: 10,
     justifyContent: 'center',
@@ -1332,14 +1280,14 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     paddingVertical: 10,
-    minHeight: 60,
+    minHeight: 72,
     borderBottomWidth: StyleSheet.hairlineWidth,
     gap: 8,
   },
   priorityBadge: {
     width: 28,
     height: 24,
-    borderRadius: 6,
+    borderRadius: 9,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -1348,43 +1296,9 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 6,
-    marginTop: 10,
-    borderWidth: 1,
-    borderStyle: 'dashed',
+    marginTop: 14,
     borderRadius: 12,
     minHeight: 48,
-  },
-  actions: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 8,
-    marginTop: 12,
-    paddingTop: 12,
-    borderTopWidth: StyleSheet.hairlineWidth,
-  },
-  actionBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    borderRadius: 10,
-    minHeight: 48,
-    paddingHorizontal: 14,
-    gap: 5,
-  },
-  dangerZone: {
-    marginTop: 12,
-    paddingTop: 10,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    alignItems: 'flex-start',
-  },
-  dangerBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    borderRadius: 10,
-    minHeight: 48,
-    paddingHorizontal: 14,
-    gap: 6,
   },
   addBtn: {
     flexDirection: 'row',

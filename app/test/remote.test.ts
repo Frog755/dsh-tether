@@ -42,3 +42,42 @@ test('remote pairing, authenticated calls and split SSE use the relay only', asy
   assert.deepEqual(frames, ['snapshot']);
   assert.equal(requests, 3);
 });
+
+test('Remote distinguishes directory auth, plugin permission and pairing, including a failed warm sample', async () => {
+  const client = new DshBridgeClient({baseUrl, deviceToken:'fixture'});
+  const { probeFailureLabel } = await import('../src/core/remote.ts');
+  const ok = {status:200,body:'{"ok":true}'};
+  for (const warm of [false, true]) {
+    let calls = 0;
+    installRelay(async (_,req,_signal,_chunk,probe) => {
+      assert.equal(probe,true);
+      assert.equal(req.method,'GET');
+      if (calls++ === 0 && warm) return ok;
+      return {status:401,body:'{"ok":false}'};
+    });
+    const pair = await client.ping();
+    assert.equal(pair.error, '需重新配对');
+    assert.equal(pair.coldMs !== undefined, warm);
+    calls = 0;
+    installRelay(async () => {
+      if (calls++ === 0 && warm) return ok;
+      throw new Error('DSH Remote · 请检查账号或重新登录 (401)');
+    });
+    assert.equal(probeFailureLabel(baseUrl, (await client.ping()).error), '请重新登录');
+  }
+  assert.equal(probeFailureLabel(baseUrl,'请在电脑 Remote 设置 → 第三方插件授权中允许 DSH Tether（dsh-native-bridge）'), '检查插件授权');
+  assert.equal(probeFailureLabel(baseUrl,'unknown private detail'), '不可达');
+  assert.equal(probeFailureLabel('https://example.org','请先登录 DSH Remote'), '不可达');
+});
+
+test('the probe deadline works with a relay that rejects with a plain Error', async () => {
+  const client = new DshBridgeClient({baseUrl, deviceToken:'fixture'});
+  for (const warm of [false, true]) {
+    let calls = 0;
+    installRelay(async (_,req,signal) => {
+      if (calls++ === 0 && warm) return {status:200,body:'{"ok":true}'};
+      return new Promise((_,reject) => signal!.addEventListener('abort', () => reject(new Error('请求已取消或超时'))));
+    });
+    assert.equal((await client.ping(25)).error,'连接超时');
+  }
+});

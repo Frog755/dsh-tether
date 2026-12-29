@@ -1,3 +1,4 @@
+import { ConnectionArt } from '../components/ConnectionArt.tsx';
 import { RemotePairing } from '../components/RemotePairing.tsx';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -438,10 +439,16 @@ export function PairingScreen({
               />
             </View>
             <Text style={[styles.title, { color: theme.text }]}>Tether</Text>
-            <Text style={[styles.subtitle, { color: theme.textSecondary }]}>
-              在手机上继续电脑里的对话
-            </Text>
+            {onCancel && (
+              <TouchableOpacity accessibilityRole="button" accessibilityLabel="取消返回"
+                style={{ minHeight: 48, minWidth: 48, marginLeft: 'auto', alignItems: 'center', justifyContent: 'center' }}
+                onPress={() => { cancelInFlightPair(); onCancel(); }}>
+                <Text style={{ color: theme.textSecondary, fontSize: 15 }}>取消</Text>
+              </TouchableOpacity>
+            )}
           </View>
+          <Text style={[styles.title, { color: theme.text, fontSize: 28 }]}>连接电脑</Text>
+          <Text style={[styles.subtitle, { color: theme.textSecondary }]}>在手机上继续电脑里的对话</Text>
 
           {/* Primary Scan Hero Button */}
           <TouchableOpacity
@@ -456,19 +463,13 @@ export function PairingScreen({
             disabled={busy}
             activeOpacity={0.85}
           >
-            {busy ? (
-              <View style={styles.heroBusyRow}>
-                <ActivityIndicator color={theme.accentText} />
-                <Text style={[styles.scanHeroText, { color: theme.accentText, fontSize: 16 }]}>
-                  {statusText || '正在连接...'}
-                </Text>
-              </View>
-            ) : (
-              <>
-                <DshIcon name="Camera" size={26} color={theme.accentText} />
-                <Text style={[styles.scanHeroText, { color: theme.accentText }]}>扫码配对</Text>
-              </>
-            )}
+            <ConnectionArt />
+            <View style={{ width: '56%', gap: 7, paddingLeft: 20, paddingVertical: 19 }}>
+              {busy ? <ActivityIndicator color="#FFFFFF" /> :
+                <View style={styles.scanIcon}><DshIcon name="Camera" size={19} color="#FFFFFF" /></View>}
+              <Text style={styles.scanHeroText}>{busy ? statusText || '正在连接…' : '扫码配对'}</Text>
+              {!busy && <Text style={{ fontSize: 13, color: '#F0F6FF', lineHeight: 19 }}>扫描电脑 /tether 二维码</Text>}
+            </View>
           </TouchableOpacity>
 
           {/* Cancel in-flight pairing */}
@@ -500,8 +501,8 @@ export function PairingScreen({
               disabled={busy}
               activeOpacity={0.75}
             >
-              <DshIcon name="ImageSquare" size={17} color={theme.text} />
-              <Text style={{ color: theme.text, fontSize: 14, fontWeight: '600' }}>从相册识别</Text>
+              <DshIcon name="ImageSquare" size={18} color={theme.accent} />
+              <Text style={{ color: theme.text, fontSize: 14, flexShrink: 1, fontWeight: '600' }}>从相册识别</Text>
             </TouchableOpacity>
             <TouchableOpacity
               accessibilityRole="button"
@@ -515,8 +516,8 @@ export function PairingScreen({
               disabled={busy}
               activeOpacity={0.75}
             >
-              <DshIcon name="Copy" size={17} color={theme.text} />
-              <Text style={{ color: theme.text, fontSize: 14, fontWeight: '600' }}>粘贴链接</Text>
+              <DshIcon name="Copy" size={18} color={theme.accent} />
+              <Text style={{ color: theme.text, fontSize: 14, flexShrink: 1, fontWeight: '600' }}>粘贴链接</Text>
             </TouchableOpacity>
           </View>
 
@@ -679,7 +680,7 @@ export function PairingScreen({
                 returnKeyType="next"
                 blurOnSubmit={false}
                 onSubmitEditing={() => addressRef.current?.focus()}
-                style={[styles.input, { backgroundColor: theme.bg, color: theme.text, borderColor: theme.border }]}
+                style={[styles.input, { backgroundColor: theme.surfaceAlt, color: theme.text, borderColor: theme.border }]}
                 value={form.label}
                 onChangeText={label => setForm(prev => ({ ...prev, label }))}
                 placeholder="例如：主力电脑 DSH"
@@ -694,7 +695,7 @@ export function PairingScreen({
                 returnKeyType="next"
                 blurOnSubmit={false}
                 onSubmitEditing={() => codeRef.current?.focus()}
-                style={[styles.input, { backgroundColor: theme.bg, color: theme.text, borderColor: theme.border }]}
+                style={[styles.input, { backgroundColor: theme.surfaceAlt, color: theme.text, borderColor: theme.border }]}
                 value={form.baseUrl}
                 onChangeText={baseUrl => setForm(prev => ({ ...prev, baseUrl, routes: undefined }))}
                 autoCapitalize="none"
@@ -715,7 +716,7 @@ export function PairingScreen({
                 style={[
                   styles.input,
                   styles.codeInput,
-                  { backgroundColor: theme.bg, color: theme.text, borderColor: theme.border },
+                  { backgroundColor: theme.surfaceAlt, color: theme.text, borderColor: theme.border },
                 ]}
                 value={formatPairingCodeDisplay(form.pairingCode)}
                 onChangeText={text =>
@@ -738,7 +739,7 @@ export function PairingScreen({
                 returnKeyType="next"
                 blurOnSubmit={false}
                 onSubmitEditing={() => pinRef.current?.focus()}
-                style={[styles.input, { backgroundColor: theme.bg, color: theme.text, borderColor: theme.border }]}
+                style={[styles.input, { backgroundColor: theme.surfaceAlt, color: theme.text, borderColor: theme.border }]}
                 value={form.deviceName}
                 onChangeText={deviceName => setForm(prev => ({ ...prev, deviceName }))}
                 placeholder="Android"
@@ -753,7 +754,7 @@ export function PairingScreen({
                 returnKeyType="done"
                 style={[
                   styles.input,
-                  { backgroundColor: theme.bg, color: theme.text, borderColor: theme.border, fontFamily: 'monospace' },
+                  { backgroundColor: theme.surfaceAlt, color: theme.text, borderColor: theme.border, fontFamily: 'monospace' },
                 ]}
                 value={form.expectedPin}
                 onChangeText={expectedPin => setForm(prev => ({ ...prev, expectedPin }))}
@@ -780,24 +781,6 @@ export function PairingScreen({
             </View>
           ) : null}
 
-          <Text style={[styles.footerGuide, { color: theme.textMuted }]}>
-            在电脑端打开 /tether 获取二维码
-          </Text>
-
-          {onCancel ? (
-            <TouchableOpacity
-              accessibilityRole="button"
-              accessibilityLabel="取消返回"
-              style={styles.cancelBtn}
-              onPress={() => {
-                cancelInFlightPair();
-                onCancel();
-              }}
-              activeOpacity={0.7}
-            >
-              <Text style={{ color: theme.textMuted, fontSize: 15, fontWeight: '500' }}>取消</Text>
-            </TouchableOpacity>
-          ) : null}
         </View>
       </ScrollView>
 
@@ -868,7 +851,7 @@ const styles = StyleSheet.create({
   scrollOuter: {
     flexGrow: 1,
     paddingHorizontal: 20,
-    paddingTop: 28,
+    paddingTop: 14,
     paddingBottom: 40,
     alignItems: 'center',
   },
@@ -876,52 +859,17 @@ const styles = StyleSheet.create({
     width: '100%',
     maxWidth: 460,
   },
-  brandHeader: {
-    alignItems: 'center',
-    marginBottom: 28,
+  brandHeader: { flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 20 },
+  logoWrap: { width: 36, height: 36, borderRadius: 11, overflow: 'hidden', backgroundColor: '#FFFFFF' },
+  logoImg: { width: 36, height: 36 },
+  title: { fontSize: 20, lineHeight: 36, fontWeight: '700', letterSpacing: -0.5 },
+  subtitle: { fontSize: 14, lineHeight: 22, marginTop: 4, marginBottom: 20 },
+  scanHeroBtn: { minHeight: 144, borderRadius: 23, justifyContent: 'center', overflow: 'hidden' },
+  scanIcon: {
+    width: 34, height: 34, borderRadius: 12, backgroundColor: 'rgba(255,255,255,0.16)',
+    borderWidth: 1, borderColor: 'rgba(255,255,255,0.32)', alignItems: 'center', justifyContent: 'center',
   },
-  logoWrap: {
-    width: 64,
-    height: 64,
-    borderRadius: 16,
-    overflow: 'hidden',
-    borderWidth: StyleSheet.hairlineWidth,
-    marginBottom: 14,
-  },
-  logoImg: {
-    width: 64,
-    height: 64,
-  },
-  title: {
-    fontSize: 30,
-    lineHeight: 36,
-    fontWeight: '700',
-    textAlign: 'center',
-  },
-  subtitle: {
-    fontSize: 15,
-    lineHeight: 22,
-    textAlign: 'center',
-    marginTop: 6,
-  },
-  scanHeroBtn: {
-    minHeight: 96,
-    borderRadius: 16,
-    paddingHorizontal: 20,
-    paddingVertical: 18,
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 8,
-  },
-  heroBusyRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-  },
-  scanHeroText: {
-    fontSize: 18,
-    fontWeight: '700',
-  },
+  scanHeroText: { fontSize: 21, lineHeight: 28, fontWeight: '700', color: '#FFFFFF' },
   cancelPairBtn: {
     marginTop: 10,
     minHeight: 48,
@@ -932,15 +880,17 @@ const styles = StyleSheet.create({
   },
   secondaryActionRow: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     gap: 10,
     marginTop: 12,
   },
   secondaryBtn: {
-    flex: 1,
+    flexGrow: 1,
+    flexBasis: 122,
     flexDirection: 'row',
     borderWidth: StyleSheet.hairlineWidth,
-    borderRadius: 12,
-    minHeight: 52,
+    borderRadius: 16,
+    minHeight: 54,
     paddingHorizontal: 12,
     alignItems: 'center',
     justifyContent: 'center',
@@ -1044,17 +994,6 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   primaryBtnText: { fontSize: 15, fontWeight: '700' },
-  footerGuide: {
-    textAlign: 'center',
-    fontSize: 13,
-    marginTop: 24,
-  },
-  cancelBtn: {
-    marginTop: 12,
-    minHeight: 48,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
   scannerRoot: { flex: 1, backgroundColor: '#000' },
   maskBand: {
     backgroundColor: 'rgba(0,0,0,0.58)',

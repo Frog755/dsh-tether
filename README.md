@@ -154,7 +154,9 @@ Web 控制台专为日常简单操作设计（仅限本机 loopback 访问）：
 ### 1. 下载与安装
 1. 前往本仓库的 **[GitHub Releases](https://github.com/Frog755/dsh-tether/releases/latest)** 页面。
 2. 下载最新的 Android 安装包 `tether-v*-android.apk`（通用包）。仅用于 ARM64 真机时，可下载较小的 `tether-v*-arm64-v8a.apk`。
-3. 下载同名的 `.apk.sha256` 文件校验安装包。例如，在两个文件所在的目录运行 `sha256sum -c tether-v0.2.3-android.apk.sha256`。v0.2.3 沿用 v0.2.2 的 Android Debug 签名，供测试使用。仅从本仓库下载。签名相同可覆盖安装，签名冲突时请先备份数据。
+3. 下载同名的 `.apk.sha256` 文件校验安装包。例如，在两个文件所在的目录运行 `sha256sum -c tether-v0.2.4-android.apk.sha256`。v0.2.4 沿用 v0.2.3 的 Android Debug 签名，供测试使用。仅从本仓库下载。签名相同可覆盖安装，签名冲突时请先备份数据。
+
+**已有电脑重新登录 Remote**。在「设置 → 设备 → 设备与网络线路」打开原电脑的「添加连接线路 → DSH Remote」。若凭据刷新失败，用电脑上的同一账号登录。浏览器完成授权后切回 Tether。若提示「恢复设备授权 (404)」，确认账号一致后点「重新登记本机 → 继续登记」，再授权一次。选择对应电脑并完成线路验证，看到「当前线路：DSH Remote」和延迟即表示连通。无需卸载或解绑。
 
 ### 2. 扫码配对与开始使用
 1. 确保电脑端 DSH 与 **DSH Tether** 插件已启动，并在电脑浏览器打开 `http://127.0.0.1:<DSH_WEB_PORT>/tether`。
