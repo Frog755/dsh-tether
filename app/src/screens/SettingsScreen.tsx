@@ -13,7 +13,7 @@ import {
   View,
 } from 'react-native';
 import * as Clipboard from 'expo-clipboard';
-import { DshBridgeClient } from '../core/client.ts';
+import { DshBridgeClient, getProfileEndpoints, suggestEndpointLabel } from '../core/client.ts';
 import { buildTestNotification } from '../core/notifications.ts';
 import { FONT_SCALE_PX } from '../core/storage.ts';
 import type {
@@ -1003,14 +1003,14 @@ export function SettingsScreen({
             theme={theme}
             icon="GlobeRealTimeSearch"
             title="设备与网络线路"
-            summary={`当前：${activeProfile.label} · ${activeProfile.baseUrl}`}
+            summary={`${activeProfile.label} · ${getProfileEndpoints(activeProfile).find(ep => ep.url === activeProfile.baseUrl)?.label || suggestEndpointLabel(activeProfile.baseUrl)}`}
             onPress={handleOpenDevicesWithAnchor}
           />
           <SettingsNavRow
             theme={theme}
             icon="PlusCircle"
             title="添加新的 DSH 宿主"
-            summary="扫码或粘贴配对链接接入新设备"
+            summary="扫码、粘贴链接或使用 DSH Remote"
             accentTitle
             onPress={handleAddHostWithAnchor}
             isLast

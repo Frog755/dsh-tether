@@ -335,6 +335,7 @@ export async function racePairAcrossRoutes(opts: {
 }
 
 export function normalizeRouteMode(mode: unknown): RouteMode {
+  if (mode === 'latency') return mode;
   if (mode === 'auto' || mode === undefined || mode === null || mode === '') return 'auto';
   return 'manual';
 }
@@ -456,7 +457,7 @@ export function getProfileEndpoints(profile: HostProfile): HostEndpoint[] {
   }
   const legacyMode = profile.routeMode as unknown as string | undefined;
   const legacyPreferred =
-    legacyMode && legacyMode !== 'auto' && legacyMode !== 'manual' && profile.routes
+    legacyMode && legacyMode !== 'auto' && legacyMode !== 'latency' && legacyMode !== 'manual' && profile.routes
       ? profile.routes[legacyMode as RouteKind]
       : undefined;
   return endpointsFromHostRoutes(profile.routes, profile.baseUrl, legacyPreferred);
@@ -537,9 +538,21 @@ export function moveEndpoint(
   return next;
 }
 
+export function prefersRemote(profile: HostProfile): boolean {
+  return normalizeRouteMode(profile.routeMode) === 'auto' &&
+    getProfileEndpoints(profile).some(ep => ep.enabled && isRemote(ep.url));
+}
+
+export function routeChangeReason(profile: HostProfile, nextUrl: string, fallback: string): string {
+  if (!prefersRemote(profile)) return fallback;
+  if (isRemote(nextUrl)) return 'DSH Remote 已恢复，切回首选线路';
+  if (isRemote(profile.baseUrl)) return 'DSH Remote 重连失败，暂用备用线路';
+  return fallback;
+}
+
 /**
- * Pick the best endpoint from probe results:
- * - 'auto': lowest latency among enabled reachable endpoints (small 15ms hysteresis to avoid flapping).
+ * - 'auto': prefer an enabled, responsive Remote. Otherwise use latency.
+ * - 'latency': rank all routes by warm RTT with 15ms hysteresis.
  * - 'manual': strictly walks user-defined priority order and picks the first enabled reachable endpoint.
  */
 export function pickBestEndpoint(
@@ -549,8 +562,24 @@ export function pickBestEndpoint(
   currentUrl?: string,
   ledger?: ChannelHealthLedger,
 ): EndpointProbeResult | null {
-  const resultMap = new Map(results.map(r => [r.endpointId, r]));
   const enabled = endpoints.filter(ep => ep.enabled);
+  const resultMap = new Map(results
+    .filter(r => !r.skipped && enabled.some(ep => ep.id === r.endpointId && ep.url === r.url))
+    .map(r => [r.endpointId, r]));
+
+  if (mode === 'auto') {
+    const remotes = enabled.filter(ep => isRemote(ep.url));
+    const current = remotes.find(ep => ep.url === currentUrl);
+    // A skipped, missing or stale sample is not evidence that the active route failed.
+    if (current) {
+      const sample = resultMap.get(current.id);
+      if (!sample || sample.ok) return sample ?? null;
+    }
+    for (const ep of remotes) {
+      const sample = resultMap.get(ep.id);
+      if (sample?.ok) return sample;
+    }
+  }
 
   if (mode === 'manual') {
     for (const ep of enabled) {
@@ -620,14 +649,22 @@ export async function probeAllEndpoints(
     ? opts.ledger.filterActiveCandidates(endpoints, opts.respectSuspend ?? true)
     : endpoints.filter(ep => ep.enabled);
   const candidateIds = new Set(candidates.map(ep => ep.id));
+  const preferRemote = prefersRemote(profile);
 
   return Promise.all(
     endpoints.map(async ep => {
-      if (!ep.enabled || !candidateIds.has(ep.id)) {
+      const preferred = preferRemote && isRemote(ep.url);
+      if (!ep.enabled || (!candidateIds.has(ep.id) && !(preferred && ep.url === profile.baseUrl))) {
         return { endpointId: ep.id, url: ep.url, ok: false, skipped: true, latencyMs: 0 };
       }
-      const perTimeout = opts?.ledger ? Math.min(timeoutMs, opts.ledger.getBudgets(ep.url).probeMs) : timeoutMs;
-      const result = await probeSingleEndpoint(profile.routePrefix, ep, token, perTimeout);
+      // Reopening a closed Remote needs directory lookup and a handshake. A budget
+      // derived from a warm request can expire before that handshake completes.
+      const perTimeout = !preferred && opts?.ledger ? Math.min(timeoutMs, opts.ledger.getBudgets(ep.url).probeMs) : timeoutMs;
+      let result = await probeSingleEndpoint(profile.routePrefix, ep, token, perTimeout);
+      if (!result.ok && preferred && ep.url === profile.baseUrl) {
+        // Confirm a failure with read-only instance requests. Never replay a write.
+        result = await probeSingleEndpoint(profile.routePrefix, ep, token, perTimeout);
+      }
       if (opts?.ledger) {
         if (result.ok) {
           opts.ledger.noteSuccess(ep.url, result.latencyMs, ep.url === profile.baseUrl);

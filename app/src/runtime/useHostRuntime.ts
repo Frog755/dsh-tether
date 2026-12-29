@@ -423,7 +423,10 @@ export function useHostRuntime({
       let updatedProfile: HostProfile | null = null;
       const next = prev.map(p => {
         if (p.instanceId !== instanceId) return p;
-        updatedProfile = { ...p, ...patch };
+        const switched = patch.baseUrl && patch.baseUrl !== p.baseUrl;
+        updatedProfile = { ...p, ...patch,
+          lastRouteReason: switched ? patch.lastRouteReason ?? '手动调整线路' : p.lastRouteReason };
+        if (switched) updatedProfile.activeRoute = inferRouteKind(updatedProfile.baseUrl);
         return updatedProfile;
       });
       if (!updatedProfile) return;
@@ -490,12 +493,12 @@ export function useHostRuntime({
         }
         const active = endpoints.find(ep => ep.url === profile.baseUrl);
         if (active) active.enabled = true;
-        profile = { ...profile, label: existing.label, endpoints, activeEndpointId: active?.id, routeMode: existing.routeMode };
+        profile = { ...profile, label: existing.label, endpoints, activeEndpointId: active?.id,
+          routeMode: isRemote(profile.baseUrl) ? 'auto' : existing.routeMode };
       }
-      const next = [
-        ...profilesRef.current.filter(p => p.instanceId !== profile.instanceId),
-        profile,
-      ];
+      const next = existing
+        ? profilesRef.current.map(p => p.instanceId === profile.instanceId ? profile : p)
+        : [...profilesRef.current, profile];
       profilesRef.current = next;
       setProfiles(next);
 

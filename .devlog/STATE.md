@@ -1,4 +1,5 @@
-# Tether 0.2.1
+# Tether 0.2.2
 
-- Android 版本码 5，DSH Tether 0.2.1。电脑可授权 ds-harness-remote 的 `stream tether/companion`，也可单独启用中继。两种方式都保留 8 位数字配对码。
-- 模拟器已验证升级和 GitHub 登录入口。托管账号完成授权后的全流程与 ARM64 真机仍待验证。沿用 0.2.0 测试签名。
+- Android 版本码 6。已有电脑在「设备与网络线路」中添加 DSH Remote。电脑可沿用 DSH Tether 0.2.1。
+- 有 Remote 的自动模式优先用 Remote，可切到延迟优先或手动优先级。排查切换时先看设备卡片上的当前线路和最近原因。
+- 下一步在 ARM64 真机上核对实际移动网络中的切换和恢复。沿用 0.2.1 测试签名。

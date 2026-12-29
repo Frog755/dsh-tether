@@ -22,6 +22,7 @@ import {
   normalizeBaseUrl,
   normalizeRouteMode,
   pickBestEndpoint,
+  routeChangeReason,
   probeAllEndpoints,
   probeSingleEndpoint,
   suggestEndpointLabel,
@@ -41,6 +42,9 @@ import type {
 import type { AppTheme } from '../theme.ts';
 import { ActionSheetModal, TextPromptModal, type SheetAction } from '../components/ActionSheet.tsx';
 import { DshIcon } from '../components/DshIcon.tsx';
+import { RemoteRouteModal } from '../components/RemoteRouteModal.tsx';
+import { isRemote } from '../core/remote.ts';
+import { attachRemoteRoute } from '../core/remoteRoute.ts';
 import { loadDeviceToken } from '../services/secureStore.ts';
 
 interface Props {
@@ -58,6 +62,7 @@ interface Props {
       activeEndpointId?: string;
       routes?: HostRoutes;
       routeMode?: RouteMode;
+      lastRouteReason?: string;
       baseUrl?: string;
       activeRoute?: RouteKind;
     },
@@ -114,6 +119,8 @@ export function DevicesScreen({
   const [probingEpMap, setProbingEpMap] = useState<Record<string, boolean>>({});
   const [expandedChannels, setExpandedChannels] = useState<Record<string, boolean>>({});
   const [renameTarget, setRenameTarget] = useState<HostProfile | null>(null);
+  const [addTarget, setAddTarget] = useState<HostProfile | null>(null);
+  const [remoteTarget, setRemoteTarget] = useState<HostProfile | null>(null);
   const [endpointModal, setEndpointModal] = useState<EndpointModalState | null>(null);
   const [endpointMenu, setEndpointMenu] = useState<EndpointActionTarget | null>(null);
   const urlRef = useRef<TextInput>(null);
@@ -133,7 +140,21 @@ export function DevicesScreen({
 
   useEffect(() => {
     profilesRef.current = profiles;
-  }, [profiles]);
+    // Keep the card and route rows in sync with automatic failover and recovery.
+    for (const p of profiles) {
+      const state = probeStatesRef.current[p.instanceId];
+      if (!state) continue;
+      const fresh = getHealthLedger?.(p.instanceId).switchProbesSince(
+        p.baseUrl, getProfileEndpoints(p), state.updatedAt,
+      );
+      if (!fresh) continue;
+      setProbeStates(prev => {
+        const cur = prev[p.instanceId];
+        if (!cur || (cur.updatedAt ?? 0) >= fresh.updatedAt) return prev;
+        return { ...prev, [p.instanceId]: { ...cur, ...fresh } };
+      });
+    }
+  }, [profiles, getHealthLedger]);
 
   useEffect(() => {
     probeStatesRef.current = probeStates;
@@ -201,7 +222,7 @@ export function DevicesScreen({
       try {
         const token = (await loadDeviceToken(instanceId).catch(() => null)) || '';
         const results = await probeAllEndpoints(
-          { ...profile, endpoints },
+          { ...profile, endpoints, routeMode: mode },
           token,
           6000,
           ledger ? { ledger, respectSuspend: false } : undefined,
@@ -216,8 +237,9 @@ export function DevicesScreen({
           return;
         }
 
+        const latestProfile = profilesRef.current.find(p => p.instanceId === instanceId);
+        if (!latestProfile || latestProfile.baseUrl !== profile.baseUrl || latestProfile.deviceId !== profile.deviceId) return;
         ledger?.markRanked();
-        const latestProfile = profilesRef.current.find(p => p.instanceId === instanceId) ?? profile;
         const best = pickBestEndpoint(endpoints, results, mode, latestProfile.baseUrl, ledger);
 
         const now = Date.now();
@@ -272,7 +294,15 @@ export function DevicesScreen({
           changed ||
           (best && (best.url !== latestProfile.baseUrl || best.endpointId !== latestProfile.activeEndpointId))
         ) {
+          const current = profilesRef.current.find(p => p.instanceId === instanceId);
+          if (!current || current.baseUrl !== profile.baseUrl || current.deviceId !== profile.deviceId) return;
+          const reason = best && best.url !== current.baseUrl
+            ? routeChangeReason(current, best.url, mode === 'manual' ? '按手动优先级选择可用线路' :
+              results.some(r => r.url === current.baseUrl && r.ok) ? '另一条线路延迟更低' : '原线路不可达，已切换备用线路')
+            : undefined;
+          if (reason) showToast(reason);
           onUpdateHostNetwork(instanceId, {
+            lastRouteReason: reason,
             endpoints,
             ...(best ? { baseUrl: best.url, activeEndpointId: best.endpointId } : {}),
           });
@@ -289,7 +319,7 @@ export function DevicesScreen({
         }
       }
     },
-    [getConfigVersion, getHealthLedger, onUpdateHostNetwork],
+    [getConfigVersion, getHealthLedger, onUpdateHostNetwork, showToast],
   );
 
   const probeOneEndpoint = useCallback(
@@ -328,11 +358,11 @@ export function DevicesScreen({
         }
 
         const now = Date.now();
-        let mergedResults: EndpointProbeResult[] = [];
+        // A single speed check updates the display only. It cannot rank untested routes.
         setProbeStates(prev => {
           const cur = prev[instanceId] ?? emptyProbeState();
           const baseResults = cur.configVersion === configVer ? cur.results : [];
-          mergedResults = [...baseResults.filter(r => r.endpointId !== ep.id), single];
+          const mergedResults = [...baseResults.filter(r => r.endpointId !== ep.id), single];
           const next: ProbeState = {
             ...cur,
             configVersion: configVer,
@@ -342,29 +372,13 @@ export function DevicesScreen({
           probeStatesRef.current = { ...probeStatesRef.current, [instanceId]: next };
           return { ...prev, [instanceId]: next };
         });
-
-        const latestProfile = profilesRef.current.find(p => p.instanceId === instanceId) ?? profile;
-        const endpoints = getProfileEndpoints(latestProfile);
-        const mode = normalizeRouteMode(latestProfile.routeMode);
-        const latestResults = probeStatesRef.current[instanceId]?.results ?? mergedResults;
-        const best = pickBestEndpoint(endpoints, latestResults, mode, latestProfile.baseUrl, ledger);
-        if (
-          best &&
-          getConfigVersion(instanceId) === configVer &&
-          (best.url !== latestProfile.baseUrl || best.endpointId !== latestProfile.activeEndpointId)
-        ) {
-          onUpdateHostNetwork(instanceId, {
-            baseUrl: best.url,
-            activeEndpointId: best.endpointId,
-          });
-        }
       } finally {
         if (mountedRef.current && epProbeGenRef.current[key] === epGen) {
           setProbingEpMap(prev => ({ ...prev, [key]: false }));
         }
       }
     },
-    [getConfigVersion, getHealthLedger, onUpdateHostNetwork],
+    [getConfigVersion, getHealthLedger],
   );
 
   const probeAll = useCallback(async () => {
@@ -380,18 +394,8 @@ export function DevicesScreen({
   const handleModeChange = (profile: HostProfile, mode: RouteMode) => {
     const configVer = bumpConfigVersion(profile.instanceId);
     const endpoints = getProfileEndpoints(profile);
-    const curState = probeStatesRef.current[profile.instanceId];
-    const results = curState?.results ?? [];
-    const ledger = getHealthLedger?.(profile.instanceId);
-    const best = pickBestEndpoint(endpoints, results, mode, profile.baseUrl, ledger);
-    onUpdateHostNetwork(profile.instanceId, {
-      routeMode: mode,
-      endpoints,
-      ...(best ? { baseUrl: best.url, activeEndpointId: best.endpointId } : {}),
-    });
-    if (results.length === 0) {
-      void probeHost({ ...profile, routeMode: mode, endpoints }, endpoints, mode, configVer);
-    }
+    onUpdateHostNetwork(profile.instanceId, { routeMode: mode });
+    void probeHost({ ...profile, routeMode: mode, endpoints }, endpoints, mode, configVer);
   };
 
   const handleReorder = (profile: HostProfile, index: number, direction: 'up' | 'down' | 'top') => {
@@ -437,17 +441,31 @@ export function DevicesScreen({
     });
     const mode = normalizeRouteMode(profile.routeMode);
     const ledger = getHealthLedger?.(profile.instanceId);
-    const best = pickBestEndpoint(next, results, mode, profile.baseUrl, ledger);
-    onUpdateHostNetwork(profile.instanceId, {
-      endpoints: next,
-      ...(best ? { baseUrl: best.url, activeEndpointId: best.endpointId } : {}),
-    });
-    if (!target.enabled) {
-      const updatedEp = next.find(e => e.id === epId);
-      if (updatedEp) {
-        void probeOneEndpoint({ ...profile, endpoints: next }, updatedEp, configVer);
-      }
+    const patch: { baseUrl?: string; activeEndpointId?: string } = {};
+    if (target.enabled && target.url === profile.baseUrl) {
+      const best = pickBestEndpoint(next, results, mode, profile.baseUrl, ledger);
+      const fallback = next.find(e => e.enabled)!;
+      patch.baseUrl = best?.url ?? fallback.url;
+      patch.activeEndpointId = best?.endpointId ?? fallback.id;
     }
+    onUpdateHostNetwork(profile.instanceId, { endpoints: next, ...patch, lastRouteReason: '手动停用了原线路' });
+    void probeHost({ ...profile, ...patch, endpoints: next }, next, mode, configVer);
+  };
+
+  const finishRemote = (target: HostProfile, url: string) => {
+    const current = profilesRef.current.find(p => p.instanceId === target.instanceId);
+    setRemoteTarget(null);
+    if (!current || current.deviceId !== target.deviceId) {
+      showToast('设备配对已更改，请重新验证');
+      return;
+    }
+    const patch = attachRemoteRoute(current, url);
+    const config = bumpConfigVersion(current.instanceId);
+    getHealthLedger?.(current.instanceId).resetSuspension(url);
+    onUpdateHostNetwork(current.instanceId, patch);
+    setExpandedChannels(prev => ({ ...prev, [current.instanceId]: true }));
+    showToast('已为「' + current.label + '」启用 DSH Remote');
+    void probeHost({ ...current, ...patch }, patch.endpoints, patch.routeMode, config);
   };
 
   const openAddModal = (profile: HostProfile) => {
@@ -527,6 +545,10 @@ export function DevicesScreen({
       setDraftError(err instanceof Error ? err.message : '请输入有效的 https:// 或 http:// 地址');
       return;
     }
+    if (isRemote(normalizedUrl) && normalizedUrl !== editing?.url) {
+      setDraftError('请通过 DSH Remote 登录并验证电脑');
+      return;
+    }
     const endpoints = getProfileEndpoints(profile);
     const duplicate = endpoints.find(e => e.url === normalizedUrl && e.id !== editing?.id);
     if (duplicate) {
@@ -592,7 +614,7 @@ export function DevicesScreen({
       });
     }
     actions.push({
-      label: '编辑线路',
+      label: isRemote(endpoint.url) ? '重命名线路' : '编辑线路',
       onPress: () => openEditModal(profile, endpoint),
     });
     actions.push({
@@ -666,6 +688,7 @@ export function DevicesScreen({
           const isActive = p.instanceId === activeProfile.instanceId;
           const endpoints = getProfileEndpoints(p);
           const mode = normalizeRouteMode(p.routeMode);
+          const hasRemote = endpoints.some(e => e.enabled && isRemote(e.url));
           const pState = probeStates[p.instanceId] ?? emptyProbeState();
           const results = pState.results;
           const probing = pState.pending;
@@ -707,7 +730,7 @@ export function DevicesScreen({
                     当前线路：{activeEp?.label || suggestEndpointLabel(p.baseUrl)}
                   </Text>
                   <Text style={{ color: theme.textMuted, fontSize: 12, marginTop: 2 }} numberOfLines={1}>
-                    {p.baseUrl}
+                    {isRemote(p.baseUrl) ? 'DSH 实例 · ' + p.instanceId : p.baseUrl}
                   </Text>
                 </View>
 
@@ -720,7 +743,7 @@ export function DevicesScreen({
                         在线 {activeResult.latencyMs} ms
                       </Text>
                     </View>
-                  ) : results.some(r => !r.skipped) ? (
+                  ) : activeResult && !activeResult.skipped ? (
                     <View style={[styles.statusPill, { backgroundColor: theme.dangerSoft }]}>
                       <Text style={{ color: theme.danger, fontSize: 12, fontWeight: '700' }}>离线</Text>
                     </View>
@@ -741,7 +764,10 @@ export function DevicesScreen({
               <View style={[styles.modeRow, { backgroundColor: theme.surfaceAlt }]}>
                 {(
                   [
-                    { value: 'auto', label: '自动选择线路' },
+                    ...(hasRemote ? [
+                      { value: 'auto' as const, label: 'Remote 优先' },
+                      { value: 'latency' as const, label: '延迟优先' },
+                    ] : [{ value: mode === 'latency' ? 'latency' as const : 'auto' as const, label: '自动选择线路' }]),
                     { value: 'manual', label: '手动优先级' },
                   ] as const
                 ).map(opt => {
@@ -770,16 +796,15 @@ export function DevicesScreen({
                 })}
               </View>
               <Text style={{ color: theme.textMuted, fontSize: 12, marginTop: 6, paddingHorizontal: 2 }}>
-                {mode === 'auto'
-                  ? '自动使用延迟最低的可用线路'
-                  : '按列表顺序连接，失败时尝试下一条线路'}
+                {mode === 'manual' ? '按列表顺序连接，失败时尝试下一条线路'
+                  : mode === 'auto' && hasRemote
+                    ? (isRemote(p.baseUrl) ? '优先使用 DSH Remote。重连失败时才使用备用线路。'
+                      : '正在使用备用线路，DSH Remote 恢复后自动切回。')
+                    : '自动使用延迟最低的可用线路'}
               </Text>
-              {healthSnap?.lastSwitch ? (
-                <Text
-                  style={{ color: theme.accent, fontSize: 12, marginTop: 4, paddingHorizontal: 2 }}
-                  numberOfLines={1}
-                >
-                  最近切换：{healthSnap.lastSwitch.reason}
+              {p.lastRouteReason ? (
+                <Text style={{ color: theme.accent, fontSize: 12, marginTop: 4, paddingHorizontal: 2 }}>
+                  最近切换：{p.lastRouteReason}
                 </Text>
               ) : null}
 
@@ -895,7 +920,7 @@ export function DevicesScreen({
                             style={{ color: theme.textMuted, fontSize: 12, marginTop: 2 }}
                             numberOfLines={1}
                           >
-                            {ep.url}
+                            {isRemote(ep.url) ? '通过账号连接 · 端到端加密' : ep.url}
                           </Text>
                           {healthSummary ? (
                             <Text
@@ -950,20 +975,22 @@ export function DevicesScreen({
                     );
                   })}
 
-                  <TouchableOpacity
-                    accessibilityRole="button"
-                    accessibilityLabel={`为 ${p.label} 添加连接线路`}
-                    style={[styles.addChannelBtn, { borderColor: theme.border }]}
-                    onPress={() => openAddModal(p)}
-                    activeOpacity={0.75}
-                  >
-                    <DshIcon name="Plus" size={15} color={theme.accent} />
-                    <Text style={{ color: theme.accent, fontSize: 14, fontWeight: '600' }}>
-                      添加连接线路
-                    </Text>
-                  </TouchableOpacity>
+
                 </View>
               ) : null}
+
+              <TouchableOpacity
+                accessibilityRole="button"
+                accessibilityLabel={`为 ${p.label} 添加连接线路`}
+                style={[styles.addChannelBtn, { borderColor: theme.border }]}
+                onPress={() => setAddTarget(p)}
+                activeOpacity={0.75}
+              >
+                <DshIcon name="Plus" size={15} color={theme.accent} />
+                <Text style={{ color: theme.accent, fontSize: 14, fontWeight: '600' }}>
+                  添加连接线路
+                </Text>
+              </TouchableOpacity>
 
               {/* Host Actions */}
               <View style={[styles.actions, { borderTopColor: theme.divider }]}>
@@ -1087,11 +1114,26 @@ export function DevicesScreen({
       <ActionSheetModal
         visible={Boolean(endpointMenu)}
         title={endpointMenu?.endpoint.label}
-        subtitle={endpointMenu?.endpoint.url}
+        subtitle={endpointMenu && isRemote(endpointMenu.endpoint.url) ? 'DSH Remote' : endpointMenu?.endpoint.url}
         actions={endpointMenuActions}
         theme={theme}
         onClose={() => setEndpointMenu(null)}
       />
+
+      <ActionSheetModal
+        visible={Boolean(addTarget)}
+        theme={theme}
+        title={addTarget ? '为「' + addTarget.label + '」添加线路' : ''}
+        onClose={() => setAddTarget(null)}
+        actions={addTarget ? [
+          { icon: 'GlobeRealTimeSearch', label: 'DSH Remote', sublabel: '登录电脑使用的账号，验证这台电脑',
+            onPress: () => setRemoteTarget(addTarget) },
+          { icon: 'PlusCircle', label: '手动输入地址', sublabel: '局域网、虚拟组网、服务器中转或公网隧道',
+            onPress: () => openAddModal(addTarget) },
+        ] : []}
+      />
+      {remoteTarget && <RemoteRouteModal theme={theme} profile={remoteTarget}
+        onVerified={url => finishRemote(remoteTarget, url)} onClose={() => setRemoteTarget(null)} />}
 
       {/* Modal for Adding / Editing Custom Connection Channels */}
       <Modal
@@ -1131,6 +1173,7 @@ export function DevicesScreen({
               placeholderTextColor={theme.textMuted}
             />
 
+            {isRemote(endpointModal?.editing?.url ?? '') ? null : <>
             <Text style={[styles.fieldLabel, { color: theme.textSecondary, marginTop: 12 }]}>
               连接地址
             </Text>
@@ -1152,6 +1195,7 @@ export function DevicesScreen({
               autoCorrect={false}
               keyboardType="url"
             />
+            </>}
 
             {draftError ? (
               <Text style={{ color: theme.danger, fontSize: 12.5, marginTop: 8 }}>{draftError}</Text>
