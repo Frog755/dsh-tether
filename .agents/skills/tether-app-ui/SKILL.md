@@ -6,7 +6,7 @@ description: Tether App UI 不变量：图标/状态点、DrawerModal 防锁死�
 # Tether App UI, Animation & Anti-Freeze Invariants
 
 ## 1. 品牌图标、底栏与原生名同步
-- 桌面图标与空会话 Logo 使用蓝鲸图标（`app/assets/icon.png`，主色 `#4D6BFE` 白底）。
+- 桌面图标与空会话 Logo 使用「系绳」图标（`app/assets/icon.png`，自适应图标使用同目录的 adaptive 系列图层）。
 - 侧栏抽屉左下角固定展示 `icon.png` + `Tether`，不重复显示设备名与回顶箭头。
 - 修改 `app/app.json` 的 `name` 不会自动更新已有 `app/android/`，必须同步修改 `app/android/app/src/main/res/values/strings.xml` 的 `app_name`，打包后用 `aapt dump badging` 校验 `application-label:'Tether'`。
 

@@ -813,6 +813,7 @@ export class DshBridgeClient {
       query,
       body,
       authenticated = true,
+      probe = false,
       signal,
       timeoutMs,
     }: {
@@ -820,6 +821,7 @@ export class DshBridgeClient {
       query?: Record<string, string | number | undefined>;
       body?: Record<string, unknown>;
       authenticated?: boolean;
+      probe?: boolean;
       signal?: AbortSignal;
       timeoutMs?: number;
     } = {},
@@ -868,7 +870,7 @@ export class DshBridgeClient {
           signal: ctrl.signal,
         };
         response = isRemote(this.baseUrl)
-          ? await remoteFetch(this.baseUrl, url, options)
+          ? await remoteFetch(this.baseUrl, url, options, undefined, probe)
           : await this.fetchImpl(url, options);
         text = await response.text();
         if (ctrl.signal.aborted) throw new Error('请求已取消');
@@ -966,34 +968,33 @@ export class DshBridgeClient {
     const start = Date.now();
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    const sample = () => this.request('instance', { signal: ctrl.signal, probe: true });
+    let firstMs: number | undefined;
     try {
-      await this.instance(ctrl.signal);
-      const firstMs = Date.now() - start;
+      await sample();
+      firstMs = Date.now() - start;
       // On high-RTT WAN/relay links, the first call includes cold TCP + TLS 1.3 handshake (~2 RTT extra).
       // Run one immediate follow-up on the pooled keep-alive socket to report true steady-state RTT.
       if (!ctrl.signal.aborted) {
         const warmStart = Date.now();
-        try {
-          await this.instance(ctrl.signal);
-          const warmMs = Date.now() - warmStart;
-          return { ok: true, latencyMs: warmMs, coldMs: firstMs };
-        } catch {
-          return { ok: false, latencyMs: Date.now() - start, coldMs: firstMs, error: '稳态测速失败' };
-        }
+        await sample();
+        const warmMs = Date.now() - warmStart;
+        return { ok: true, latencyMs: warmMs, coldMs: firstMs };
       }
       return { ok: false, latencyMs: firstMs, coldMs: firstMs, error: '连接超时' };
     } catch (err) {
-      const isAbort = err instanceof Error && err.name === 'AbortError';
+      const isAbort = ctrl.signal.aborted || (err instanceof Error && err.name === 'AbortError');
       const error = isAbort
         ? '连接超时'
         : err instanceof BridgeApiError && err.status === 401
           ? '需重新配对'
-          : err instanceof Error
-            ? err.message
-            : '无法连接宿主';
+          : firstMs !== undefined && !isRemote(this.baseUrl)
+            ? '稳态测速失败'
+            : err instanceof Error ? err.message : '无法连接宿主';
       return {
         ok: false,
         latencyMs: Date.now() - start,
+        ...(firstMs === undefined ? {} : { coldMs: firstMs }),
         error,
       };
     } finally {

@@ -98,6 +98,9 @@ android {
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode 7
         versionName "0.2.3"
+        if (project.hasProperty('tetherLocalFix')) {
+            versionNameSuffix "-remote-fix"
+        }
     }
     // Produce the universal download and individual APKs from the same JS bundle.
     if (project.hasProperty('tetherSplitApks')) {

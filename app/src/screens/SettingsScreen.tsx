@@ -741,7 +741,7 @@ export function SettingsScreen({
             <View
               style={[
                 styles.expandedSubBox,
-                { backgroundColor: theme.bg, borderTopColor: theme.menuHairline },
+                { backgroundColor: theme.surfaceAlt, borderTopColor: theme.menuHairline },
               ]}
             >
               {mcpStatus?.audit && mcpStatus.audit.length > 0 ? (
@@ -878,7 +878,7 @@ export function SettingsScreen({
           <View
             style={[
               styles.expandedSubBox,
-              { backgroundColor: theme.bg, borderTopColor: theme.menuHairline },
+              { backgroundColor: theme.surfaceAlt, borderTopColor: theme.menuHairline },
             ]}
           >
             <View style={styles.rotatedHeader}>
@@ -1046,7 +1046,7 @@ export function SettingsScreen({
               <View
                 style={[
                   styles.fontPreviewBox,
-                  { backgroundColor: theme.bg, borderColor: theme.menuHairline },
+                  { backgroundColor: theme.surfaceAlt, borderColor: theme.menuHairline },
                 ]}
               >
                 <Text style={[styles.fontPreviewMeta, { color: theme.textMuted }]}>
@@ -1285,7 +1285,7 @@ const styles = StyleSheet.create({
     paddingBottom: 44,
   },
   groupStack: {
-    gap: 12,
+    gap: 16,
   },
   advancedWrap: {
     marginTop: 18,
@@ -1303,14 +1303,14 @@ const styles = StyleSheet.create({
   },
   card: {
     borderWidth: StyleSheet.hairlineWidth,
-    borderRadius: 16,
+    borderRadius: 20,
     overflow: 'hidden',
   },
   staticRow: {
     flexDirection: 'row',
     alignItems: 'center',
     paddingHorizontal: 14,
-    paddingVertical: 13,
+    paddingVertical: 16,
     minHeight: 56,
     gap: 12,
   },
@@ -1318,9 +1318,9 @@ const styles = StyleSheet.create({
     alignItems: 'flex-start',
   },
   iconBox: {
-    width: 36,
-    height: 36,
-    borderRadius: 10,
+    width: 40,
+    height: 40,
+    borderRadius: 13,
     alignItems: 'center',
     justifyContent: 'center',
     flexShrink: 0,

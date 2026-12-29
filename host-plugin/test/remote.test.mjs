@@ -157,3 +157,56 @@ test('only the legacy empty 400 selects standalone Tether when opening a stream'
   raw.description = { capabilities: ['plugin.stream.v1'] }
   await assert.rejects(negotiate(raw, randomUUID), /第三方插件授权/)
 })
+
+test('a timed out probe replaces only an idle peer and leaves concurrent work intact', async () => {
+  const { RemoteClient } = await import('../remote/client.js')
+  const { Control } = await import('../remote/channel.js')
+  const url = 'wss://example.org'
+  const client = new RemoteClient({ uuid: randomUUID, verify: async deviceId => ({ deviceId }), gateway: async () => url })
+  const control = Object.create(Control.prototype)
+  let writes = 0
+  Object.assign(control, {
+    ready: { promise: Promise.resolve(), reject() {} }, channels: new Map(), socket: { close() {} },
+    async connect(peer) {
+      const link = {
+        id: randomUUID(), peer,
+        close() { if (!this.closed) { this.closed = true; this.onclose() } },
+        post({ id, payload }) {
+          if (payload.method === 'harness.transport.describe') {
+            this.onmessage(envelope(randomUUID(), 'rpc.response', { requestId: id, result: { status: 400, body: '' } }))
+          } else if (payload.params.method === 'POST') writes++
+        },
+      }
+      this.channels.set(link.id, link)
+      return link
+    },
+  })
+  client.controls.set(url, control)
+  const a = await client.channel('a'), b = await client.channel('b')
+  const cancel = async (host, probe, method = 'GET') => {
+    const ctrl = new AbortController()
+    const request = client.request(host, {method, path: '/api/companion/v1/instance'}, ctrl.signal, undefined, probe)
+    await new Promise(resolve => setImmediate(resolve))
+    ctrl.abort()
+    await assert.rejects(request, /取消或超时/)
+  }
+  await cancel('a', false)
+  assert.equal(await client.channel('a'), a)
+  const ctrl = new AbortController()
+  const write = client.request('a', {method:'POST',path:'/api/companion/v1/send'}, ctrl.signal)
+  await cancel('a', true)
+  assert.equal(a.pending.size, 1)
+  assert.equal(a.closed, undefined)
+  ctrl.abort()
+  await assert.rejects(write, /取消或超时/)
+  await cancel('a', true)
+  assert.equal(a.closed, true)
+  assert.equal(client.channels.has('a'), false)
+  assert.equal(await client.channel('b'), b)
+  assert.notEqual(await client.channel('a'), a)
+  assert.equal(writes, 1)
+  await cancel('b', true)
+  await cancel('a', true)
+  assert.equal(control.closed, true)
+  assert.equal(client.channels.size, 0)
+})

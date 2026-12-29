@@ -138,6 +138,8 @@ export const SettingsSection = React.memo(function SettingsSection({
 }: SettingsSectionProps) {
   const { fontScale } = useWindowDimensions();
   const largeFont = fontScale >= 1.3;
+  const tint = icon === 'Chat' ? theme.success : icon === 'Clock' ? theme.warning
+    : icon === 'Moon' || icon === 'Sun' ? (theme.mode === 'dark' ? '#CCB3FF' : '#6942BB') : theme.accent;
   const a11yLabel = `${title}，${summary}${badge ? `，${badge.label}` : ''}`;
 
   return (
@@ -146,7 +148,9 @@ export const SettingsSection = React.memo(function SettingsSection({
         styles.card,
         {
           backgroundColor: theme.surface,
-          borderColor: expanded ? theme.menuBorder : theme.border,
+          borderColor: theme.border,
+          elevation: expanded ? 3 : 1,
+          shadowColor: '#192749',
         },
       ]}
     >
@@ -158,6 +162,7 @@ export const SettingsSection = React.memo(function SettingsSection({
         onPress={onToggle}
         style={({ pressed }) => [
           styles.sectionHeader,
+          expanded && { backgroundColor: tint + '0F' },
           largeFont && styles.rowTopAligned,
           pressed && { backgroundColor: theme.surfaceAlt },
         ]}
@@ -166,7 +171,7 @@ export const SettingsSection = React.memo(function SettingsSection({
           style={[
             styles.iconBox,
             largeFont && styles.iconBoxTopAligned,
-            { backgroundColor: expanded ? theme.accentSoft : theme.surfaceAlt },
+            { backgroundColor: tint + '22' },
           ]}
           importantForAccessibility="no-hide-descendants"
           accessibilityElementsHidden={true}
@@ -174,7 +179,7 @@ export const SettingsSection = React.memo(function SettingsSection({
           <DshIcon
             name={icon}
             size={SETTINGS_ICON_SIZE}
-            color={expanded ? theme.accent : theme.textSecondary}
+            color={tint}
           />
         </View>
         <View
@@ -477,7 +482,7 @@ export const SettingsSwitchRow = React.memo(function SettingsSwitchRow({
           disabled={disabled}
           accessible={false}
           importantForAccessibility="no"
-          trackColor={{ false: theme.surfaceAlt, true: theme.accent }}
+          trackColor={{ false: theme.menuBorder, true: theme.accent }}
           thumbColor="#FFFFFF"
         />
       </View>
@@ -555,18 +560,18 @@ export function SettingsChoiceGroup<T extends string>({
                   styles.choiceChip,
                   !stacked && { flex: 1 },
                   {
-                    backgroundColor: active ? theme.accentSoft : theme.surfaceAlt,
+                    backgroundColor: active ? theme.accent : theme.surfaceAlt,
                     borderColor: active ? theme.accent : 'transparent',
                     opacity: disabled ? 0.5 : pressed ? 0.78 : 1,
                   },
                 ]}
               >
-                {active && stacked && <DshIcon name="Check" size={SETTINGS_ICON_SIZE} color={theme.accent} />}
+                {active && stacked && <DshIcon name="Check" size={SETTINGS_ICON_SIZE} color={theme.accentText} />}
                 <Text
                   style={[
                     styles.choiceChipText,
                     {
-                      color: active ? theme.accent : theme.textSecondary,
+                      color: active ? theme.accentText : theme.textSecondary,
                       fontWeight: active ? '700' : '500',
                     },
                   ]}
@@ -587,19 +592,19 @@ export function SettingsChoiceGroup<T extends string>({
 const styles = StyleSheet.create({
   card: {
     borderWidth: StyleSheet.hairlineWidth,
-    borderRadius: 16,
+    borderRadius: 20,
     overflow: 'hidden',
   },
   sectionHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     paddingHorizontal: 14,
-    paddingVertical: 14,
-    minHeight: 66,
+    paddingVertical: 18,
+    minHeight: 76,
     gap: 12,
   },
   sectionTitle: {
-    fontSize: 15.5,
+    fontSize: 16,
     lineHeight: 22,
     fontWeight: '600',
   },
@@ -610,7 +615,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     paddingHorizontal: 14,
-    paddingVertical: 13,
+    paddingVertical: 16,
     minHeight: 56,
     gap: 12,
   },
@@ -621,9 +626,9 @@ const styles = StyleSheet.create({
     opacity: 0.55,
   },
   iconBox: {
-    width: 36,
-    height: 36,
-    borderRadius: 10,
+    width: 40,
+    height: 40,
+    borderRadius: 13,
     alignItems: 'center',
     justifyContent: 'center',
     flexShrink: 0,
@@ -684,7 +689,7 @@ const styles = StyleSheet.create({
   },
   choiceBlock: {
     paddingHorizontal: 14,
-    paddingVertical: 13,
+    paddingVertical: 16,
   },
   choiceLoadingRow: {
     flexDirection: 'row',
@@ -693,8 +698,8 @@ const styles = StyleSheet.create({
   choiceRow: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: 8,
-    marginTop: 10,
+    gap: 10,
+    marginTop: 14,
   },
   choiceChip: {
     flexDirection: 'row',

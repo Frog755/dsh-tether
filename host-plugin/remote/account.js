@@ -28,6 +28,38 @@ function validateTokens(tokens) {
   return tokens
 }
 
+// Keep diagnostics useful without attaching the URL, QR id, response or credentials.
+function requestError(path, status, code) {
+  const phase = path.startsWith('auth/oauth/qr/start?') ? 'start'
+    : path.startsWith('auth/oauth/qr/') ? 'poll'
+    : path.startsWith('routing/') ? 'routing'
+    : ({
+        'auth/login': 'email', 'auth/refresh': 'refresh', 'auth/oauth/providers': 'providers',
+        'devices/register': 'register', 'devices/register-with-code': 'register',
+        'devices/reauthorize': 'renew', 'device-directory': 'directory', devices: 'directory',
+      })[path] ?? 'peer'
+  const stage = {
+    start: '发起授权', poll: '查询授权', email: '邮箱登录', refresh: '更新登录凭据',
+    providers: '获取登录平台', register: '登记设备', renew: '恢复设备授权',
+    directory: '获取电脑列表', peer: '验证设备', routing: '获取线路',
+  }[phase]
+  const reason = ['AUTH_INVALID', 'TOKEN_EXPIRED', 'DEVICE_NOT_FOUND', 'METHOD_NOT_FOUND',
+    'ACCOUNT_AUTH_REQUIRED', 'DEVICE_REVOKED', 'PEER_IDENTITY_MISMATCH', 'DEVICE_SCOPE_REQUIRED'].includes(code)
+    ? code : undefined
+  const signIn = status === 401 && ['refresh', 'directory', 'peer', 'routing'].includes(phase)
+  let hint = { 401: '请检查账号或重新登录', 403: '未获授权，请检查账号及设备权限',
+    409: '设备冲突或名额不足', 429: '请求过多，请稍后重试' }[status] || '请求失败'
+  if (status === 404) {
+    if (phase === 'renew') hint = reason === 'DEVICE_NOT_FOUND' ? '当前账号下找不到原设备'
+      : reason === 'METHOD_NOT_FOUND' ? '服务器不支持恢复授权' : '恢复接口或设备记录不可用'
+    if (phase === 'poll') hint = '找不到本次授权，请重新选择登录平台'
+    if (phase === 'start') hint = '平台入口不可用，请刷新登录平台或稍后再试'
+    if (phase === 'refresh') hint = '无法更新本机授权，请重新登录'
+  }
+  return Object.assign(new Error('DSH Remote · ' + hint + ' · ' + stage + ' (' + status + ')'),
+    { status, phase, reason, signIn: signIn || (phase === 'refresh' && status === 404) })
+}
+
 // One identity per installation and role. Only device credentials are persisted.
 export class Account {
   constructor({ role, save, state, rng, uuid, server = SERVER }) {
@@ -47,8 +79,9 @@ export class Account {
         body: body && JSON.stringify(body), signal: controller.signal,
       })
       if (!response.ok) {
-        const hint = { 401: '请检查账号或重新登录', 403: '未获授权，请检查账号及设备权限', 409: '设备冲突或名额不足', 429: '请求过多，请稍后重试' }
-        throw Object.assign(new Error('DSH Remote · ' + (hint[response.status] || '请求失败') + ' (' + response.status + ')'), { status: response.status })
+        let code
+        try { code = parseWireJson(await response.text())?.error?.code } catch { /* non-JSON response */ }
+        throw requestError(path, response.status, code)
       }
       return parseWireJson(await response.text())
     } finally { clearTimeout(timer) }
@@ -91,7 +124,7 @@ export class Account {
     return { qrId, scanUrl, expiresAt: Date.now() + expiresIn * 1000 }
   }
 
-  async pollLogin(session, name, active) {
+  async pollLogin(session, name, active, enroll = false) {
     const expired = new Error('DSH Remote 授权已过期，请重新选择平台')
     if (session.expiresAt <= Date.now()) throw expired
     const { status, token } = await this.api('auth/oauth/qr/' + encodeURIComponent(session.qrId))
@@ -100,13 +133,15 @@ export class Account {
     if (status !== 'complete' || typeof token !== 'string' || token.length < 16) {
       throw new Error('DSH Remote 授权未完成，请重试')
     }
-    await this.login({ name, accountToken: token })
+    await this.login({ name, accountToken: token }, { enroll, active })
     return true
   }
 
-  login({ email, password, code, name, accountToken }) {
+  login({ email, password, code, name, accountToken }, { enroll = false, active = () => true } = {}) {
     return this.update(async previous => {
       const { role, server } = this
+      if (!active()) throw new Error('授权已取消')
+      if (enroll && role !== 'client') throw new Error('仅手机可发起登记')
       const keys = previous ? null : x25519Keygen(this.rng)
       const device = previous?.device ?? {
         deviceId: this.uuid(), name: name.slice(0, 64), role, platform: role === 'client' ? 'android' : 'desktop',
@@ -120,30 +155,43 @@ export class Account {
       } else {
         const token = accountToken ?? (await this.api('auth/login', { email, password })).token
         if (typeof token !== 'string' || !token) throw new Error('请使用支持邮箱密码登录的账号')
-        tokens = await this.api(previous ? 'devices/reauthorize' : 'devices/register', body, token)
+        if (!active()) throw new Error('授权已取消')
+        // Enrollment is a separate, confirmed account login. Never fall back on renewal failure.
+        // Keep the installation identity so the server can enforce revocation and ownership.
+        tokens = await this.api(previous && !enroll ? 'devices/reauthorize' : 'devices/register', body, token)
       }
       return { server, device, privateKey: previous?.privateKey ?? base64.encode(keys.secretKey),
         pins: previous?.pins ?? {}, tokens: validateTokens(tokens), enabled: true }
     })
   }
 
-  async token() {
+  async token(rejected) {
     const state = await this.update(async current => {
       if (!current?.enabled) throw new Error('请先登录 DSH Remote')
-      if (current.tokens.accessTokenExpiresAt > Date.now() + 60000) return current
+      if (rejected !== undefined ? current.tokens.accessToken !== rejected
+        : current.tokens.accessTokenExpiresAt > Date.now() + 60000) return current
       const tokens = await this.api('auth/refresh', { deviceId: current.device.deviceId, refreshToken: current.tokens.refreshToken })
       return { ...current, tokens: validateTokens(tokens) }
     })
     return state.tokens.accessToken
   }
 
-  async directory() {
+  async read(path, headers) {
     const token = await this.token()
-    let list
-    try { list = await this.api('device-directory', null, token) }
+    try { return await this.api(path, null, token, headers) }
     catch (error) {
-      if (error.status !== 404) throw error
-      list = await this.api('devices', null, token)
+      if (error.status !== 401 || this.role !== 'client') throw error
+      // Only retry a GET once. The serialized update reuses another reader's refresh.
+      return this.api(path, null, await this.token(token), headers)
+    }
+  }
+
+  async directory() {
+    let list
+    try { list = await this.read('device-directory') }
+    catch (error) {
+      if (error.status !== 404 || error.phase === 'refresh') throw error
+      list = await this.read('devices')
     }
     return list.items.filter(d => d.role === 'host' && deviceIdPattern.test(d.deviceId))
   }
@@ -152,10 +200,10 @@ export class Account {
     const host = this.role === 'host'
     let route
     try {
-      route = await this.api(host ? 'routing/host' : 'routing/hosts/' + encodeURIComponent(hostId),
-        null, await this.token(), host ? { 'X-DSH-Shared-Gateway': '1' } : {})
+      route = await this.read(host ? 'routing/host' : 'routing/hosts/' + encodeURIComponent(hostId),
+        host ? { 'X-DSH-Shared-Gateway': '1' } : {})
     } catch (error) {
-      if (error.status !== 404) throw error
+      if (error.status !== 404 || error.phase === 'refresh') throw error
       route = { lane: 'standard' }
     }
     return gatewayUrl(this.server, route)
@@ -163,7 +211,7 @@ export class Account {
 
   async verify(id, expected) {
     if (!deviceIdPattern.test(id)) throw new Error('无效的设备 ID')
-    const peer = await this.api('devices/' + id, null, await this.token())
+    const peer = await this.read('devices/' + id)
     if (peer.deviceId !== id || peer.role !== (this.role === 'host' ? 'client' : 'host') ||
         !peer.membershipId || base64.decode(peer.identityKey).length !== 32 ||
         (expected !== undefined && expected !== peer.identityKey)) throw new Error('DSH Remote 设备身份校验失败')

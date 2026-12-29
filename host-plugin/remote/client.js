@@ -23,7 +23,12 @@ export class RemoteClient {
       this.controls.set(url, control)
     }
     await control.ready.promise
-    const channel = await negotiate(await control.connect(peer), this.account.uuid)
+    const raw = await control.connect(peer)
+    const channel = await negotiate(raw, this.account.uuid)
+    channel.retire = () => {
+      control.drop(raw)
+      if (!control.pending && !control.channels.size) control.close()
+    }
     this.attach(channel)
     return channel
   }
@@ -53,7 +58,7 @@ export class RemoteClient {
     }
   }
 
-  request(hostId, params, signal, onChunk) {
+  request(hostId, params, signal, onChunk, probe = false) {
     return new Promise((resolve, reject) => {
       const id = this.account.uuid()
       let channel, timer, done = false
@@ -69,6 +74,12 @@ export class RemoteClient {
       const abort = () => {
         finish(new Error('请求已取消或超时'))
         if (channel && !channel.closed) {
+          // A silent peer may never deliver a close event. Retry on a new link,
+          // without interrupting another request or closing a shared gateway.
+          if (probe && params.method === 'GET' && params.path.endsWith('/instance') && !channel.pending.size) {
+            channel.retire()
+            return
+          }
           try {
             channel.post(envelope(this.account.uuid(), 'rpc.request', { method: 'tether.cancel', params: { requestId: id } }))
           } catch { channel.close() }
