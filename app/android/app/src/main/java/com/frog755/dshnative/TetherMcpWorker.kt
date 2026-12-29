@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.Build
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -125,12 +126,7 @@ class TetherMcpWorker(
       addAction(ACTION_APPROVE)
       addAction(ACTION_DENY)
     }
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-      context.registerReceiver(approvalReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
-    } else {
-      @Suppress("DEPRECATION")
-      context.registerReceiver(approvalReceiver, filter)
-    }
+    ContextCompat.registerReceiver(context, approvalReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
   }
 
   private fun runLoop() {
