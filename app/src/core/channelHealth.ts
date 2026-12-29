@@ -1,4 +1,4 @@
-import type { HostEndpoint, RouteKind } from './types.ts';
+import type { EndpointProbeResult, HostEndpoint, RouteKind } from './types.ts';
 
 export const TIMEBASE_SAMPLES = 7;
 export const TIMEBASE_FLOOR_MS = 2;
@@ -136,6 +136,7 @@ export class ChannelHealthLedger {
   private consecutiveActiveFailures = 0;
   private lastRankAt = 0;
   private lastSwitch: SwitchRecord | null = null;
+  private switchProbes: EndpointProbeResult[] = [];
   private version = 0;
 
   private getOrCreate(url: string): ChannelHealthEntry {
@@ -263,13 +264,23 @@ export class ChannelHealthLedger {
     return { suspended, shouldRerace };
   }
 
-  recordSwitch(fromUrl: string, toUrl: string, reason: string, now = Date.now()): void {
+  recordSwitch(fromUrl: string, toUrl: string, reason: string, now = Date.now(), probes: EndpointProbeResult[] = []): void {
     if (fromUrl === toUrl) return;
     this.lastSwitch = { fromUrl, toUrl, reason, at: now };
+    this.switchProbes = probes.filter(p => !p.skipped).map(p => ({ ...p }));
     this.consecutiveActiveFailures = 0;
     const nextEntry = this.getOrCreate(toUrl);
     nextEntry.resumeGraceUntil = now + RESUME_GRACE_MS;
     this.version += 1;
+  }
+
+  // A background recovery can supersede the failed speed test still on screen.
+  switchProbesSince(url: string, endpoints: HostEndpoint[], since: number | null) {
+    const change = this.lastSwitch;
+    if (!change || change.toUrl !== url || change.at <= (since ?? 0)) return;
+    const results = this.switchProbes.filter(r =>
+      endpoints.some(ep => ep.enabled && ep.id === r.endpointId && ep.url === r.url));
+    if (results.some(r => r.url === url && r.ok)) return { results, updatedAt: change.at };
   }
 
   /** Clear suspension on manual user probe so every channel gets a fresh test. */

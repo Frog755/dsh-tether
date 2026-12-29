@@ -104,6 +104,7 @@ export interface HostNetworkPatch {
   activeEndpointId?: string;
   routes?: HostRoutes;
   routeMode?: RouteMode;
+  lastRouteReason?: string;
   baseUrl?: string;
   activeRoute?: RouteKind;
 }

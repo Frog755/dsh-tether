@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef } from 'react';
 import { AppState, DeviceEventEmitter } from 'react-native';
-import type { DshBridgeClient } from '../core/client.ts';
+import { isRemote } from '../core/remote.ts';
+import { prefersRemote, type DshBridgeClient } from '../core/client.ts';
 import type { ChannelHealthLedger } from '../core/channelHealth.ts';
 import type { HostProfile } from '../core/types.ts';
 import { loadDeviceToken } from '../services/secureStore.ts';
@@ -126,6 +127,24 @@ export function useChannelCoordinator({
       mgr.cancel();
     };
   }, [readyInstanceId, readyBaseUrl, readyRouteMode, readyGeneration, buildContext, getManager]);
+
+  // Only try to recover while temporarily on a fallback in the foreground.
+  const recovering = activeHost.status === 'ready' && !isRemote(readyBaseUrl) && prefersRemote(activeHost.profile);
+  useEffect(() => {
+    if (!recovering) return;
+    let delay = 30_000;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const retry = async () => {
+      if (AppState.currentState === 'active') {
+        await getManager(readyInstanceId).rerank('periodic', buildContext(readyInstanceId), { respectSuspend: false });
+        delay = Math.min(300_000, delay * 2);
+      }
+      if (!cancelled) timer = setTimeout(retry, delay);
+    };
+    timer = setTimeout(retry, delay);
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [recovering, readyInstanceId, readyGeneration, getManager, buildContext]);
 
   // Foreground resume re-ranking with improved weak-network cadence (P1-12).
   useEffect(() => {

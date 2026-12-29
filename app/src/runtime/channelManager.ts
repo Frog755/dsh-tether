@@ -1,3 +1,4 @@
+import { isRemote } from '../core/remote.ts';
 import {
   DshBridgeClient,
   endpointsFromHostRoutes,
@@ -6,6 +7,8 @@ import {
   mergeDiscoveredEndpoints,
   normalizeRouteMode,
   pickBestEndpoint,
+  prefersRemote,
+  routeChangeReason,
   probeAllEndpoints,
   suggestEndpointLabel,
 } from '../core/client.ts';
@@ -223,7 +226,7 @@ export class HostChannelManager {
       }
 
       if (!this.isCurrent(generation, signal)) return;
-      if (mode === 'manual' && reachableCurrent) {
+      if (reachableCurrent && (mode === 'manual' || (prefersRemote(initialProfile) && isRemote(initialProfile.baseUrl)))) {
         this.allFailedStreak = 0;
         this.lastAllFailedAt = 0;
         return;
@@ -264,11 +267,11 @@ export class HostChannelManager {
 
       const best = pickBestEndpoint(workingEndpoints, results, mode, commitProfile.baseUrl, this.ledger);
       if (best && (best.url !== commitProfile.baseUrl || best.endpointId !== commitProfile.activeEndpointId)) {
-        const reasonText = reachableCurrent
-          ? '自动切换至更低延迟通道'
-          : '当前通道不可达，已自动故障转移';
-        this.ledger.recordSwitch(commitProfile.baseUrl, best.url, reasonText);
+        const reasonText = routeChangeReason(commitProfile, best.url,
+          reachableCurrent ? '另一条线路延迟更低' : '原线路不可达，已切换备用线路');
+        this.ledger.recordSwitch(commitProfile.baseUrl, best.url, reasonText, Date.now(), results);
         ctx.onApplyPatch(this.instanceId, {
+          lastRouteReason: reasonText,
           baseUrl: best.url,
           activeEndpointId: best.endpointId,
           endpoints: workingEndpoints,
@@ -374,17 +377,12 @@ export class HostChannelManager {
 
       const best = pickBestEndpoint(latestEndpoints, results, mode, commitProfile.baseUrl, this.ledger);
       if (best && (best.url !== commitProfile.baseUrl || best.endpointId !== commitProfile.activeEndpointId)) {
-        const reasonText =
-          opts?.detailReason ??
-          (reason === 'unavailable'
-            ? '当前通道不可达，已自动故障转移'
-            : reason === 'foreground'
-              ? '回到前台重新优选通道'
-              : reason === 'network-change'
-                ? '网络变化重新优选通道'
-                : '自动切换至更优通道');
-        this.ledger.recordSwitch(commitProfile.baseUrl, best.url, reasonText);
+        const reasonText = routeChangeReason(commitProfile, best.url,
+          reason === 'unavailable' ? '原线路不可达，已切换备用线路' :
+            mode === 'manual' ? '按手动优先级选择可用线路' : opts?.detailReason ?? '另一条线路延迟更低');
+        this.ledger.recordSwitch(commitProfile.baseUrl, best.url, reasonText, Date.now(), results);
         ctx.onApplyPatch(this.instanceId, {
+          lastRouteReason: reasonText,
           baseUrl: best.url,
           activeEndpointId: best.endpointId,
           endpoints: latestEndpoints,
@@ -419,6 +417,7 @@ export class HostChannelManager {
       if (target.url !== profile.baseUrl || target.id !== profile.activeEndpointId) {
         this.ledger.recordSwitch(profile.baseUrl, target.url, '用户手动切换通道');
         ctx.onApplyPatch(this.instanceId, {
+          lastRouteReason: '手动选择线路',
           baseUrl: target.url,
           activeEndpointId: target.id,
           endpoints,

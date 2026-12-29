@@ -1,6 +1,6 @@
 {
   "name": "dsh-native-bridge",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "DSH Tether — Host bridge plugin and Web pairing console for the Tether mobile client.",
   "license": "MIT",
   "repository": {

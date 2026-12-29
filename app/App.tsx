@@ -245,7 +245,7 @@ function AppShell() {
         return;
       }
       const latencyPart = notice.latencyMs !== null ? ` · ${notice.latencyMs} ms` : '';
-      showBanner(`已切换至「${notice.label}」${latencyPart}`, 'info', 1_800);
+      showBanner(`「${notice.label}」${latencyPart} · ${notice.reason}`, 'info', 3_500);
     },
     [activeHost, showBanner],
   );

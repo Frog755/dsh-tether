@@ -9,6 +9,8 @@ import {
 interface Props {
   theme: AppTheme;
   busy: boolean;
+  routeFor?: string;
+  savedUrls?: string[];
   pair: (host: RemoteHost, code: string) => void;
 }
 
@@ -17,8 +19,8 @@ function message(err: unknown) {
     ? err.message : '连接失败，请检查网络后重试';
 }
 
-export function RemotePairing({ theme, busy, pair }: Props) {
-  const [open, setOpen] = useState(false);
+export function RemotePairing({ theme, busy, pair, routeFor, savedUrls }: Props) {
+  const [open, setOpen] = useState(Boolean(routeFor));
   const [providers, setProviders] = useState<Provider[]>([]);
   const [session, setSession] = useState<(LoginSession & { label: string })>();
   const [hosts, setHosts] = useState<RemoteHost[] | null>(null);
@@ -62,6 +64,11 @@ export function RemotePairing({ theme, busy, pair }: Props) {
     } finally { setLoading(false); }
   };
 
+  useEffect(() => {
+    if (routeFor) void refresh();
+  }, [routeFor]);
+
+  const known = selected && savedUrls?.includes('dshremote://' + selected.deviceId);
   const authorize = async (provider: Provider) => {
     setError('');
     setLoading(true);
@@ -116,7 +123,9 @@ export function RemotePairing({ theme, busy, pair }: Props) {
 
   return (
     <View style={{ borderWidth: 1, borderColor: theme.border, borderRadius: 16, padding: 6, gap: 8, backgroundColor: theme.surface }}>
-      {button(loading ? '正在连接…' : open ? '收起 DSH Remote' : '通过 DSH Remote 登录', () => {
+      {routeFor ? (
+        <Text style={{ ...hint, padding: 10 }}>为「{routeFor}」连接 DSH Remote。验证后优先使用此线路，原线路保留备用。</Text>
+      ) : button(loading ? '正在连接…' : open ? '收起 DSH Remote' : '通过 DSH Remote 登录', () => {
         setOpen(!open);
         setSession(undefined);
         setPassword('');
@@ -124,7 +133,7 @@ export function RemotePairing({ theme, busy, pair }: Props) {
       })}
       {open && <View style={{ paddingHorizontal: 10, paddingBottom: 10, gap: 10 }}>
         {error ? <Text accessibilityRole="alert" style={{ color: theme.danger }}>{error}</Text> : null}
-        {session ? <>
+        {loading ? <Text style={hint}>正在连接…</Text> : session ? <>
           <Text style={heading}>等待 {session.label} 授权</Text>
           <Text style={hint}>请在浏览器完成登录，然后返回 Tether。我们会自动查找你的电脑。</Text>
           {button('再次打开浏览器', () => void Linking.openURL(session.scanUrl).catch(() => setError('无法打开浏览器')))}
@@ -151,7 +160,7 @@ export function RemotePairing({ theme, busy, pair }: Props) {
             {button('返回平台选择', () => { setPassword(''); void listPlatforms(); })}
           </>}
         </> : <>
-          <Text style={heading}>选择电脑</Text>
+          <Text style={heading}>{routeFor ? '选择同一台电脑' : '选择电脑'}</Text>
           {!hosts.length && !error && <Text style={hint}>尚未发现电脑，请确认电脑的 Remote 插件已登录同一账号。</Text>}
           {hosts.map(host => (
             <TouchableOpacity key={host.deviceId} disabled={!host.online || busy || loading} onPress={() => { select(host); setCode(''); }}
@@ -161,10 +170,13 @@ export function RemotePairing({ theme, busy, pair }: Props) {
             </TouchableOpacity>
           ))}
           {selected && <>
+            {known ? <Text style={hint}>这条线路已保存，验证连通后即可使用。</Text> : <>
             <Text style={hint}>首次连接请在电脑 Remote 设置的「第三方插件授权」中允许 DSH Tether，再打开电脑的 /tether 页面查看配对码。独立中继可直接配对。</Text>
-            <TextInput style={field} placeholder="Tether 8 位配对码" placeholderTextColor={theme.textSecondary}
+            <TextInput style={field} accessibilityLabel="Tether 8 位配对码" placeholder="Tether 8 位配对码" placeholderTextColor={theme.textSecondary}
               keyboardType="number-pad" maxLength={8} value={code} onChangeText={v => setCode(v.replace(/\D/g, ''))} />
-            {button('通过中继配对', () => pair(selected, code), code.length !== 8, true)}
+            </>}
+            {button(routeFor ? (busy ? '正在验证…' : known ? '使用此线路' : '验证并添加线路') : '通过中继配对',
+              () => pair(selected, code), !known && code.length !== 8, true)}
           </>}
           <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
             {button('刷新列表', () => void refresh())}

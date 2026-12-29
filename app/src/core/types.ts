@@ -4,7 +4,7 @@ export type ThemeMode = 'dark' | 'light';
 
 /** Legacy route hint keys kept only for backward-compatible invite parsing & profile migration. */
 export type RouteKind = 'lan' | 'easytier' | 'relay' | 'tunnel';
-export type RouteMode = 'auto' | 'manual';
+export type RouteMode = 'auto' | 'latency' | 'manual';
 
 export interface HostRoutes {
   lan?: string;
@@ -24,7 +24,7 @@ export interface HostEndpoint {
   /** Whether this channel participates in auto-racing or manual failover. */
   enabled: boolean;
   /** Origin hint: 'auto' means discovered from host pairing/instance; 'manual' means user-created or edited. */
-  source?: 'auto' | 'manual';
+  source?: 'auto' | 'latency' | 'manual';
 }
 
 export interface EndpointProbeResult {
@@ -55,8 +55,9 @@ export interface HostProfile {
   endpoints?: HostEndpoint[];
   /** Currently active endpoint ID within `endpoints`. */
   activeEndpointId?: string;
-  /** Connection strategy: 'auto' (lowest latency) or 'manual' (priority order failover). */
+  /** Auto prefers an enabled Remote. Latency compares all routes, manual follows list order. */
   routeMode?: RouteMode;
+  lastRouteReason?: string;
   /** Legacy multi-route candidates kept for migration compatibility. */
   routes?: HostRoutes;
   /** Legacy active route key kept for migration compatibility. */

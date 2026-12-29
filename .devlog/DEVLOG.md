@@ -172,3 +172,10 @@
 - **主要操作** 手机和独立中继支持浏览器授权。DSH Tether 向 Remote 注册 `tether/companion`，电脑只需授予该流权限。手机仍须通过 Tether 配对和设备鉴权。
 - **验证** 类型检查及 139 项测试通过。上游本地环境验证了授权前拒绝、配对、会话列表、多帧事件、取消与撤权。Android 15 模拟器从 0.2.0 升级后保留设备，从手机界面进入 GitHub 的 DeepSeek Harness Remote 登录页并取消。未使用个人账号登录。
 - **关联文件** `host-plugin/remote/stream.js`、`host-plugin/remote/account.js`、`app/src/components/RemotePairing.tsx`、`host-plugin/test/remote.test.mjs`。
+
+## [2026-12-29] Tether 0.2.2 为已有电脑添加 Remote 与故障恢复
+
+- **背景** 添加 Remote 原来需要进入新设备配对页。自动测速可能把正常的 Remote 换成其他线路。
+- **主要操作** 设备卡片新增线路入口。首次添加 Remote 先用临时配对核对电脑与原配对，撤销验证设备后复用手机原有凭据。自动模式优先使用已启用的 Remote，重连失败才切换备用线路。前台定期检查恢复，记录切换原因。保留延迟优先和手动排序选项。
+- **验证** 类型检查及 148 项测试通过。使用 0.2.1 宿主插件验证添加线路后只保留原手机配对、双路会话和流式事件。Android 15 模拟器用通用包从 0.2.1 覆盖升级，原设备保留。原设备与新设备均可加载线上登录平台列表。隔离环境通过浏览器授权、同机加线路、重启、断线切换和前台自动恢复验证。修复了恢复后设备卡片仍显示离线的问题。
+- **关联文件** `app/src/screens/DevicesScreen.tsx`、`app/src/components/RemoteRouteModal.tsx`、`app/src/core/remoteRoute.ts`、`app/src/core/client.ts`、`app/src/runtime/channelManager.ts`、`app/test/remoteRoute.test.ts`。
