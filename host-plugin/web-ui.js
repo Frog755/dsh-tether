@@ -450,7 +450,7 @@ export function renderTetherWebUiHtml({ apiPrefix = '/api/companion/v1' } = {}) 
           <div class="card-head">
             <div>
               <h2 class="card-title">添加手机</h2>
-              <p class="card-sub">打开 Tether，选择「扫码配对」，扫描下方二维码。</p>
+              <p class="card-sub" id="pairGuide">正在检查可用连接方式…</p>
             </div>
           </div>
 
@@ -472,7 +472,7 @@ export function renderTetherWebUiHtml({ apiPrefix = '/api/companion/v1' } = {}) 
             </div>
           </div>
 
-          <div class="route-head"><h3>连接路线</h3><span class="hint">已配置 · 未测试连通性</span></div>
+          <div class="route-head"><h3>连接路线</h3><span class="hint" id="routeHint">已配置 · 未测试连通性</span></div>
           <div class="routes-list" id="routesList"></div>
         </section>
       </div>
@@ -487,8 +487,9 @@ export function renderTetherWebUiHtml({ apiPrefix = '/api/companion/v1' } = {}) 
           <p class="hint" id="legacyRemote" hidden>检测到已有 Remote 插件，可继续使用原连接与授权。如改用下面的内置连接，首次会另登记一台电脑；确认手机已改用新连接后，再停用旧插件并在 Remote 官网移除旧登记。</p>
               <form id="remoteForm">
               <div class="field">
-                <label>选择登录平台</label>
-                <div class="actions" id="providers"></div>
+                <div class="actions" id="providers">
+                  <button id="showProviders" class="btn btn-primary" type="button">选择登录平台</button>
+                </div>
                 <div id="authorization" hidden>
                   <a id="authorize" target="_blank" rel="noopener noreferrer" class="btn btn-primary">前往浏览器授权</a>
                   <button class="btn" id="cancelAuth" type="button">返回</button>
@@ -772,7 +773,6 @@ export function renderTetherWebUiHtml({ apiPrefix = '/api/companion/v1' } = {}) 
         $('remoteToggle').textContent = remote.enabled ? '暂停中继' : '恢复中继';
         $('remoteCodeField').hidden = remote.registered;
         $('remoteLogin').textContent = remote.registered ? '重新登录' : '连接中继';
-        if (!previous && remote.supported !== false) void loadProviders();
         failures = 0;
         if (Number.isFinite(data.serverTime)) clockOffset = data.serverTime - Date.now();
         nextPoll = Date.now() + Math.min(5000, Math.max(1000, remainingMs()));
@@ -810,11 +810,22 @@ export function renderTetherWebUiHtml({ apiPrefix = '/api/companion/v1' } = {}) 
         // Routes
         const routesEl = $('routesList');
         const entries = Array.isArray(data.routeEntries)
-          ? data.routeEntries.map(entry => [entry.kind, entry.url])
+          ? data.routeEntries.filter(entry => entry.kind !== 'loopback').map(entry => [entry.kind, entry.url])
           : Object.entries(data.routes || {});
-        routesEl.innerHTML = '';
-        if (entries.length === 0) {
-          routesEl.innerHTML = '<div class="empty">当前仅监听本机地址，暂无可用连接路线</div>';
+        const canScan = entries.length > 0;
+        $('qrBox').hidden = $('qrHint').hidden = $('copyUriBtn').hidden = $('routeHint').hidden = !canScan;
+        $('pairGuide').textContent = canScan
+          ? '打开 Tether 扫码，或通过 DSH Remote 登录并输入下方配对码。'
+          : remote.enabled || remote.pluginStream
+            ? '在手机选择「通过 DSH Remote 登录」，选择在线电脑并输入下方配对码。'
+            : '先在本页 DSH Remote 登录，再用手机登录同一账号并输入下方配对码。';
+        routesEl.replaceChildren();
+        if (!canScan) {
+          const label = document.createElement('div');
+          label.className = 'empty';
+          label.textContent = remote.registered ? '内置 DSH Remote · ' + (remote.enabled ? remote.status : '已暂停')
+            : remote.pluginStream ? '已接入外部 Remote 插件' : '未配置直连地址，可使用内置 DSH Remote。';
+          routesEl.appendChild(label);
         } else {
           for (const [key, url] of entries) {
             const row = document.createElement('div');
@@ -868,7 +879,7 @@ export function renderTetherWebUiHtml({ apiPrefix = '/api/companion/v1' } = {}) 
         const focusedDevice = document.activeElement?.dataset?.deviceId;
         listEl.innerHTML = '';
         if (devices.length === 0) {
-          listEl.innerHTML = '<div class="empty">尚未配对手机。扫码后，设备会显示在这里。</div>';
+          listEl.innerHTML = '<div class="empty">暂无已配对手机。</div>';
         } else {
           for (const dev of [...devices].sort((a, b) => b.createdAt - a.createdAt)) {
             const row = document.createElement('div');
@@ -1131,10 +1142,12 @@ export function renderTetherWebUiHtml({ apiPrefix = '/api/companion/v1' } = {}) 
           $('remoteError').textContent = err.message;
         }
       }
+      $('showProviders').onclick = loadProviders;
       async function loadProviders() {
         $('providers').textContent = '正在加载平台…';
         try {
           const { items } = await remoteAction('providers');
+          if (!items.length) throw new Error('暂无登录平台');
           $('providers').replaceChildren(...items.map(provider => {
             const btn = document.createElement('button');
             btn.type = 'button';
@@ -1162,7 +1175,10 @@ export function renderTetherWebUiHtml({ apiPrefix = '/api/companion/v1' } = {}) 
         } : {};
         $('remotePassword').value = $('remoteCode').value = '';
         try {
-          resetLogin();
+          if (action === 'login' && !values.code && (!values.email || !values.password)) {
+            throw new Error('请选择平台授权、填写主机匹配码，或输入邮箱和密码。');
+          }
+          cancelLogin();
           renderState(await remoteAction(action, values));
         } catch (err) {
           $('remoteError').textContent = err.message;

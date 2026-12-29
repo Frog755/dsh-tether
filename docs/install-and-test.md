@@ -11,6 +11,8 @@
 
 > 默认不会改动你现有的 AI-HUB profile。建议先在测试 profile 验证，确认无误后再接入主 profile。
 
+全新安装如只需 DSH Remote 中继，安装 DSH Tether 一个插件并保持默认配置即可。在本机 `/tether` 的「DSH Remote」区域登录。以下步骤仅用于手动配置私网直连。已有实例请保留原配对密钥，详见[配置项参考](../host-plugin/README.md)。
+
 ### 1. 生成稳定的配对 pepper（每个 DSH profile 独立一份）
 
 ```bash

@@ -86,7 +86,7 @@ export async function createRemoteHost(credentials, name, dispatch) {
     timer.unref?.()
   }
   async function start(run) {
-    if (!account.state?.enabled || run !== generation) return
+    if (!account.state?.enabled || run !== generation || typeof WebSocket === 'undefined') return
     status = '连接中'
     try {
       const url = await account.gateway()

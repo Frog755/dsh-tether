@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash, createHmac } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { Readable } from 'node:stream'
 import { createServer, get as httpGet } from 'node:http'
 import https from 'node:https'
@@ -75,7 +75,7 @@ async function mount(t, configOverrides = {}, { credentialStore, throwOnEffect =
   } : undefined
   const ctx = {
     credentials: {
-      async resolve(ref) { return { value: pairingPepper, source: pairingPepperSource } },
+      async resolve(ref) { return pairingPepper === null ? undefined : { value: pairingPepper, source: pairingPepperSource } },
       async readRecord(key) { return storage.records.get(String(key)) },
       async modifyRecord(_key, update) {
         if (persistFailure) throw persistFailure
@@ -319,7 +319,52 @@ function requestTlsJson(url, { method = 'GET', body, token } = {}) {
   })
 }
 
-test('pairing pepper must be a 32-byte hex secret from process environment', async t => {
+test('fresh loopback install needs no environment setup and keeps pairings on restart', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'tether-home-'))
+  const variable = process.platform === 'win32' ? 'USERPROFILE' : 'HOME'
+  const previous = process.env[variable]
+  process.env[variable] = home
+  t.after(async () => {
+    if (previous === undefined) delete process.env[variable]
+    else process.env[variable] = previous
+    await rm(home, { recursive: true, force: true })
+  })
+  const options = { pairingPepper: null, credentialStore: {} }
+  const config = { instanceId: '', pairingCode: '' }
+  const first = await mount(t, config, options)
+  const { pairingCode, instanceId } = (await first.callLocalPairingCode()).value
+  const { value } = await first.call('pair', {
+    method: 'POST', body: { pairingCode, pairingNonce: PAIRING_NONCE, deviceName: 'Phone' },
+  })
+  assert.ok(value.deviceToken)
+  const file = join(home, '.config', 'dsh-native-bridge', 'peppers', first.record.payload.pairingPepperFingerprint + '.key')
+  const secret = await readFile(file, 'utf8')
+  assert.match(secret, /^[a-f0-9]{64}$/)
+  assert.ok(!JSON.stringify(first.record).includes(secret))
+  if (process.platform !== 'win32') assert.equal((await stat(file)).mode & 0o077, 0)
+  await first.close()
+  const next = await mount(t, config, options)
+  assert.equal((await next.callLocalPairingCode()).value.instanceId, instanceId)
+  assert.equal((await next.call('sessions', { token: value.deviceToken })).res.status, 200)
+  await next.close()
+  await writeFile(file, '0'.repeat(64))
+  await assert.rejects(mount(t, config, options), /pairing pepper changed/)
+  await rm(file)
+  await assert.rejects(mount(t, config, options), { code: 'ENOENT' })
+})
+
+test('missing deployment secrets never switch to a managed pepper', async t => {
+  const credentialStore = {}
+  const first = await mount(t, {}, { credentialStore })
+  await first.close()
+  await assert.rejects(mount(t, {}, { credentialStore, pairingPepper: null }), /process environment/)
+  await assert.rejects(mount(t, {
+    extraListenHosts: ['192.168.1.2'], tlsCertFile: 'cert', tlsKeyFile: 'key',
+  }, { pairingPepper: null }), /process environment/)
+  await assert.rejects(mount(t, { pairingPepperRef: 'CUSTOM' }, { pairingPepper: null }), /process environment/)
+})
+
+test('explicit pairing pepper must be a 32-byte hex secret from process environment', async t => {
   await assert.rejects(mount(t, {}, { pairingPepperSource: 'file' }), /process environment/)
   await assert.rejects(mount(t, {}, { pairingPepper: 'not-hex' }), /32-byte hex secret/)
 })

@@ -70,7 +70,8 @@ TLS 证书生成、IP SAN 绑定、多网卡监听（如局域网 + EasyTier）�
 - `relayUrl` / `relayUrlFile`: 可选的静态或文件动态公网中转 HTTPS 地址（亦可在 Web 控制台的基础配置中直接覆盖）。
 - `tunnelUrlFile`: 可选的公网隧道地址文件（如 Cloudflare Quick Tunnel 输出的 `tunnel.url`）。
 - `pairingCode`: 可选的初始 8 位配对码；留空自动生成。
-- `pairingPepperRef`: 必填的进程环境变量名（默认 `DSH_NATIVE_BRIDGE_PAIRING_PEPPER`），须为 64 位十六进制（32 字节随机密钥，可用 `openssl rand -hex 32` 生成），重启须保持不变。
+- `pairingPepperRef` 指定进程环境变量名，默认 `DSH_NATIVE_BRIDGE_PAIRING_PEPPER`。全新实例仅监听本机且未配置默认密钥时，自动生成 32 字节随机密钥，独立保存在 `~/.config/dsh-native-bridge/peppers/<指纹>.key`。请限制文件访问权限，备份并妥善保管。丢失或更换密钥会阻止启动。
+- 自定义引用、原环境变量部署和非本机监听仍须在进程环境提供 64 位十六进制密钥。若从自动管理改为直连部署，请先把该实例原密钥文件的内容作为环境变量提供，保持实例 ID 不变。请勿为已有实例重新生成密钥。
 - `pairingCodeTtlMs`: 一次性配对码有效期（30,000–600,000 ms，默认 300,000）。
 - `routePrefix`: HTTP API 前缀（默认 `/api/companion/v1`）。
 
@@ -83,6 +84,7 @@ TLS 证书生成、IP SAN 绑定、多网卡监听（如局域网 + EasyTier）�
 - `GET <routePrefix>/pairing-code`: 获取当前配对码、多路线与 `pairUri`
 - `GET <routePrefix>/web/status`: 获取控制台状态、二维码 SVG、路线、设备列表与基础配置
 - `POST <routePrefix>/web/pairing-code/rotate`: 立即轮换新的 8 位配对码
+- `POST <routePrefix>/web/remote` 管理内置中继的登录、暂停和恢复
 - `POST <routePrefix>/web/config`: 更新基础配置（`displayName` / `pairingCodeTtlMs` / `relayUrl`）
 - `POST <routePrefix>/web/devices/revoke`: 撤销指定 `deviceId` 的访问权限
 

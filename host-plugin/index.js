@@ -1,7 +1,7 @@
 import { createRemoteHost, registerRemoteStream, remotePeer } from './remote/host.js'
 import { createServer } from 'node:http'
 import { createServer as createSecureServer } from 'node:https'
-import { createHash, randomUUID, X509Certificate } from 'node:crypto'
+import { createHash, randomBytes, randomUUID, X509Certificate } from 'node:crypto'
 import { execFile as execFileCb } from 'node:child_process'
 import { mkdir, readdir, readFile, realpath, stat, writeFile } from 'node:fs/promises'
 import { isDeepStrictEqual, promisify } from 'node:util'
@@ -42,6 +42,7 @@ import { createRequestCache, mapLimit, saveSessionLimit } from './services/opera
 
 const RECORD_KEY_SCOPE = ['dsh', 'native', 'bridge'].join('-')
 const RECORD_KEY_ID = 'pairing'
+const DEFAULT_PEPPER_REF = 'DSH_NATIVE_BRIDGE_PAIRING_PEPPER'
 const MAX_BODY_BYTES = 12 * 1024 * 1024
 const MAX_CONFIG_BYTES = 16 * 1024
 const MAX_STREAM_FRAME_BYTES = 2 * 1024 * 1024
@@ -61,7 +62,7 @@ export const Config = z.object({
   relayUrl: z.string().default('').description('Optional static HTTPS URL for a self-hosted reverse relay (e.g. GCE nginx relay).'),
   relayUrlFile: z.string().default('').description('Optional file path containing a live self-hosted HTTPS relay URL.'),
   pairingCode: z.string().default('').description('Optional eight-digit initial code. Empty generates a code retrievable on loopback.'),
-  pairingPepperRef: z.string().default('DSH_NATIVE_BRIDGE_PAIRING_PEPPER').description('CredentialRef that must resolve a 32-byte hex secret from the process environment; not stored with pairing records.'),
+  pairingPepperRef: z.string().default(DEFAULT_PEPPER_REF).description('32-byte hex secret in the process environment. Fresh loopback installs can manage the default secret in a separate private file.'),
   routePrefix: z.string().default(DEFAULT_ROUTE_PREFIX).description('HTTP API prefix; also used for the loopback code route on the DSH web server.'),
   pairingCodeTtlMs: z.number().default(300_000).description('Lifetime of the current one-use pairing code.'),
   mobileInteractionTimeoutMs: z.number().default(60_000).description('Time before unanswered mobile interactions return to desktop.'),
@@ -356,13 +357,33 @@ async function readRecord(credentials) {
   return credentials.readRecord(credentialKey(RECORD_KEY_SCOPE, RECORD_KEY_ID))
 }
 
-async function resolvePairingPepper(credentials, refName) {
+async function resolvePairingPepper(credentials, refName, stored, localOnly) {
   const { credentialRef } = await import('@deepseek-ai/dsh-credentials')
   const resolved = await credentials.resolve(credentialRef(refName))
-  if (!resolved || resolved.source !== 'env' || !/^[a-f0-9]{64}$/i.test(resolved.value)) {
+  if (resolved?.source === 'env' && /^[a-f0-9]{64}$/i.test(resolved.value)) {
+    return { pairingPepper: Buffer.from(resolved.value, 'hex') }
+  }
+  // Never replace a missing deployment secret or accept a malformed override.
+  if (resolved || refName !== DEFAULT_PEPPER_REF || !localOnly ||
+      (stored && stored.payload?.managedPepper !== true)) {
     throw new Error(`pairingPepperRef must resolve a 32-byte hex secret from the process environment (${refName})`)
   }
-  return Buffer.from(resolved.value, 'hex')
+
+  // Keep the secret outside the pairing database. Its existing fingerprint
+  // identifies the file independently of user-editable instance names.
+  const dir = join(homedir(), '.config', 'dsh-native-bridge', 'peppers')
+  if (!stored) {
+    const pairingPepper = randomBytes(32)
+    const fingerprint = createHash('sha256').update(pairingPepper).digest('hex')
+    await mkdir(dir, { recursive: true, mode: 0o700 })
+    await writeFile(join(dir, fingerprint + '.key'), pairingPepper.toString('hex'), { flag: 'wx', mode: 0o600 })
+    return { pairingPepper, managedPepper: true }
+  }
+  const fingerprint = stored.payload.pairingPepperFingerprint
+  if (!/^[a-f0-9]{64}$/.test(fingerprint)) throw new Error('invalid pairing pepper fingerprint')
+  const hex = await readFile(join(dir, fingerprint + '.key'), 'utf8')
+  if (!/^[a-f0-9]{64}$/.test(hex)) throw new Error('invalid managed pairing pepper')
+  return { pairingPepper: Buffer.from(hex, 'hex'), managedPepper: true }
 }
 
 async function saveRecord(credentials, record, expectedRecord) {
@@ -469,11 +490,13 @@ export async function apply(ctx, rawConfig) {
     throw new Error('instanceId conflicts with the persisted pairing store; migrate or revoke pairings before changing it')
   }
   const instanceId = rawConfig.instanceId || storedId || `dsh-${randomUUID()}`
-  const pairingPepper = await resolvePairingPepper(credentials, rawConfig.pairingPepperRef)
+  const { pairingPepper, managedPepper } = await resolvePairingPepper(
+    credentials, rawConfig.pairingPepperRef, stored, !hasRemoteListener,
+  )
   const registry = new PairingRegistry({ instanceId, pairingCode: rawConfig.pairingCode, pairingPepper, record: stored })
   if (stored?.kind === 'grant' && stored.payload?.version >= 2
     && stored.payload.pairingPepperFingerprint !== registry.pepperFingerprint()) {
-    throw new Error('pairing pepper changed or is unavailable; restore the original process-environment secret before starting this bridge')
+    throw new Error('pairing pepper changed or is unavailable; restore the original secret before starting this bridge')
   }
   let pairingCode = rawConfig.pairingCode
   const expectedActiveHash = pairingCode
@@ -520,6 +543,7 @@ export async function apply(ctx, rawConfig) {
   let persistedRecord = stored
   const currentRecord = () => {
     const record = registry.toRecord()
+    if (managedPepper) record.payload.managedPepper = true
     record.payload.activePairingCodeHash = pairingCode ? registry.codeHash(pairingCode) : ''
     record.payload.activePairingCodeExpiresAt = pairingCodeExpiresAt
     const prefs = serializeUiPrefs()
