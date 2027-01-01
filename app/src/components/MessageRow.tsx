@@ -1,6 +1,5 @@
 import React, { useMemo, useState } from 'react';
 import {
-  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -14,6 +13,7 @@ import { formatMessageTime, formatTokenCount } from '../core/sync.ts';
 import type { AppTheme } from '../theme.ts';
 import { DshIcon } from './DshIcon.tsx';
 import { MarkdownText } from './MarkdownText.tsx';
+import { SelectableContainer } from './SelectableContainer.tsx';
 import { TouchIconButton } from './TouchIconButton.tsx';
 
 function DatabaseStackIcon({ size = 14, color }: { size?: number; color: string }) {
@@ -127,7 +127,7 @@ const TraceStepItem = React.memo(function TraceStepItem({
       </Pressable>
 
       {hasDetail && stepOpen ? (
-        <View style={[styles.traceDetailBox, { backgroundColor: theme.codeBg, borderColor: theme.divider }]}>
+        <SelectableContainer style={[styles.traceDetailBox, { backgroundColor: theme.codeBg, borderColor: theme.divider }]}>
           {showFull ? (
             <ScrollView
               nestedScrollEnabled
@@ -135,7 +135,7 @@ const TraceStepItem = React.memo(function TraceStepItem({
               showsVerticalScrollIndicator
             >
               <Text
-                selectable={Platform.OS !== 'android'}
+                selectable
                 style={[styles.detailMonoText, { color: theme.textSecondary }]}
               >
                 {detail}
@@ -143,7 +143,7 @@ const TraceStepItem = React.memo(function TraceStepItem({
             </ScrollView>
           ) : (
             <Text
-              selectable={Platform.OS !== 'android'}
+              selectable
               numberOfLines={step.kind === 'thinking' ? 8 : 5}
               style={[styles.detailMonoText, { color: theme.textSecondary }]}
             >
@@ -176,7 +176,7 @@ const TraceStepItem = React.memo(function TraceStepItem({
               <Text style={[styles.inlineActionText, { color: theme.accent }]}>复制</Text>
             </Pressable>
           </View>
-        </View>
+        </SelectableContainer>
       ) : null}
     </View>
   );
@@ -209,29 +209,24 @@ export const MessageRow = React.memo(function MessageRow({
     const userLineHeight = Math.round(fontSize * 1.55);
     return (
       <View style={[styles.userMsgBlock, { maxWidth: userBubbleMaxWidth }]}>
-        <Pressable
-          accessibilityRole="text"
-          accessibilityHint="长按可复制消息"
+        <SelectableContainer
           accessibilityState={{ busy: Boolean(item.pending) }}
-          delayLongPress={360}
-          onLongPress={() => onCopy(item.text, '已复制消息')}
-          style={({ pressed }) => [
+          style={[
             styles.userBubble,
             {
               backgroundColor: item.failed ? theme.dangerSoft : theme.userBubble,
               borderColor: item.failed ? theme.danger : 'transparent',
               borderWidth: item.failed ? StyleSheet.hairlineWidth : 0,
-              opacity: pressed ? 0.88 : 1,
             },
           ]}
         >
           <Text
-            selectable={Platform.OS !== 'android'}
+            selectable
             style={{ color: theme.userText, fontSize, lineHeight: userLineHeight }}
           >
             {item.text}
           </Text>
-        </Pressable>
+        </SelectableContainer>
         <View style={styles.userActionRow}>
           {item.failed ? (
             <View style={styles.statusMetaRow} accessible accessibilityRole="alert" accessibilityLabel="消息发送失败">
@@ -374,7 +369,7 @@ export const MessageRow = React.memo(function MessageRow({
         </Pressable>
 
         {toolExpanded && detailText ? (
-          <View style={[styles.toolDetailWrap, { borderTopColor: theme.divider }]}>
+          <SelectableContainer style={[styles.toolDetailWrap, { borderTopColor: theme.divider }]}>
             <View style={styles.detailActionBar}>
               {longToolText ? (
                 <Pressable
@@ -413,7 +408,7 @@ export const MessageRow = React.memo(function MessageRow({
               ]}
             >
               <Text
-                selectable={Platform.OS !== 'android'}
+                selectable
                 style={[styles.toolBodyText, { color: theme.textSecondary }]}
               >
                 {detailText}
@@ -431,7 +426,7 @@ export const MessageRow = React.memo(function MessageRow({
               <DshIcon name="ChevronUp" size={15} color={theme.accent} />
               <Text style={[styles.collapseFooterText, { color: theme.accent }]}>收起详情</Text>
             </Pressable>
-          </View>
+          </SelectableContainer>
         ) : null}
       </View>
     );
@@ -489,6 +484,7 @@ export const MessageRow = React.memo(function MessageRow({
   return (
     <View style={styles.assistantBubble}
       onLayout={onAnswerLayout ? e => onAnswerLayout(item, e.nativeEvent.layout.height) : undefined}>
+      <SelectableContainer style={styles.selectableContent}>
       {item.thinking ? (
         <Pressable
           accessibilityRole="button"
@@ -524,7 +520,7 @@ export const MessageRow = React.memo(function MessageRow({
         <View style={[styles.thinkingBox, { backgroundColor: theme.surface, borderLeftColor: theme.border }]}>
           <ScrollView nestedScrollEnabled showsVerticalScrollIndicator style={styles.thinkingScroll}>
             <Text
-              selectable={Platform.OS !== 'android'}
+              selectable
               style={{ color: theme.textMuted, fontSize: thinkingSize, lineHeight: Math.round(thinkingSize * 1.55) }}
             >
               {item.thinking}
@@ -559,7 +555,6 @@ export const MessageRow = React.memo(function MessageRow({
           streaming={Boolean(item.streaming)}
           theme={theme}
           fontSize={fontSize}
-          onLongPress={onLongPressMessage && !item.streaming ? openReplyActions : undefined}
         />
       ) : item.streaming ? (
         <Text
@@ -608,6 +603,7 @@ export const MessageRow = React.memo(function MessageRow({
           </View>
         </View>
       ) : null}
+      </SelectableContainer>
     </View>
   );
 });
@@ -645,6 +641,10 @@ const styles = StyleSheet.create({
     alignSelf: 'stretch',
     paddingVertical: 4,
     marginBottom: 16,
+  },
+  selectableContent: {
+    minWidth: 0,
+    alignSelf: 'stretch',
   },
   assistantActionRow: {
     paddingTop: 2,

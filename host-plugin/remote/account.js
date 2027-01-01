@@ -2,7 +2,7 @@ import { base64, x25519Keygen } from './vendor.js'
 import { parseWireJson } from './codec.js'
 
 export const SERVER = 'https://dsh.r2049.cn'
-export const VERSION = '0.2.4'
+export const VERSION = '0.2.5'
 export const deviceIdPattern = /^(?:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|[0-9A-HJKMNP-TV-Z]{26})$/i
 const origin = /^https:\/\/[a-z0-9.-]+(?::[0-9]{1,5})?$/i
 

@@ -1,6 +1,5 @@
 import React, { useMemo, useState } from 'react';
 import {
-  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -352,7 +351,7 @@ const DshUiNode = React.memo(function DshUiNode({
     return (
       <Text
         accessibilityRole={isBold ? 'header' : undefined}
-        selectable={Platform.OS !== 'android'}
+        selectable
         style={{
           color,
           fontSize,
@@ -402,7 +401,7 @@ const DshUiNode = React.memo(function DshUiNode({
             {title}
           </Text>
         ) : null}
-        <Text selectable={Platform.OS !== 'android'} style={{ color: theme.text, fontSize: 14, lineHeight: 20 }}>
+        <Text selectable style={{ color: theme.text, fontSize: 14, lineHeight: 20 }}>
           {content}
         </Text>
       </View>
@@ -540,7 +539,7 @@ const DshUiNode = React.memo(function DshUiNode({
                 {ordered ? `${idx + 1}.` : '•'}
               </Text>
               <View style={{ flex: 1 }}>
-                <Text selectable={Platform.OS !== 'android'} style={{ color: theme.text, fontSize: 14, lineHeight: 20 }}>
+                <Text selectable style={{ color: theme.text, fontSize: 14, lineHeight: 20 }}>
                   {label}
                 </Text>
                 {desc ? <Text style={{ color: theme.textMuted, fontSize: 12, marginTop: 2 }}>{desc}</Text> : null}
@@ -566,7 +565,7 @@ const DshUiNode = React.memo(function DshUiNode({
             ]}
           >
             <Text style={{ color: theme.textMuted, fontSize: 13, width: 100 }}>{uiStr(p.key ?? p.label)}</Text>
-            <Text selectable={Platform.OS !== 'android'} style={{ color: theme.text, fontSize: 13, flex: 1 }}>
+            <Text selectable style={{ color: theme.text, fontSize: 13, flex: 1 }}>
               {uiStr(p.value)}
             </Text>
           </View>
@@ -621,7 +620,7 @@ const DshUiNode = React.memo(function DshUiNode({
   if (type === 'code') {
     return (
       <ScrollView horizontal nestedScrollEnabled style={[styles.codeMini, { backgroundColor: theme.codeBg, borderColor: theme.codeBorder }]}>
-        <Text selectable={Platform.OS !== 'android'} style={{ fontFamily: 'monospace', fontSize: 13, lineHeight: 20, color: theme.text }}>
+        <Text selectable style={{ fontFamily: 'monospace', fontSize: 13, lineHeight: 20, color: theme.text }}>
           {uiStr(node.code ?? node.content)}
         </Text>
       </ScrollView>
@@ -670,14 +669,14 @@ const DshUiNode = React.memo(function DshUiNode({
     return (
       <View style={[styles.callout, { backgroundColor: theme.surfaceAlt, borderLeftColor: theme.border }]}>
         <Text style={{ color: theme.textMuted, fontSize: 12, fontWeight: '600', marginBottom: 2 }}>{type || '组件'}</Text>
-        <Text selectable={Platform.OS !== 'android'} style={{ color: theme.textSecondary, fontSize: 13, lineHeight: 19 }}>
+        <Text selectable style={{ color: theme.textSecondary, fontSize: 13, lineHeight: 19 }}>
           {fallbackText}
         </Text>
       </View>
     );
   }
   return (
-    <Text selectable={Platform.OS !== 'android'} style={{ color: theme.textMuted, fontSize: 12, fontFamily: 'monospace' }}>
+    <Text selectable style={{ color: theme.textMuted, fontSize: 12, fontFamily: 'monospace' }}>
       {JSON.stringify(node).slice(0, 260)}
     </Text>
   );

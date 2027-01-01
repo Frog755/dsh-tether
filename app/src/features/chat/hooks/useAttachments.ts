@@ -2,14 +2,28 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import * as ImagePicker from 'expo-image-picker';
 import * as DocumentPicker from 'expo-document-picker';
 import type { DshBridgeClient } from '../../../core/client.ts';
+import {
+  MAX_IMAGE_ATTACHMENTS,
+  prepareImageAttachment,
+  totalAttachmentsBase64Bytes,
+} from '../../../core/imageAttachment.ts';
 import type { ImageAttachment } from '../../../core/types.ts';
 
-export const MAX_IMAGE_ATTACHMENTS = 4;
+export { MAX_IMAGE_ATTACHMENTS };
 const MAX_UPLOAD_FILE_BYTES = 8 * 1024 * 1024; // Match the host limit before Base64 expansion.
 
-function normalizeImageMime(mime?: string | null): ImageAttachment['mediaType'] {
-  if (mime === 'image/png' || mime === 'image/webp' || mime === 'image/gif') return mime;
-  return 'image/jpeg';
+function formatImageRejectReason(reason: 'empty' | 'unsupported-format' | 'too-large', originalImage: boolean): string {
+  if (reason === 'unsupported-format') {
+    return originalImage
+      ? '不支持的图片格式，请切换为“压缩”模式或选择 JPG/PNG/WebP/GIF 图片'
+      : '不支持的图片格式，请选择 JPG/PNG/WebP/GIF 图片';
+  }
+  if (reason === 'too-large') {
+    return originalImage
+      ? '图片总大小超过单次发送上限（约 8 MB），请切换“压缩”模式或减少图片数量'
+      : '图片总大小超过单次发送上限（约 8 MB），请减少图片数量';
+  }
+  return '读取图片数据失败';
 }
 
 interface UseAttachmentsOptions {
@@ -92,20 +106,23 @@ export function useAttachments({
       if (capturedEpoch !== epochRef.current) return;
       if (res.canceled || !res.assets?.length) return;
       const asset = res.assets[0];
-      if (!asset.base64) {
-        onError('读取照片数据失败');
-        return;
-      }
       if (attachmentsRef.current.length >= MAX_IMAGE_ATTACHMENTS) {
         onToast(`最多添加 ${MAX_IMAGE_ATTACHMENTS} 张图片`);
         return;
       }
-      const nextImg: ImageAttachment = {
-        uri: asset.uri,
-        mediaType: normalizeImageMime(asset.mimeType),
-        data: asset.base64,
-        name: asset.fileName || `photo-${Date.now()}.jpg`,
-      };
+      const prepared = prepareImageAttachment(asset, {
+        existingBase64Bytes: totalAttachmentsBase64Bytes(attachmentsRef.current),
+        fallbackPrefix: 'photo',
+      });
+      if (!prepared.ok) {
+        onError(
+          prepared.reason === 'empty'
+            ? '读取照片数据失败'
+            : formatImageRejectReason(prepared.reason, originalImage),
+        );
+        return;
+      }
+      const nextImg = prepared.attachment;
       setAttachments(prev => (prev.length >= MAX_IMAGE_ATTACHMENTS ? prev : [...prev, nextImg]));
       onToast('已添加 1 张照片');
     } catch (err) {
@@ -137,28 +154,51 @@ export function useAttachments({
       });
       if (capturedEpoch !== epochRef.current) return;
       if (res.canceled || !res.assets?.length) return;
-      const valid: ImageAttachment[] = [];
-      for (const asset of res.assets) {
-        if (!asset.base64) continue;
-        valid.push({
-          uri: asset.uri,
-          mediaType: normalizeImageMime(asset.mimeType),
-          data: asset.base64,
-          name: asset.fileName || `image-${Date.now()}.jpg`,
-        });
-      }
       const remainingNow = MAX_IMAGE_ATTACHMENTS - attachmentsRef.current.length;
-      if (remainingNow <= 0 || valid.length === 0) {
-        if (remainingNow <= 0) onToast(`最多添加 ${MAX_IMAGE_ATTACHMENTS} 张图片`);
+      if (remainingNow <= 0) {
+        onToast(`最多添加 ${MAX_IMAGE_ATTACHMENTS} 张图片`);
         return;
       }
-      const toAdd = valid.slice(0, remainingNow);
-      setAttachments(prev => [...prev, ...toAdd].slice(0, MAX_IMAGE_ATTACHMENTS));
-      const skipped = valid.length - toAdd.length;
-      if (skipped > 0) {
-        onToast(`已添加 ${toAdd.length} 张图片（已达 ${MAX_IMAGE_ATTACHMENTS} 张上限）`);
+      const valid: ImageAttachment[] = [];
+      let runningBytes = totalAttachmentsBase64Bytes(attachmentsRef.current);
+      let firstReject: 'empty' | 'unsupported-format' | 'too-large' | null = null;
+      let rejectedCount = 0;
+      let overflowCount = 0;
+
+      for (const asset of res.assets) {
+        if (valid.length >= remainingNow) {
+          overflowCount += 1;
+          continue;
+        }
+        const prepared = prepareImageAttachment(asset, {
+          existingBase64Bytes: runningBytes,
+          fallbackPrefix: 'image',
+        });
+        if (!prepared.ok) {
+          rejectedCount += 1;
+          if (!firstReject) firstReject = prepared.reason;
+          continue;
+        }
+        valid.push(prepared.attachment);
+        runningBytes += prepared.attachment.data.length;
+      }
+
+      if (valid.length === 0) {
+        if (firstReject) {
+          onError(formatImageRejectReason(firstReject, originalImage));
+        }
+        return;
+      }
+
+      setAttachments(prev => [...prev, ...valid].slice(0, MAX_IMAGE_ATTACHMENTS));
+      if (rejectedCount > 0 && firstReject) {
+        onError(
+          `已添加 ${valid.length} 张图片，另有 ${rejectedCount} 张未添加：${formatImageRejectReason(firstReject, originalImage)}`,
+        );
+      } else if (overflowCount > 0) {
+        onToast(`已添加 ${valid.length} 张图片（已达 ${MAX_IMAGE_ATTACHMENTS} 张上限）`);
       } else {
-        onToast(`已添加 ${toAdd.length} 张图片`);
+        onToast(`已添加 ${valid.length} 张图片`);
       }
     } catch (err) {
       if (capturedEpoch !== epochRef.current) return;

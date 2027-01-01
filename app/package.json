@@ -1,6 +1,6 @@
 {
   "name": "dsh-native-client",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "private": true,
   "description": "Tether — Android-first React Native (Expo) companion client for DSH.",
   "main": "index.ts",
@@ -19,6 +19,7 @@
     "expo-clipboard": "~7.0.0",
     "expo-crypto": "~14.0.0",
     "expo-document-picker": "~13.0.3",
+    "expo-file-system": "~18.0.12",
     "expo-font": "~13.0.4",
     "expo-image-picker": "~16.0.6",
     "expo-notifications": "~0.29.0",

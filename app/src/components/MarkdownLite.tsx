@@ -1,5 +1,5 @@
 import React, { useMemo } from 'react';
-import { Linking, Platform, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Linking, ScrollView, StyleSheet, Text, View } from 'react-native';
 import * as Clipboard from 'expo-clipboard';
 import { ChatTable } from './ChatTable.tsx';
 import type { AppTheme } from '../theme.ts';
@@ -109,7 +109,7 @@ export const MarkdownLite = React.memo(function MarkdownLite({
               showsHorizontalScrollIndicator={false}
               style={[styles.codeBox, { backgroundColor: theme.codeBg, borderColor: theme.codeBorder }]}
             >
-              <Text selectable={Platform.OS !== 'android'} style={[styles.codeText, { color: theme.text }]}>
+              <Text selectable style={[styles.codeText, { color: theme.text }]}>
                 {block.content}
               </Text>
             </ScrollView>
@@ -126,7 +126,7 @@ export const MarkdownLite = React.memo(function MarkdownLite({
               key={idx}
               accessibilityRole="header"
               textBreakStrategy="balanced"
-              selectable={Platform.OS !== 'android'}
+              selectable
               style={{
                 color,
                 fontSize: hSize,
@@ -146,7 +146,7 @@ export const MarkdownLite = React.memo(function MarkdownLite({
               key={idx}
               style={[styles.quote, { borderLeftColor: theme.accent, backgroundColor: theme.accentSoft }]}
             >
-              <Text selectable={Platform.OS !== 'android'} style={{ color: theme.textSecondary, fontSize, lineHeight }}>
+              <Text selectable style={{ color: theme.textSecondary, fontSize, lineHeight }}>
                 {renderInlineMarkdownNodes(block.content, theme, theme.textSecondary, fontSize, `ml-q-${idx}`)}
               </Text>
             </View>
@@ -160,7 +160,7 @@ export const MarkdownLite = React.memo(function MarkdownLite({
                   <Text style={{ color: theme.accent, fontSize, lineHeight, minWidth: 20, paddingRight: 8 }}>
                     {block.ordered ? `${itemIdx + 1}.` : '•'}
                   </Text>
-                  <Text selectable={Platform.OS !== 'android'} style={{ flex: 1, color, fontSize, lineHeight }}>
+                  <Text selectable style={{ flex: 1, color, fontSize, lineHeight }}>
                     {renderInlineMarkdownNodes(item, theme, color, fontSize, `ml-l-${idx}-${itemIdx}`)}
                   </Text>
                 </View>
@@ -183,7 +183,7 @@ export const MarkdownLite = React.memo(function MarkdownLite({
           );
         }
         return (
-          <Text key={idx} selectable={Platform.OS !== 'android'} style={{ color, fontSize, lineHeight }}>
+          <Text key={idx} selectable style={{ color, fontSize, lineHeight }}>
             {renderInlineMarkdownNodes(block.content, theme, color, fontSize, `ml-p-${idx}`)}
           </Text>
         );

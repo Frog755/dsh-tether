@@ -1,6 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -29,7 +28,6 @@ interface Props {
   textColor?: string;
   fontSize?: number;
   streaming?: boolean;
-  onLongPress?: () => void;
 }
 
 const DSH_UI_LANGS = new Set(['dsh-ui', 'ui', 'widget']);
@@ -216,7 +214,7 @@ const CodeBlock = React.memo(function CodeBlock({
         </RichContentBoundary>
       ) : (
         <ScrollView horizontal nestedScrollEnabled showsHorizontalScrollIndicator>
-          <Text selectable={Platform.OS !== 'android'} style={[styles.codeBody, { color: theme.text }]}>
+          <Text selectable style={[styles.codeBody, { color: theme.text }]}>
             {content}
           </Text>
         </ScrollView>
@@ -255,7 +253,7 @@ const MarkdownBlockView = React.memo(function MarkdownBlockView({
       <Text
         accessibilityRole="header"
         textBreakStrategy="balanced"
-        selectable={Platform.OS !== 'android'}
+        selectable
         style={{
           color,
           maxWidth: proseWidth,
@@ -274,7 +272,7 @@ const MarkdownBlockView = React.memo(function MarkdownBlockView({
       <View
         style={[styles.quote, { maxWidth: proseWidth, borderLeftColor: theme.accent, backgroundColor: theme.surface }]}
       >
-        <Text selectable={Platform.OS !== 'android'} style={{ color: theme.textSecondary, fontSize, lineHeight }}>
+        <Text selectable style={{ color: theme.textSecondary, fontSize, lineHeight }}>
           {renderInlineMarkdownNodes(block.content, theme, theme.textSecondary, fontSize, `q-${index}`)}
         </Text>
       </View>
@@ -289,7 +287,7 @@ const MarkdownBlockView = React.memo(function MarkdownBlockView({
               paddingRight: 8, fontVariant: ['tabular-nums'] }}>
               {block.ordered ? `${itemIdx + 1}.` : '•'}
             </Text>
-            <Text selectable={Platform.OS !== 'android'} style={{ flex: 1, color, fontSize, lineHeight }}>
+            <Text selectable style={{ flex: 1, color, fontSize, lineHeight }}>
               {renderInlineMarkdownNodes(item, theme, color, fontSize, `l-${index}-${itemIdx}`)}
             </Text>
           </View>
@@ -311,7 +309,7 @@ const MarkdownBlockView = React.memo(function MarkdownBlockView({
     );
   }
   return (
-    <Text selectable={Platform.OS !== 'android'} style={{ color, fontSize, lineHeight, maxWidth: proseWidth, marginBottom: 3 }}>
+    <Text selectable style={{ color, fontSize, lineHeight, maxWidth: proseWidth, marginBottom: 3 }}>
       {renderInlineMarkdownNodes(block.content, theme, color, fontSize, `p-${index}`)}
     </Text>
   );
@@ -323,7 +321,6 @@ export const MarkdownText = React.memo(function MarkdownText({
   textColor,
   fontSize = 16,
   streaming = false,
-  onLongPress,
 }: Props) {
   const color = textColor ?? theme.text;
   // Keep prose near 40 full-width characters on tablets. Tables and code can use the full row.
@@ -342,7 +339,7 @@ export const MarkdownText = React.memo(function MarkdownText({
     <View style={styles.container}>
       {blocks.map((block, idx) => {
         const key = `${block.type}-${block.startOffset}`;
-        const content = (
+        return (
           <MarkdownBlockView
             key={key}
             block={block}
@@ -353,20 +350,6 @@ export const MarkdownText = React.memo(function MarkdownText({
             lineHeight={lineHeight}
             proseWidth={proseWidth}
           />
-        );
-        // Keep the reply menu's responder out of tables, code and interactive widgets.
-        if (!onLongPress || block.type === 'table' || block.type === 'code' || block.type === 'hr') {
-          return content;
-        }
-        return (
-          <Pressable
-            key={key}
-            accessibilityHint="长按打开回复操作菜单，可复制、选择文字或查看源码"
-            delayLongPress={360}
-            onLongPress={onLongPress}
-          >
-            {content}
-          </Pressable>
         );
       })}
       {streaming ? (

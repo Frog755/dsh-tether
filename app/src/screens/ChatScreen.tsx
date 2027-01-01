@@ -38,7 +38,22 @@ import { AnchoredMenu, type OverlayHandle } from '../components/AnchoredMenu.tsx
 import { ChatActivityRow, ChatSkeleton } from '../components/ChatActivityRow.tsx';
 import { CommandPanel } from '../components/CommandPanel.tsx';
 import { ContextLimitSheet } from '../components/ContextLimitSheet.tsx';
-import { latestSequence, newTurns, readingOffset } from '../core/chatPresentation.ts';
+import { latestSequence, newTurns } from '../core/chatPresentation.ts';
+import {
+  computeStreamingAnswerAdjustment,
+  computeViewportResizeAdjustment,
+  createChatScrollState,
+  onListMomentumScrollBegin,
+  onListMomentumScrollEnd,
+  onListScroll,
+  onListScrollBeginDrag,
+  onListScrollEndDrag,
+  onListTouchStart,
+  onRequestScrollToBottom,
+  shouldAutoScrollOnContentSizeChange,
+  type ChatScrollState,
+  type ScrollEffect,
+} from '../core/chatScroll.ts';
 import { DrawerPanContext } from '../features/chat/DrawerPanContext.ts';
 import { drawerEdgeWidth, drawerTarget } from '../features/chat/drawerGesture.ts';
 import { getDrawerWidth, DrawerModal, type DrawerCacheData } from '../components/DrawerModal.tsx';
@@ -490,14 +505,10 @@ export function ChatScreen({
     setInspectState(null);
     setDraftConflict(null);
     setShowScrollBottom(false);
-    viewport.current = { height: 0, offset: 0 };
-    momentum.current = false;
+    scrollStateRef.current = createChatScrollState();
     answerLayout.current = null;
     setReadThrough(null);
     awayFromBottomRef.current = false;
-    isNearBottomRef.current = true;
-    touchingList.current = false;
-    jumpUntil.current = 0;
     if (scrollRafRef.current !== null) {
       cancelAnimationFrame(scrollRafRef.current);
       scrollRafRef.current = null;
@@ -588,46 +599,80 @@ export function ChatScreen({
     onToast: showToast,
   });
 
-  // Scroll refs & coalesced RAF scroll-to-bottom.
+  // Scroll refs & unified follow-state controller.
   const listRef = useRef<FlatList<ChatDisplayMessage>>(null);
-  const isNearBottomRef = useRef(true);
   const awayFromBottomRef = useRef(false);
   const scrollRafRef = useRef<number | null>(null);
-  const touchingList = useRef(false);
-  const jumpUntil = useRef(0);
+  const scrollStateRef = useRef<ChatScrollState>(createChatScrollState());
   const lastSequenceRef = useRef(-1);
-  const viewport = useRef({ height: 0, offset: 0 });
-  const momentum = useRef(false);
   const answerLayout = useRef<{ key: string; height: number; streaming: boolean } | null>(null);
+  const isSearchActiveRef = useRef(false);
+  const followRepliesRef = useRef(preferences.followReplies);
+  followRepliesRef.current = preferences.followReplies;
 
-  const scrollToBottomCoalesced = useCallback((animated: boolean) => {
-    if (scrollRafRef.current !== null) return;
-    scrollRafRef.current = requestAnimationFrame(() => {
+  const cancelPendingAutoScroll = useCallback(() => {
+    if (scrollRafRef.current !== null) {
+      cancelAnimationFrame(scrollRafRef.current);
       scrollRafRef.current = null;
-      if (!touchingList.current) listRef.current?.scrollToOffset({ offset: 0, animated: animated && !reduceMotion });
-    });
-  }, [reduceMotion]);
+    }
+  }, []);
+
+  const applyScrollEffect = useCallback(
+    (effect: ScrollEffect) => {
+      if (effect.cancelPendingAutoScroll) cancelPendingAutoScroll();
+      if (effect.clearReadThrough) setReadThrough(null);
+      if (effect.markReadThrough) setReadThrough(prev => prev ?? lastSequenceRef.current);
+      if (effect.awayFromBottom !== undefined && effect.awayFromBottom !== awayFromBottomRef.current) {
+        awayFromBottomRef.current = effect.awayFromBottom;
+        setShowScrollBottom(effect.awayFromBottom);
+      }
+      if (effect.scrollToOffset !== undefined) {
+        listRef.current?.scrollToOffset({ offset: effect.scrollToOffset, animated: false });
+      }
+    },
+    [cancelPendingAutoScroll],
+  );
+
+  const scrollToBottomCoalesced = useCallback(
+    (animated: boolean, force = false) => {
+      if (scrollRafRef.current !== null) return;
+      scrollRafRef.current = requestAnimationFrame(() => {
+        scrollRafRef.current = null;
+        const state = scrollStateRef.current;
+        if (!force) {
+          if (
+            !shouldAutoScrollOnContentSizeChange(state, {
+              followReplies: followRepliesRef.current,
+              isSearchActive: isSearchActiveRef.current,
+              now: Date.now(),
+            })
+          ) {
+            return;
+          }
+        } else if (state.isDragging || state.isMomentum || state.followMode === 'detached') {
+          return;
+        }
+        listRef.current?.scrollToOffset({ offset: 0, animated: animated && !reduceMotion });
+      });
+    },
+    [reduceMotion],
+  );
 
   useEffect(() => {
     return () => {
-      if (scrollRafRef.current !== null) {
-        cancelAnimationFrame(scrollRafRef.current);
-        scrollRafRef.current = null;
-      }
+      cancelPendingAutoScroll();
     };
-  }, []);
+  }, [cancelPendingAutoScroll]);
 
   const handleScrollToBottom = useCallback(() => {
-    touchingList.current = false;
-    momentum.current = false;
-    // Some Android scrolls emit no momentum-end. Never latch follow mode off.
-    jumpUntil.current = Date.now() + (reduceMotion ? 100 : 900);
-    isNearBottomRef.current = true;
-    setReadThrough(null);
-    awayFromBottomRef.current = false;
-    setShowScrollBottom(false);
-    scrollToBottomCoalesced(true);
-  }, [reduceMotion, scrollToBottomCoalesced]);
+    cancelPendingAutoScroll();
+    const effect = onRequestScrollToBottom(scrollStateRef.current, {
+      reduceMotion: Boolean(reduceMotion),
+      now: Date.now(),
+    });
+    applyScrollEffect(effect);
+    scrollToBottomCoalesced(true, true);
+  }, [applyScrollEffect, cancelPendingAutoScroll, reduceMotion, scrollToBottomCoalesced]);
 
   // Bridge callbacks between delivery & sync hooks via refs to keep hooks decoupled and cycle-free.
   const flushUiRef = useRef<() => void>(() => {});
@@ -1002,6 +1047,7 @@ export function ChatScreen({
   // Filtered & display-ordered messages.
   const trimmedSearch = searchQuery.trim().toLowerCase();
   const isSearchActive = showSearch && trimmedSearch.length > 0;
+  isSearchActiveRef.current = isSearchActive;
 
   const displayedMessages = useMemo(() => {
     if (!isSearchActive) return sync.messages;
@@ -1035,32 +1081,34 @@ export function ChatScreen({
     [delivery, modelState.modelPending, showToast],
   );
 
-  const adjustReadingPosition = useCallback((height: number, growth = 0) => {
-    const previous = viewport.current;
-    const offset = readingOffset(previous.offset, previous.height, height, growth);
-    viewport.current.height = height;
-    if (isSearchActive || isNearBottomRef.current || touchingList.current || momentum.current ||
-        Date.now() < jumpUntil.current || Math.abs(offset - previous.offset) < 1) return;
-    viewport.current.offset = offset;
-    listRef.current?.scrollToOffset({ offset, animated: false });
-  }, [isSearchActive]);
+  const handleViewportLayout = useCallback(
+    (height: number) => {
+      const effect = computeViewportResizeAdjustment(scrollStateRef.current, height, {
+        isSearchActive,
+        now: Date.now(),
+      });
+      applyScrollEffect(effect);
+    },
+    [applyScrollEffect, isSearchActive],
+  );
 
-  const handleAnswerLayout = useCallback((item: ChatDisplayMessage, height: number) => {
-    const key = sync.keyAliasMapRef.current.get(item.id) ?? item.id;
-    const prev = answerLayout.current;
-    answerLayout.current = { key, height, streaming: Boolean(item.streaming) };
-    if (isSearchActive || !prev?.streaming || prev.key !== key || height === prev.height) return;
-    const view = viewport.current;
-    // Older bubbles already have native position maintenance. Only compensate
-    // for growth inside the answer that currently spans the viewport bottom.
-    if (view.height <= 0 || view.offset >= prev.height) return;
-    if (!preferences.followReplies && isNearBottomRef.current && prev.height >= view.height &&
-        Date.now() >= jumpUntil.current && !touchingList.current) {
-      isNearBottomRef.current = false;
-      setReadThrough(lastSequenceRef.current);
-    }
-    adjustReadingPosition(view.height, height - prev.height);
-  }, [adjustReadingPosition, isSearchActive, preferences.followReplies, sync.keyAliasMapRef]);
+  const handleAnswerLayout = useCallback(
+    (item: ChatDisplayMessage, height: number) => {
+      const key = sync.keyAliasMapRef.current.get(item.id) ?? item.id;
+      const prev = answerLayout.current;
+      answerLayout.current = { key, height, streaming: Boolean(item.streaming) };
+      if (isSearchActive || !prev?.streaming || prev.key !== key || height <= prev.height) return;
+      const effect = computeStreamingAnswerAdjustment(scrollStateRef.current, {
+        prevAnswerHeight: prev.height,
+        nextAnswerHeight: height,
+        followReplies: preferences.followReplies,
+        isSearchActive,
+        now: Date.now(),
+      });
+      applyScrollEffect(effect);
+    },
+    [applyScrollEffect, isSearchActive, preferences.followReplies, sync.keyAliasMapRef],
+  );
 
   const renderMessageItem = useCallback(
     ({ item, index }: { item: ChatDisplayMessage; index: number }) => {
@@ -1125,36 +1173,65 @@ export function ChatScreen({
     announced.current = unseen;
   }, [unseen, isSearchActive]);
 
-  const handleListScroll = useCallback((e: NativeSyntheticEvent<NativeScrollEvent>) => {
-    if (isSearchActive) return;
-    const offsetY = e.nativeEvent.contentOffset.y;
-    viewport.current.offset = offsetY;
-    if (Date.now() < jumpUntil.current && offsetY > 2) return;
-    if (offsetY <= 2) {
-      momentum.current = false;
-      jumpUntil.current = 0;
-      if (!isNearBottomRef.current) setReadThrough(null);
-      isNearBottomRef.current = true;
-    } else if (isNearBottomRef.current && (touchingList.current || !preferences.followReplies || offsetY > 120)) {
-      isNearBottomRef.current = false;
-      setReadThrough(lastSequenceRef.current);
-    }
-    const isAway = offsetY > 220;
-    if (isAway !== awayFromBottomRef.current) {
-      awayFromBottomRef.current = isAway;
-      setShowScrollBottom(isAway);
-    }
-  }, [isSearchActive, preferences.followReplies]);
+  const handleListTouchStart = useCallback(() => {
+    const effect = onListTouchStart(scrollStateRef.current, Date.now());
+    applyScrollEffect(effect);
+  }, [applyScrollEffect]);
+
+  const handleListScroll = useCallback(
+    (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+      const effect = onListScroll(scrollStateRef.current, e.nativeEvent.contentOffset.y, {
+        followReplies: preferences.followReplies,
+        isSearchActive,
+        now: Date.now(),
+      });
+      applyScrollEffect(effect);
+    },
+    [applyScrollEffect, isSearchActive, preferences.followReplies],
+  );
 
   const beginReading = useCallback(() => {
-    touchingList.current = true;
-    momentum.current = false;
-    jumpUntil.current = 0;
-    if (scrollRafRef.current !== null) {
-      cancelAnimationFrame(scrollRafRef.current);
-      scrollRafRef.current = null;
-    }
-  }, []);
+    const effect = onListScrollBeginDrag(scrollStateRef.current, Date.now());
+    applyScrollEffect(effect);
+  }, [applyScrollEffect]);
+
+  const handleListScrollEndDrag = useCallback(
+    (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+      const effect = onListScrollEndDrag(
+        scrollStateRef.current,
+        e.nativeEvent.contentOffset.y,
+        e.nativeEvent.velocity?.y ?? 0,
+        {
+          followReplies: preferences.followReplies,
+          isSearchActive,
+          now: Date.now(),
+        },
+      );
+      applyScrollEffect(effect);
+    },
+    [applyScrollEffect, isSearchActive, preferences.followReplies],
+  );
+
+  const handleListMomentumBegin = useCallback(() => {
+    const effect = onListMomentumScrollBegin(scrollStateRef.current);
+    applyScrollEffect(effect);
+  }, [applyScrollEffect]);
+
+  const handleListMomentumEnd = useCallback(
+    (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+      const effect = onListMomentumScrollEnd(
+        scrollStateRef.current,
+        e.nativeEvent.contentOffset.y,
+        {
+          followReplies: preferences.followReplies,
+          isSearchActive,
+          now: Date.now(),
+        },
+      );
+      applyScrollEffect(effect);
+    },
+    [applyScrollEffect, isSearchActive, preferences.followReplies],
+  );
 
   const isStreaming = useMemo(() => sync.messages.some(m => m.streaming), [sync.messages]);
   const isGenerating = sync.turnActivity.active || isStreaming;
@@ -1189,13 +1266,19 @@ export function ChatScreen({
 
   const listHeaderElement = useMemo(
     () => (
-      <ChatActivityRow
-        visible={sync.turnActivity.active}
-        phase={sync.turnActivity.phase}
-        label={sync.turnActivity.label}
-        startedAt={sync.turnStartedAt}
-        theme={theme}
-      />
+      <View
+        onLayout={e => {
+          scrollStateRef.current.headerHeight = e.nativeEvent.layout.height;
+        }}
+      >
+        <ChatActivityRow
+          visible={sync.turnActivity.active}
+          phase={sync.turnActivity.phase}
+          label={sync.turnActivity.label}
+          startedAt={sync.turnStartedAt}
+          theme={theme}
+        />
+      </View>
     ),
     [sync.turnActivity.active, sync.turnActivity.label, sync.turnActivity.phase, sync.turnStartedAt, theme],
   );
@@ -1542,21 +1625,22 @@ export function ChatScreen({
                       minIndexForVisible: 0,
                     }}
                     onContentSizeChange={() => {
-                      if (isSearchActive || touchingList.current || Date.now() < jumpUntil.current) return;
-                      if (isNearBottomRef.current && preferences.followReplies) scrollToBottomCoalesced(false);
+                      if (
+                        shouldAutoScrollOnContentSizeChange(scrollStateRef.current, {
+                          followReplies: preferences.followReplies,
+                          isSearchActive,
+                          now: Date.now(),
+                        })
+                      ) {
+                        scrollToBottomCoalesced(false);
+                      }
                     }}
-                    onLayout={e => adjustReadingPosition(e.nativeEvent.layout.height)}
+                    onLayout={e => handleViewportLayout(e.nativeEvent.layout.height)}
+                    onTouchStart={handleListTouchStart}
                     onScrollBeginDrag={beginReading}
-                    onScrollEndDrag={e => {
-                      handleListScroll(e);
-                      touchingList.current = false;
-                    }}
-                    onMomentumScrollBegin={() => { momentum.current = true; }}
-                    onMomentumScrollEnd={e => {
-                      momentum.current = false;
-                      jumpUntil.current = 0;
-                      handleListScroll(e);
-                    }}
+                    onScrollEndDrag={handleListScrollEndDrag}
+                    onMomentumScrollBegin={handleListMomentumBegin}
+                    onMomentumScrollEnd={handleListMomentumEnd}
                     onScroll={handleListScroll}
                     onScrollToIndexFailed={() => {}}
                     scrollEventThrottle={16}

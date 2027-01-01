@@ -201,3 +201,14 @@
 - **主要操作** 合入登录、通道、界面和系绳图标改动。同步应用、宿主与共享协议客户端版本，Android 版本码升至 8。补充旧设备恢复说明。
 - **验证** 发布前复查手机类型、应用及插件测试、宿主路由和两版 DSH 契约。正式包使用原签名，按架构提供下载。
 - **关联文件** `README.md`、`app/app.json`、`app/android/app/build.gradle`、`app/package.json`、`host-plugin/remote/account.js`、`host-plugin/package.json`。
+
+## [2027-01-01] Tether 0.2.5 修复滚动抽搐、文字局部选区复制与图片上传失败
+
+- **背景/动机** v0.2.4 在 Android 实测中存在三个高频问题：流式回复期间上翻历史消息抽搐回弹、无法直接选中部分文字复制、以及选择/上传图片失败（同时存在 `expo-file-system` 未自动链接导致 `AppDirectories` 缺失崩溃与压缩 PNG 的 `IMAGE_TYPE_MISMATCH` 协议错误）。
+- **核心操作**
+  1. 新增 `app/src/core/chatScroll.ts` 统一滚动跟随状态机并在 `ChatScreen.tsx` 接入：触摸/拖动/惯性期间立即取消自动回底并禁止 JS 强制拉扯，以 `ListHeaderComponent` + 流式消息边界区分原生 MVCP 与流式补偿，并防过期 `onScroll` 回调倒退偏移。
+  2. 恢复 `MessageRow.tsx`、`MarkdownText.tsx`、`MarkdownLite.tsx`、`ChatTable.tsx`、`DshUiBlock.tsx` 的 Android 原生 `selectable`，移除正文外层长按抢占并保留底部全文复制/分支/更多操作；新增 `TetherSelectableContainer` 原生视图防止倒置 `FlatList` 在长消息内点击/选词触发 `requestChildFocus` 跳屏。
+  3. 在 `app/package.json` 显式声明 `expo-file-system` 修复 Android 自动链接；新增 `app/src/core/imageAttachment.ts` 基于 Base64 魔数识别 JPEG/PNG/WebP/GIF、规范扩展名并限制多图 Base64 总负载（≤10.5 MiB），在 `useAttachments.ts` 统一拍照与相册路径。
+  4. 同步升级版本至 v0.2.5（Android `versionCode` 9），打包通用 APK、`arm64-v8a` APK 与宿主插件 ZIP 及 `.sha256`。
+- **验证** `tsc --noEmit`、App 100 项与宿主 43 项单测全部通过；Android API 35 KVM 模拟器隔离宿主实测确认：240 段流式输出上翻 0px 漂移、助手与用户消息原生选词/拖动扩选/复制栏正常且无焦点跳屏、压缩模式 PNG 自动识别为 `image/jpeg` 与原图多张 PNG 均通过真实 DSH `validateImageFile`。测试结束后已清理模拟器临时 CA 证书并恢复 `adb unroot`。
+- **关联文件** `app/src/core/chatScroll.ts`、`app/src/core/imageAttachment.ts`、`app/src/screens/ChatScreen.tsx`、`app/src/features/chat/hooks/useAttachments.ts`、`app/src/components/MessageRow.tsx`、`app/src/components/MarkdownText.tsx`、`app/src/components/MarkdownLite.tsx`、`app/src/components/ChatTable.tsx`、`app/src/components/DshUiBlock.tsx`、`app/src/components/SelectableContainer.tsx`、`app/android/app/src/main/java/com/frog755/dshnative/TetherSelectableContainer.kt`、`app/package.json`。

@@ -53,5 +53,5 @@ class TetherMonitorPackage : ReactPackage {
     listOf(TetherMonitorModule(reactContext))
 
   override fun createViewManagers(reactContext: ReactApplicationContext): List<ViewManager<*, *>> =
-    emptyList()
+    listOf(TetherSelectableContainerManager())
 }

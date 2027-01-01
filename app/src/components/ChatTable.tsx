@@ -1,5 +1,5 @@
 import React, { useContext, useEffect, useMemo, useState } from 'react';
-import { Platform, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
+import { StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import Animated, { cancelAnimation, useAnimatedStyle, useSharedValue, withDecay } from 'react-native-reanimated';
 import { DrawerPanContext } from '../features/chat/DrawerPanContext.ts';
@@ -81,7 +81,7 @@ export const ChatTable = React.memo(function ChatTable({
               key={col}
               accessibilityRole={header ? 'header' : undefined}
               textBreakStrategy="balanced"
-              selectable={Platform.OS !== 'android'}
+              selectable
               style={[styles.cell, {
                 width: cellWidth, color: ink, fontSize, lineHeight: Math.round(fontSize * 1.5),
                 fontWeight: header ? '700' : '400', textAlign: alignments?.[col] ?? 'left',
