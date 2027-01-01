@@ -81,8 +81,15 @@ export class RemoteClient {
             return
           }
           try {
-            channel.post(envelope(this.account.uuid(), 'rpc.request', { method: 'tether.cancel', params: { requestId: id } }))
-          } catch { channel.close() }
+            channel.post(
+              envelope(this.account.uuid(), 'rpc.request', { method: 'tether.cancel', params: { requestId: id } }),
+              { control: true },
+            )
+          } catch (error) {
+            if (error?.code !== 'remote/queue-full' && error?.code !== 'remote/message-too-large') {
+              channel.close()
+            }
+          }
         }
       }
       const chunk = text => {

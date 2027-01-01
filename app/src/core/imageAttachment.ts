@@ -390,3 +390,29 @@ export function mergeImageAttachmentsWithBudget(
 
   return { merged, addedCount, skippedCountLimit, skippedSizeLimit };
 }
+
+export type AtomicAttachmentMergePlan =
+  | { ok: true; merged: ImageAttachment[] }
+  | { ok: false; reason: 'count-limit' | 'size-limit'; skippedCount: number };
+
+/**
+ * Atomic merge check for restoring failed message attachments into an existing draft.
+ * Either every incoming attachment fits within count & byte budgets, or nothing is modified.
+ */
+export function planAtomicAttachmentMerge(
+  existing: readonly ImageAttachment[],
+  incoming: readonly ImageAttachment[],
+  opts: { isRemote: boolean; maxTotalBase64Bytes?: number },
+): AtomicAttachmentMergePlan {
+  if (incoming.length === 0) {
+    return { ok: true, merged: [...existing] };
+  }
+  const result = mergeImageAttachmentsWithBudget(existing, incoming, opts);
+  if (result.skippedSizeLimit > 0) {
+    return { ok: false, reason: 'size-limit', skippedCount: result.skippedSizeLimit };
+  }
+  if (result.skippedCountLimit > 0) {
+    return { ok: false, reason: 'count-limit', skippedCount: result.skippedCountLimit };
+  }
+  return { ok: true, merged: result.merged };
+}

@@ -9,6 +9,7 @@ import {
   computeStreamingAnswerAdjustment,
   computeViewportResizeAdjustment,
   createChatScrollState,
+  evaluateContentSizeChange,
   onListMomentumScrollBegin,
   onListMomentumScrollEnd,
   onListScroll,
@@ -85,14 +86,29 @@ test('long-pressing streaming message suppresses auto-scroll past 600ms and deta
     false,
   );
 
-  // Finger lifts (or Android selection cancels touch) after long press -> detaches so handles/Copy bar stay still.
+  // Finger lifts (or Android selection cancels touch) after long press -> detaches & activates selectionHold.
   const endFx = onListTouchEnd(state, t0 + SCROLL_LONG_PRESS_DETACH_MS + 250, { cancelled: true });
   assert.equal(state.isTouching, false);
   assert.equal(state.followMode, 'detached');
+  assert.equal(state.selectionHold, true);
   assert.equal(endFx.markReadThrough, true);
+
+  // Even if native emits a passive offsetY=0 scroll event while text selection is active,
+  // followMode MUST stay detached and auto-scroll MUST stay off.
+  onListScroll(state, 0, { followReplies: true, isSearchActive: false, now: t0 + 1100 });
+  assert.equal(state.followMode, 'detached');
   assert.equal(
     shouldAutoScrollOnContentSizeChange(state, { followReplies: true, isSearchActive: false, now: t0 + 1200 }),
     false,
+  );
+
+  // Explicit scroll-to-bottom button clears selectionHold and resumes following.
+  onRequestScrollToBottom(state, { reduceMotion: false, now: t0 + 1300 });
+  assert.equal(state.selectionHold, false);
+  assert.equal(state.followMode, 'following');
+  assert.equal(
+    shouldAutoScrollOnContentSizeChange(state, { followReplies: true, isSearchActive: false, now: t0 + 1350 }),
+    true,
   );
 
   // Short tap (< 350ms) at bottom keeps following once released.
@@ -100,10 +116,37 @@ test('long-pressing streaming message suppresses auto-scroll past 600ms and deta
   onListTouchStart(tapState, t0);
   onListTouchEnd(tapState, t0 + 80);
   assert.equal(tapState.followMode, 'following');
+  assert.equal(tapState.selectionHold, false);
   assert.equal(
     shouldAutoScrollOnContentSizeChange(tapState, { followReplies: true, isSearchActive: false, now: t0 + 90 }),
     true,
   );
+});
+
+test('touching list to halt Android momentum clears isMomentum even if onMomentumScrollEnd never fires', () => {
+  const state = createChatScrollState();
+  state.viewportHeight = 700;
+  state.offset = 350;
+  state.followMode = 'detached';
+  onListMomentumScrollBegin(state);
+  assert.equal(state.isMomentum, true);
+
+  // Finger presses down to stop the fling and lifts without dragging.
+  onListTouchStart(state, 2000);
+  assert.equal(state.isMomentum, false);
+  onListTouchEnd(state, 2080);
+  assert.equal(state.isTouching, false);
+  assert.equal(state.isMomentum, false);
+
+  // Streaming compensation is NOT stuck blocked by stale isMomentum.
+  const compFx = computeStreamingAnswerAdjustment(state, {
+    prevAnswerHeight: 500,
+    nextAnswerHeight: 540,
+    followReplies: true,
+    isSearchActive: false,
+    now: 2100,
+  });
+  assert.equal(compFx.scrollToOffset, 390);
 });
 
 test('fast upward flick from offset 0 does not snap back during drag-to-momentum gap', () => {
@@ -156,27 +199,38 @@ test('touch interrupting jump-to-bottom before RAF or jump timeout never leaves 
   });
   assert.equal(compFx.scrollToOffset, 460);
 
-  // Case 2: Jump times out with zero scroll events arriving -> active recovery reconciles mode.
+  // Case 2: Jump expires at 900ms, contentSizeChange arrives at 910ms BEFORE 940ms timer.
+  // Pure predicate must NOT mutate state; evaluateContentSizeChange returns the FAB-restore ScrollEffect!
   const state2 = createChatScrollState();
-  state2.offset = 300;
+  state2.offset = 400;
   state2.followMode = 'detached';
-  onRequestScrollToBottom(state2, { reduceMotion: false, now: 5000 });
+  onRequestScrollToBottom(state2, { reduceMotion: false, now: 0 });
   assert.equal(state2.followMode, 'jumpingToBottom');
-  const recFx = reconcileExpiredJump(state2, 7000);
-  assert.equal(state2.followMode, 'detached');
-  assert.equal(recFx.awayFromBottom, true);
-  assert.equal(recFx.markReadThrough, true);
+  assert.equal(
+    shouldAutoScrollOnContentSizeChange(state2, { followReplies: true, isSearchActive: false, now: 910 }),
+    false,
+  );
+  // Pure query did not swallow the transition!
+  assert.equal(state2.followMode, 'jumpingToBottom');
 
-  // If offset was already 0 when expired, restores following.
+  const evalRes = evaluateContentSizeChange(state2, { followReplies: true, isSearchActive: false, now: 910 });
+  assert.equal(evalRes.shouldAutoScroll, false);
+  assert.equal(state2.followMode, 'detached');
+  assert.equal(evalRes.effect.awayFromBottom, true);
+  assert.equal(evalRes.effect.markReadThrough, true);
+
+  // Subsequent 940ms timer is a clean no-op.
+  assert.deepEqual(reconcileExpiredJump(state2, 940), {});
+
+  // If offset was already 0 when expired, evaluateContentSizeChange restores following and enables auto-scroll.
   const state3 = createChatScrollState();
   state3.offset = 0;
   state3.followMode = 'jumpingToBottom';
   state3.jumpUntil = 5900;
-  assert.equal(
-    shouldAutoScrollOnContentSizeChange(state3, { followReplies: true, isSearchActive: false, now: 7000 }),
-    true,
-  );
+  const eval3 = evaluateContentSizeChange(state3, { followReplies: true, isSearchActive: false, now: 7000 });
+  assert.equal(eval3.shouldAutoScroll, true);
   assert.equal(state3.followMode, 'following');
+  assert.equal(eval3.effect.clearReadThrough, true);
 });
 
 test('returning to bottom or tapping jump-to-bottom restores follow mode, and dragging interrupts jump', () => {

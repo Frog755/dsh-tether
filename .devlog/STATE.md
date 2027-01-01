@@ -1,6 +1,6 @@
-# Tether 0.2.6
+# Tether 0.2.7
 
-- 修复内置 DSH Remote 大图片/文件发送超限与共享通道断开问题：按直连（12 MiB）与 Remote（4 MiB 加密帧）分设传输预算，在选图、失败草稿合并、发前与请求层校验最终序列化字节数；`streamChannel` 与 `Channel` 拒收单条超限消息时不再关闭共享通道。
-- 修复滚动状态机边界条件：以真实 `onTouchStart` / `onTouchEnd` / `onTouchCancel` 生命周期持续暂停长按选词时的自动滚动并在长按结束后自动脱离跟随；修复键盘收起反向偏移的过期事件过滤方向；修复回底动画被触摸打断或超时后的状态卡死。
-- 修复 `SelectableContainer` 嵌套层级：由普通 `View` 负责用户气泡圆角、边框与背景，内部 `SelectableContainer` 专职阻断倒置列表焦点跳屏。
-- 正式包版本码为 10（v0.2.6），提供通用 APK、`arm64-v8a` APK 与宿主插件 ZIP 及各自 SHA-256 校验文件。
+- 加固 Remote 队列拥塞与异常恢复：`streamChannel` 为 `tether.cancel` 与控制错误帧预留 256 KiB 独立配额并支持 `ondrain` 高水位背压；`RemoteClient` 遇到临时 `remote/queue-full` 不关闭共享通道，并发 SSE 不受影响；宿主 `serveChannel` 全面捕获回复与 `res.destroy()` 抛错，杜绝满队列 `unhandledRejection`。
+- 失败消息附件恢复改为原子化合并：点击「追加到当前内容末尾」先用 `planAtomicAttachmentMerge` 完整校验预算与数量，超限时保留原失败消息与草稿不变并提示原因，不再丢失照片。
+- 收口滚动状态机最后三处边界：`shouldAutoScrollOnContentSizeChange` 保持纯查询并通过 `evaluateContentSizeChange` 统一派发超时恢复副作用；触摸按下同步清理 `isMomentum` 防 Android 惯性中断卡死；长按选词激活 `selectionHold` 防被动 `offsetY=0` 滚动事件提前恢复自动跟随。
+- 正式包版本码为 11（v0.2.7），提供通用 APK、`arm64-v8a` APK 与宿主插件 ZIP 及各自 SHA-256 校验文件。

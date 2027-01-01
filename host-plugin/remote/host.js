@@ -12,24 +12,42 @@ export const remotePeer = Symbol('DSH Remote peer')
 export function serveChannel(channel, dispatch) {
   const requests = new Map()
   channel.onclose = () => {
-    for (const res of requests.values()) res.destroy()
+    for (const res of [...requests.values()]) res.destroy(false)
+  }
+  channel.ondrain = () => {
+    for (const res of [...requests.values()]) {
+      if (!res.destroyed && !res.writableEnded) res.emit('drain')
+    }
   }
   channel.onmessage = ({ id, type, payload }) => {
     if (type !== 'rpc.request') return
     const { method, params } = payload
-    if (method === 'tether.cancel') return requests.get(params.requestId)?.destroy()
-    const reply = (status, body = '', streaming = false) => {
-      if (channel.closed) return
+    if (method === 'tether.cancel') return requests.get(params?.requestId)?.destroy(false)
+    const reply = (status, body = '', streaming = false, control = false) => {
+      if (channel.closed) return { ok: false, drain: false, code: 'remote/closed' }
       const data = { status, body }
-      channel.post(envelope(randomUUID(), streaming ? 'event' : 'rpc.response', streaming
-        ? { name: 'tether.data', requestId: id, data }
-        : { requestId: id, result: data }))
+      try {
+        const accepted = channel.post(
+          envelope(randomUUID(), streaming ? 'event' : 'rpc.response', streaming
+            ? { name: 'tether.data', requestId: id, data }
+            : { requestId: id, result: data }),
+          control ? { control: true } : undefined,
+        )
+        return { ok: true, drain: accepted === false }
+      } catch (error) {
+        const code = error?.code
+        if (code === 'remote/queue-full' || code === 'remote/message-too-large') {
+          return { ok: false, drain: false, code }
+        }
+        try { channel.close() } catch {}
+        return { ok: false, drain: false, code: code || 'remote/error' }
+      }
     }
     if (method !== 'tether.request' || !params || !['GET', 'POST'].includes(params.method) ||
         typeof params.path !== 'string' || !/^\/[a-z0-9/-]+(?:\?[^#]*)?$/i.test(params.path) ||
-        params.path.startsWith('//') || requests.has(id)) return reply(400)
-    if (typeof params.authorization !== 'string' && params.authorization !== undefined) return reply(400)
-    if (requests.size >= 32) return reply(429)
+        params.path.startsWith('//') || requests.has(id)) return reply(400, '', false, true)
+    if (typeof params.authorization !== 'string' && params.authorization !== undefined) return reply(400, '', false, true)
+    if (requests.size >= 32) return reply(429, '', false, true)
     const req = Readable.from(params.body ? [String(params.body)] : [])
     req[remotePeer] = channel.peer.deviceId
     req.method = params.method
@@ -39,25 +57,52 @@ export function serveChannel(channel, dispatch) {
       statusCode: 200,
       setHeader() {},
       writeHead(status) { this.statusCode = status; this.headersSent = true },
-      write(chunk) { reply(this.statusCode, String(chunk), true); return true },
+      write(chunk) {
+        if (this.destroyed || this.writableEnded) return false
+        const result = reply(this.statusCode, String(chunk), true)
+        if (!result.ok) {
+          // Tear down only this stream on overflow so the client resyncs cleanly without dropping frames.
+          this.destroy(false)
+          return false
+        }
+        return !result.drain
+      },
       end(body) {
         if (this.destroyed || this.writableEnded) return
-        reply(this.statusCode, body ? String(body) : '')
+        const text = body ? String(body) : ''
+        const result = reply(this.statusCode, text)
+        if (!result.ok && !channel.closed) {
+          const tooLarge = result.code === 'remote/message-too-large'
+          reply(
+            tooLarge ? 413 : 503,
+            JSON.stringify({
+              ok: false,
+              error: {
+                code: tooLarge ? 'remote-response-too-large' : 'remote-queue-full',
+                message: tooLarge ? '响应内容超过 DSH Remote 单条上限' : 'DSH Remote 传输队列繁忙，请稍后重试',
+              },
+            }),
+            false,
+            true,
+          )
+        }
         this.writableEnded = this.writableFinished = true
         requests.delete(id)
         this.emit('close')
       },
-      destroy() {
+      destroy(notify = true) {
         if (this.destroyed) return
         this.destroyed = true
         requests.delete(id)
         this.emit('close')
-        if (!channel.closed) reply(502)
+        if (notify !== false && !channel.closed) {
+          reply(502, '', false, true)
+        }
       },
     })
     requests.set(id, res)
     // Dispatch exclusively to the existing phone API, never to an arbitrary URL.
-    Promise.resolve(dispatch(req, res)).catch(() => res.destroy())
+    Promise.resolve().then(() => dispatch(req, res)).catch(() => res.destroy(true))
   }
 }
 

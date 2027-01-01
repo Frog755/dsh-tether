@@ -10,6 +10,7 @@ import {
   mergeImageAttachmentsWithBudget,
   normalizeBase64Payload,
   normalizeImageFileName,
+  planAtomicAttachmentMerge,
   prepareImageAttachment,
   validateSerializedRequestSize,
 } from '../src/core/imageAttachment.ts';
@@ -186,6 +187,18 @@ test('mergeImageAttachmentsWithBudget enforces both total bytes and count limits
   const resRemote = mergeImageAttachmentsWithBudget([rA], [rB], { isRemote: true });
   assert.equal(resRemote.merged.length, 1);
   assert.equal(resRemote.skippedSizeLimit, 1);
+
+  // Atomic merge plan rejects cleanly without mutating when Remote budget or count cap is exceeded.
+  const atomicFailSize = planAtomicAttachmentMerge([rA], [rB], { isRemote: true });
+  assert.deepEqual(atomicFailSize, { ok: false, reason: 'size-limit', skippedCount: 1 });
+
+  const tiny = { uri: 't', mediaType: 'image/jpeg' as const, data: JPEG_B64, name: 't.jpg' };
+  const atomicFailCount = planAtomicAttachmentMerge([tiny, tiny, tiny], [tiny, tiny], { isRemote: true });
+  assert.deepEqual(atomicFailCount, { ok: false, reason: 'count-limit', skippedCount: 1 });
+
+  const atomicOk = planAtomicAttachmentMerge([tiny], [tiny], { isRemote: true });
+  assert.equal(atomicOk.ok, true);
+  if (atomicOk.ok) assert.equal(atomicOk.merged.length, 2);
 });
 
 test('normalizes missing or mismatched image file names consistently', () => {

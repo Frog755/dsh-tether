@@ -53,15 +53,17 @@ export class Channel {
   }
 
   post(message) {
+    if (this.closed) throw Object.assign(new Error('DSH Remote 已断开'), { code: 'remote/closed' })
     const encoded = utf8(JSON.stringify(message))
     if (encoded.byteLength > this.codec.maxMessageBytes) {
-      throw new Error('DSH Remote 消息过大')
+      throw Object.assign(new Error('DSH Remote 消息过大'), { code: 'remote/message-too-large' })
     }
     const frames = this.codec.encode(encoded)
     for (const frame of frames) {
       const counter = Number(this.transport.sendingNonce())
       this.forward('relay', { counter, ciphertext: base64.encode(this.transport.sendVec(frame)) })
     }
+    return true
   }
 
   receive(p) {

@@ -223,3 +223,14 @@
   4. 升级版本至 v0.2.6（Android `versionCode` 10）并打包通用 APK、`arm64-v8a` APK 与宿主 ZIP。
 - **验证** `tsc --noEmit`、App 105 项与宿主 44 项单测通过；端到端 Noise IK Remote 加密通道实测确认小图通过且 3 MiB 超限拒收不中断共享通道；Android 15 KVM 模拟器实测确认用户气泡圆角恢复且选词无跳屏。
 - **关联文件** `host-plugin/remote/stream.js`、`host-plugin/remote/channel.js`、`app/src/core/imageAttachment.ts`、`app/src/core/client.ts`、`app/src/features/chat/hooks/useAttachments.ts`、`app/src/core/chatScroll.ts`、`app/src/screens/ChatScreen.tsx`、`app/src/components/MessageRow.tsx`、`app/test/chatScroll.test.ts`、`app/test/imageAttachment.test.ts`、`host-plugin/test/remote.test.mjs`。
+
+## [2027-01-01] Tether 0.2.7 收口 Remote 队列拥塞、原子附件合并与滚动边界
+
+- **背景/动机** 二轮复查发现 v0.2.6 仍有 5 处并发与边界隐患：Remote 满队列时取消请求会关闭共享通道、宿主 `serveChannel` 在满队列 `res.destroy()` 路径会泄漏 `unhandledRejection`、失败消息追加合并前即删除失败记录可能导致照片丢失、`shouldAutoScrollOnContentSizeChange` 吞掉跳转超时副作用、以及长按选区激活与惯性中断存在状态边界。
+- **核心操作**
+  1. 在 `host-plugin/remote/stream.js` 增加 256 KiB 控制帧预留配额、结构化 `remote/queue-full`/`remote/message-too-large` 错误码与 `ondrain` 高水位背压；`client.js` 遇到临时拥塞不再关闭共享通道；`host.js` 中 `serveChannel` 全面接管 `reply`/`write`/`end`/`destroy` 错误，满队列绝不抛 `unhandledRejection`。
+  2. 在 `app/src/core/imageAttachment.ts`、`useAttachments.ts` 与 `ChatScreen.tsx` 实现 `planAtomicAttachmentMerge` / `tryMergeAttachmentsAtomic`，仅在所有附件均可安全合并时再移除失败消息，否则保留原失败记录。
+  3. 在 `app/src/core/chatScroll.ts` 与 `ChatScreen.tsx` 将 `shouldAutoScrollOnContentSizeChange` 改为纯函数并引入 `evaluateContentSizeChange` 统一执行 `ScrollEffect`；`onListTouchStart` 清理 `isMomentum` 防惯性中断卡住；长按选词设置 `selectionHold` 阻止被动 `offsetY=0` 事件重启自动滚动。
+  4. 升级版本至 v0.2.7（Android `versionCode` 11），打包发布全套产物。
+- **验证** `tsc --noEmit`、App 106 项与宿主 46 项单测全部通过（覆盖满队列取消保活并发 SSE、满队列零 `unhandledRejection`、原子合并失败保留原记录、超时副作用派发、600ms 长按后 `offsetY=0` 拦截及惯性中断恢复）。
+- **关联文件** `host-plugin/remote/stream.js`、`host-plugin/remote/channel.js`、`host-plugin/remote/client.js`、`host-plugin/remote/host.js`、`host-plugin/test/remote.test.mjs`、`app/src/core/imageAttachment.ts`、`app/src/features/chat/hooks/useAttachments.ts`、`app/src/core/chatScroll.ts`、`app/src/screens/ChatScreen.tsx`、`app/test/chatScroll.test.ts`、`app/test/imageAttachment.test.ts`。

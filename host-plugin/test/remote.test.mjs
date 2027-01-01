@@ -235,3 +235,190 @@ test('oversized outbound message rejects without closing shared Remote stream ch
   stream.receive(frames[0])
   assert.deepEqual(received, [okMsg])
 })
+
+test('cancelling a request on a saturated Remote stream queue keeps shared channel and concurrent SSE alive', async () => {
+  const { RemoteClient } = await import('../remote/client.js')
+  const { Control } = await import('../remote/channel.js')
+  const url = 'wss://example.org'
+
+  let releaseWrite
+  const writeHold = new Promise(resolve => { releaseWrite = resolve })
+  const written = []
+  let shutdownCalled = 0
+
+  function fillDataQueue(stream) {
+    const big = envelope(randomUUID(), 'rpc.request', {
+      method: 'tether.request',
+      params: { method: 'POST', path: '/api/companion/v1/session/send', body: 'X'.repeat(4 * 1024 * 1024 - 1024) },
+    })
+    stream.post(big)
+    stream.post(big)
+    // Fill remaining few KiB up to the 8 MiB data limit.
+    const small = envelope(randomUUID(), 'event', { pad: 's'.repeat(128) })
+    while (true) {
+      try { stream.post(small) }
+      catch (err) {
+        assert.equal(err?.code, 'remote/queue-full')
+        break
+      }
+    }
+  }
+
+  function fillControlReserve(stream) {
+    const ctrl = envelope(randomUUID(), 'rpc.error', { pad: 'C'.repeat(4000) })
+    while (true) {
+      try { stream.post(ctrl, { control: true }) }
+      catch (err) {
+        assert.equal(err?.code, 'remote/queue-full')
+        break
+      }
+    }
+    const tiny = envelope(randomUUID(), 'rpc.error', { pad: 'c'.repeat(64) })
+    while (true) {
+      try { stream.post(tiny, { control: true }) }
+      catch (err) {
+        assert.equal(err?.code, 'remote/queue-full')
+        break
+      }
+    }
+  }
+
+  const stream = streamChannel({ deviceId: 'host-q' }, async packet => {
+    written.push(packet)
+    await writeHold
+  }, () => { shutdownCalled += 1 })
+  fillDataQueue(stream)
+  assert.equal(stream.closed, false)
+
+  const client = new RemoteClient({ uuid: randomUUID, verify: async deviceId => ({ deviceId }), gateway: async () => url })
+  const control = Object.create(Control.prototype)
+  Object.assign(control, {
+    ready: { promise: Promise.resolve(), reject() {} },
+    channels: new Map(),
+    socket: { close() {} },
+  })
+  client.controls.set(url, control)
+  client.attach(stream)
+  client.channels.set('host-q', Promise.resolve(stream))
+
+  // New data requests fail cleanly with remote/queue-full without closing the shared channel.
+  const req1 = client.request('host-q', { method: 'GET', path: '/api/companion/v1/sessions' })
+  await assert.rejects(req1, err => err?.code === 'remote/queue-full')
+  assert.equal(stream.closed, false)
+  assert.equal(shutdownCalled, 0)
+
+  // Two requests already in-flight BEFORE queue saturates:
+  const stream2 = streamChannel({ deviceId: 'host-q2' }, async packet => {
+    written.push(packet)
+    await writeHold
+  }, () => { shutdownCalled += 1 })
+  client.attach(stream2)
+  client.channels.set('host-q2', Promise.resolve(stream2))
+
+  const acA = new AbortController()
+  const acB = new AbortController()
+  const acC = new AbortController()
+  const sseB = []
+  const pA = client.request('host-q2', { method: 'GET', path: '/api/companion/v1/sessions' }, acA.signal)
+  const pB = client.request('host-q2', { method: 'GET', path: '/api/companion/v1/session/follow' }, acB.signal, c => sseB.push(c))
+  const pC = client.request('host-q2', { method: 'GET', path: '/api/companion/v1/workspaces' }, acC.signal)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(stream2.pending.size, 3)
+
+  // 1) Saturate the 8 MiB data queue: cancelling A uses the dedicated 256 KiB control reserve and succeeds!
+  fillDataQueue(stream2)
+  acA.abort()
+  await assert.rejects(pA, /取消或超时/)
+  assert.equal(stream2.closed, false)
+  assert.equal(stream2.pending.size, 2)
+
+  // 2) Now ALSO exhaust the 256 KiB control reserve completely: cancelling C hits remote/queue-full,
+  //    but client.js MUST NOT close the shared channel and concurrent SSE B MUST remain alive!
+  fillControlReserve(stream2)
+  acC.abort()
+  await assert.rejects(pC, /取消或超时/)
+  assert.equal(stream2.closed, false)
+  assert.equal(stream2.pending.size, 1)
+  assert.equal(shutdownCalled, 0)
+
+  // Concurrent SSE request B still receives chunks and completes cleanly!
+  const [idB] = stream2.pending.keys()
+  stream2.onmessage(envelope(randomUUID(), 'event', { name: 'tether.data', requestId: idB, data: { status: 200, body: 'data: ok\n\n' } }))
+  stream2.onmessage(envelope(randomUUID(), 'rpc.response', { requestId: idB, result: { status: 200, body: '' } }))
+  const resB = await pB
+  assert.equal(resB.status, 200)
+  assert.deepEqual(sseB, ['data: ok\n\n'])
+
+  releaseWrite()
+  await new Promise(resolve => setImmediate(resolve))
+})
+
+test('serveChannel on saturated Remote queue never leaks unhandledRejection and handles drain backpressure', async () => {
+  const { serveChannel } = await import('../remote/host.js')
+  const unhandled = []
+  const onUnhandled = reason => unhandled.push(reason)
+  process.on('unhandledRejection', onUnhandled)
+
+  let releaseWrite
+  const hold = new Promise(resolve => { releaseWrite = resolve })
+  let shutdownCalled = 0
+  const stream = streamChannel({ deviceId: 'peer-host-sat' }, async () => { await hold }, () => { shutdownCalled += 1 })
+
+  // Fill both the 8 MiB data queue and the 256 KiB control reserve to 100%.
+  const big = envelope(randomUUID(), 'event', { data: 'Z'.repeat(4 * 1024 * 1024 - 1024) })
+  stream.post(big)
+  stream.post(big)
+  const small = envelope(randomUUID(), 'event', { data: 'z'.repeat(128) })
+  while (true) {
+    try { stream.post(small) } catch { break }
+  }
+  const ctrl = envelope(randomUUID(), 'rpc.error', { pad: 'C'.repeat(4000) })
+  while (true) {
+    try { stream.post(ctrl, { control: true }) } catch { break }
+  }
+  const tiny = envelope(randomUUID(), 'rpc.error', { pad: 'c'.repeat(64) })
+  while (true) {
+    try { stream.post(tiny, { control: true }) } catch { break }
+  }
+
+  let closedCount = 0
+  serveChannel(stream, async (req, res) => {
+    res.on('close', () => { closedCount += 1 })
+    if (req.url === '/api/companion/v1/fail') {
+      throw new Error('handler failure while queue full')
+    }
+    if (req.url === '/api/companion/v1/sse') {
+      res.writeHead(200)
+      const ok = res.write('data: chunk\n\n')
+      assert.equal(ok, false)
+      return
+    }
+    res.writeHead(200)
+    res.end(JSON.stringify({ ok: true, payload: 'ok' }))
+  })
+
+  // Trigger all 3 paths while queue + control reserve are 100% saturated:
+  stream.onmessage(envelope('req-fail', 'rpc.request', {
+    method: 'tether.request',
+    params: { method: 'GET', path: '/api/companion/v1/fail' },
+  }))
+  stream.onmessage(envelope('req-end', 'rpc.request', {
+    method: 'tether.request',
+    params: { method: 'GET', path: '/api/companion/v1/end' },
+  }))
+  stream.onmessage(envelope('req-sse', 'rpc.request', {
+    method: 'tether.request',
+    params: { method: 'GET', path: '/api/companion/v1/sse' },
+  }))
+
+  await new Promise(resolve => setTimeout(resolve, 30))
+  process.off('unhandledRejection', onUnhandled)
+
+  assert.deepEqual(unhandled, [])
+  assert.equal(stream.closed, false)
+  assert.equal(shutdownCalled, 0)
+  assert.equal(closedCount, 3)
+
+  releaseWrite()
+  await new Promise(resolve => setImmediate(resolve))
+})

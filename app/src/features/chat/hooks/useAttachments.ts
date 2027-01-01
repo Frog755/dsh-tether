@@ -6,6 +6,7 @@ import {
   MAX_IMAGE_ATTACHMENTS,
   getUploadFileMaxBytes,
   mergeImageAttachmentsWithBudget,
+  planAtomicAttachmentMerge,
   prepareImageAttachment,
   totalAttachmentsBase64Bytes,
 } from '../../../core/imageAttachment.ts';
@@ -88,7 +89,7 @@ export function useAttachments({
   }, []);
 
   const mergeAttachments = useCallback(
-    (incoming: ImageAttachment[]) => {
+    (incoming: ImageAttachment[]): boolean => {
       const isRemote = client.isRemoteTransport();
       const result = mergeImageAttachmentsWithBudget(attachmentsRef.current, incoming, { isRemote });
       if (result.addedCount > 0) {
@@ -98,11 +99,38 @@ export function useAttachments({
         onError(
           `部分图片未合并（${result.skippedSizeLimit} 张）：${formatImageRejectReason('too-large', originalImage, isRemote)}`,
         );
-      } else if (result.skippedCountLimit > 0) {
-        onToast(`最多添加 ${MAX_IMAGE_ATTACHMENTS} 张图片，已跳过超出数量的图片`);
+        return false;
       }
+      if (result.skippedCountLimit > 0) {
+        onToast(`最多添加 ${MAX_IMAGE_ATTACHMENTS} 张图片，已跳过超出数量的图片`);
+        return false;
+      }
+      return true;
     },
     [client, onError, onToast, originalImage],
+  );
+
+  const tryMergeAttachmentsAtomic = useCallback(
+    (incoming: ImageAttachment[]): boolean => {
+      const isRemote = client.isRemoteTransport();
+      const plan = planAtomicAttachmentMerge(attachmentsRef.current, incoming, { isRemote });
+      if (!plan.ok) {
+        if (plan.reason === 'size-limit') {
+          const limitLabel = isRemote ? '约 2.8 MB（DSH Remote 上限）' : '约 8 MB';
+          onError(
+            `无法合并失败消息中的图片：合并后超过当前连接单次上限（${limitLabel}），已保留原失败消息（可先移除草稿图片或选择覆盖）`,
+          );
+        } else {
+          onError(
+            `无法合并失败消息中的图片：合并后超过最多 ${MAX_IMAGE_ATTACHMENTS} 张上限，已保留原失败消息（可先移除草稿图片或选择覆盖）`,
+          );
+        }
+        return false;
+      }
+      setAttachments(plan.merged);
+      return true;
+    },
+    [client, onError],
   );
 
   const handleTakePhoto = useCallback(async () => {
@@ -314,6 +342,7 @@ export function useAttachments({
     clearAttachments,
     replaceAttachments,
     mergeAttachments,
+    tryMergeAttachmentsAtomic,
     handleTakePhoto,
     handlePickMedia,
     handlePickFile,

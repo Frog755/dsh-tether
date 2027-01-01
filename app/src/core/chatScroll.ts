@@ -16,6 +16,8 @@ export interface ChatScrollState {
   /** True while a finger is physically pressed on the list (from touchStart until touchEnd/touchCancel). */
   isTouching: boolean;
   touchStartedAt: number;
+  /** True after a non-drag long press (e.g. text selection) until user drags or explicitly jumps to bottom. */
+  selectionHold: boolean;
   isDragging: boolean;
   isMomentum: boolean;
   offset: number;
@@ -42,6 +44,7 @@ export function createChatScrollState(): ChatScrollState {
     followMode: 'following',
     isTouching: false,
     touchStartedAt: 0,
+    selectionHold: false,
     isDragging: false,
     isMomentum: false,
     offset: 0,
@@ -68,7 +71,7 @@ function clearPendingAnchor(state: ChatScrollState) {
 export function reconcileExpiredJump(state: ChatScrollState, now: number): ScrollEffect {
   if (state.followMode !== 'jumpingToBottom' || now < state.jumpUntil) return {};
   state.jumpUntil = 0;
-  if (state.offset <= SCROLL_BOTTOM_EPSILON) {
+  if (state.offset <= SCROLL_BOTTOM_EPSILON && !state.selectionHold) {
     state.followMode = 'following';
     return { clearReadThrough: true, awayFromBottom: false };
   }
@@ -83,12 +86,15 @@ export function onListTouchStart(state: ChatScrollState, now: number): ScrollEff
   state.isTouching = true;
   state.touchStartedAt = now;
   state.touchGuardUntil = now + SCROLL_TOUCH_GUARD_MS;
+  // Touching an Android ScrollView aborts any active fling immediately and may cancel onMomentumScrollEnd.
+  state.isMomentum = false;
+  state.settleUntil = 0;
   clearPendingAnchor(state);
 
   const effect: ScrollEffect = { cancelPendingAutoScroll: true };
   if (state.followMode === 'jumpingToBottom') {
     state.jumpUntil = 0;
-    if (state.offset <= SCROLL_BOTTOM_EPSILON) {
+    if (state.offset <= SCROLL_BOTTOM_EPSILON && !state.selectionHold) {
       state.followMode = 'following';
       effect.clearReadThrough = true;
       effect.awayFromBottom = false;
@@ -111,9 +117,10 @@ export function onListTouchEnd(
   state.touchStartedAt = 0;
 
   const effect = reconcileExpiredJump(state, now);
-  // A long press (e.g. selecting text while streaming) should detach follow mode
-  // so selection handles and the floating Copy toolbar do not get scrolled away.
+  // A long press (e.g. selecting text while streaming) detaches follow mode and holds
+  // against spurious offsetY=0 scroll events until the user explicitly drags or jumps to bottom.
   if (!state.isDragging && holdMs >= SCROLL_LONG_PRESS_DETACH_MS) {
+    state.selectionHold = true;
     if (state.followMode !== 'detached') {
       state.followMode = 'detached';
       effect.markReadThrough = true;
@@ -133,6 +140,7 @@ export function onListTouchEnd(
 export function onListScrollBeginDrag(state: ChatScrollState, now: number): ScrollEffect {
   state.isDragging = true;
   state.isMomentum = false;
+  state.selectionHold = false;
   state.jumpUntil = 0;
   state.settleUntil = 0;
   state.touchGuardUntil = Math.max(state.touchGuardUntil, now + SCROLL_TOUCH_GUARD_MS);
@@ -189,6 +197,7 @@ export function onListScroll(
   if (state.followMode === 'jumpingToBottom') {
     if (offsetY <= SCROLL_BOTTOM_EPSILON) {
       state.followMode = 'following';
+      state.selectionHold = false;
       state.isMomentum = false;
       state.jumpUntil = 0;
       state.settleUntil = 0;
@@ -214,7 +223,7 @@ export function onListScroll(
         effect.markReadThrough = true;
         effect.cancelPendingAutoScroll = true;
       }
-    } else if (!state.isDragging && !state.isTouching && offsetY <= SCROLL_BOTTOM_EPSILON) {
+    } else if (!state.isDragging && !state.isTouching && !state.selectionHold && offsetY <= SCROLL_BOTTOM_EPSILON) {
       // Momentum decelerated cleanly to bottom.
       state.isMomentum = false;
       state.settleUntil = 0;
@@ -226,7 +235,8 @@ export function onListScroll(
   } else if (offsetY <= SCROLL_BOTTOM_EPSILON) {
     state.isMomentum = false;
     state.settleUntil = 0;
-    if (state.followMode !== 'following') {
+    // Never let a passive offsetY=0 scroll event re-enable auto-follow during active text selection.
+    if (!state.selectionHold && state.followMode !== 'following') {
       state.followMode = 'following';
       effect.clearReadThrough = true;
     }
@@ -268,6 +278,7 @@ export function onListScrollEndDrag(
   } else if (offsetY <= SCROLL_BOTTOM_EPSILON) {
     state.settleUntil = 0;
     state.isMomentum = false;
+    state.selectionHold = false;
     if (state.followMode !== 'following') {
       state.followMode = 'following';
       effect.clearReadThrough = true;
@@ -310,6 +321,7 @@ export function onRequestScrollToBottom(
 ): ScrollEffect {
   state.isTouching = false;
   state.touchStartedAt = 0;
+  state.selectionHold = false;
   state.isDragging = false;
   state.isMomentum = false;
   state.settleUntil = 0;
@@ -324,17 +336,31 @@ export function onRequestScrollToBottom(
   };
 }
 
+/**
+ * Pure read-only predicate: never mutates state or drops reconciliation effects.
+ */
 export function shouldAutoScrollOnContentSizeChange(
   state: ChatScrollState,
   opts: { followReplies: boolean; isSearchActive: boolean; now: number },
 ): boolean {
-  reconcileExpiredJump(state, opts.now);
   if (opts.isSearchActive || !opts.followReplies) return false;
   if (state.followMode !== 'following') return false;
-  if (state.isTouching || state.isDragging || state.isMomentum) return false;
+  if (state.isTouching || state.isDragging || state.isMomentum || state.selectionHold) return false;
   if (opts.now < state.settleUntil || opts.now < state.touchGuardUntil) return false;
   if (opts.now < state.jumpUntil) return false;
   return true;
+}
+
+/**
+ * Reconcile any expired jump first and return its ScrollEffect alongside whether to auto-scroll.
+ */
+export function evaluateContentSizeChange(
+  state: ChatScrollState,
+  opts: { followReplies: boolean; isSearchActive: boolean; now: number },
+): { effect: ScrollEffect; shouldAutoScroll: boolean } {
+  const effect = reconcileExpiredJump(state, opts.now);
+  const shouldAutoScroll = shouldAutoScrollOnContentSizeChange(state, opts);
+  return { effect, shouldAutoScroll };
 }
 
 export function computeViewportResizeAdjustment(

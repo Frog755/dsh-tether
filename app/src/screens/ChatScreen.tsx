@@ -43,6 +43,7 @@ import {
   computeStreamingAnswerAdjustment,
   computeViewportResizeAdjustment,
   createChatScrollState,
+  evaluateContentSizeChange,
   onListMomentumScrollBegin,
   onListMomentumScrollEnd,
   onListScroll,
@@ -52,7 +53,6 @@ import {
   onListTouchStart,
   onRequestScrollToBottom,
   reconcileExpiredJump,
-  shouldAutoScrollOnContentSizeChange,
   type ChatScrollState,
   type ScrollEffect,
 } from '../core/chatScroll.ts';
@@ -651,22 +651,20 @@ export function ChatScreen({
         scrollRafRef.current = null;
         const state = scrollStateRef.current;
         if (!force) {
-          if (
-            !shouldAutoScrollOnContentSizeChange(state, {
-              followReplies: followRepliesRef.current,
-              isSearchActive: isSearchActiveRef.current,
-              now: Date.now(),
-            })
-          ) {
-            return;
-          }
+          const { effect, shouldAutoScroll } = evaluateContentSizeChange(state, {
+            followReplies: followRepliesRef.current,
+            isSearchActive: isSearchActiveRef.current,
+            now: Date.now(),
+          });
+          applyScrollEffect(effect);
+          if (!shouldAutoScroll) return;
         } else if (state.isTouching || state.isDragging || state.isMomentum || state.followMode === 'detached') {
           return;
         }
         listRef.current?.scrollToOffset({ offset: 0, animated: animated && !reduceMotion });
       });
     },
-    [reduceMotion],
+    [applyScrollEffect, reduceMotion],
   );
 
   useEffect(() => {
@@ -851,14 +849,15 @@ export function ChatScreen({
     const conflict = draftConflict;
     setDraftConflict(null);
     overlay.finishCloseOverlay('draftConflict');
+    if (conflict.attachments.length > 0 && !attach.tryMergeAttachmentsAtomic(conflict.attachments)) {
+      // Keep the failed message intact so the user never loses photos on budget overflow.
+      return;
+    }
     delivery.dismissFailedMessage(conflict.failedId);
     draft.updateInputUser(prev => {
       const combined = prev.trim() ? `${prev.trimEnd()}\n${conflict.text}` : conflict.text;
       return { text: combined, cursor: combined.length };
     });
-    if (conflict.attachments.length > 0) {
-      attach.mergeAttachments(conflict.attachments);
-    }
     requestAnimationFrame(() => inputRef.current?.focus());
   }, [attach, delivery, draft, draftConflict, overlay]);
 
@@ -1685,13 +1684,13 @@ export function ChatScreen({
                       minIndexForVisible: 0,
                     }}
                     onContentSizeChange={() => {
-                      if (
-                        shouldAutoScrollOnContentSizeChange(scrollStateRef.current, {
-                          followReplies: preferences.followReplies,
-                          isSearchActive,
-                          now: Date.now(),
-                        })
-                      ) {
+                      const { effect, shouldAutoScroll } = evaluateContentSizeChange(scrollStateRef.current, {
+                        followReplies: preferences.followReplies,
+                        isSearchActive,
+                        now: Date.now(),
+                      });
+                      applyScrollEffect(effect);
+                      if (shouldAutoScroll) {
                         scrollToBottomCoalesced(false);
                       }
                     }}

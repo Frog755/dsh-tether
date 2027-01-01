@@ -6,7 +6,17 @@ import { envelope } from './channel.js'
 
 export const endpoint = 'tether/companion'
 const chunkSize = 24 * 1024
+const HIGH_WATER_BYTES = MAX_SECURE_MESSAGE_BYTES
+const MAX_QUEUED_BYTES = MAX_SECURE_MESSAGE_BYTES * 2
+const CONTROL_RESERVE_BYTES = 256 * 1024
+const MAX_CONTROL_MESSAGE_BYTES = 16 * 1024
 const unavailable = () => new Error('请在电脑 Remote 设置 → 第三方插件授权中允许 DSH Tether（dsh-native-bridge）')
+
+function isControlEnvelope(message, byteLength, options) {
+  if (byteLength > MAX_CONTROL_MESSAGE_BYTES) return false
+  if (options?.control) return true
+  return message?.payload?.method === 'tether.cancel' || message?.type === 'rpc.error'
+}
 
 export function streamChannel(peer, write, shutdown) {
   let queued = 0, queue = Promise.resolve()
@@ -20,23 +30,37 @@ export function streamChannel(peer, write, shutdown) {
       this.onclose?.()
       shutdown()
     },
-    post(message) {
-      if (this.closed) return
+    post(message, options) {
+      if (this.closed) return false
       const bytes = new TextEncoder().encode(JSON.stringify(message))
       if (bytes.length > MAX_SECURE_MESSAGE_BYTES) {
-        throw new Error('DSH Remote 消息过大')
+        throw Object.assign(new Error('DSH Remote 消息过大'), { code: 'remote/message-too-large' })
       }
-      if (queued + bytes.length > MAX_SECURE_MESSAGE_BYTES * 2) {
-        throw new Error('DSH Remote 传输队列已满，请稍后重试')
+      const limit = isControlEnvelope(message, bytes.length, options)
+        ? MAX_QUEUED_BYTES + CONTROL_RESERVE_BYTES
+        : MAX_QUEUED_BYTES
+      if (queued + bytes.length > limit) {
+        throw Object.assign(new Error('DSH Remote 传输队列已满，请稍后重试'), {
+          code: 'remote/queue-full',
+          retryable: true,
+        })
       }
       queued += bytes.length
       const packet = new Uint8Array(bytes.length + 4)
       new DataView(packet.buffer).setUint32(0, bytes.length)
       packet.set(bytes, 4)
       queue = queue.then(async () => {
-        if (!this.closed) await write(packet)
-        queued -= bytes.length
+        try {
+          if (!this.closed) await write(packet)
+        } finally {
+          const wasHigh = queued >= HIGH_WATER_BYTES
+          queued = Math.max(0, queued - bytes.length)
+          if (wasHigh && queued < HIGH_WATER_BYTES && !this.closed) {
+            try { this.ondrain?.() } catch {}
+          }
+        }
       }).catch(() => this.close())
+      return queued < HIGH_WATER_BYTES
     },
     receive(bytes) {
       for (let pos = 0; !this.closed && pos < bytes.length;) {
