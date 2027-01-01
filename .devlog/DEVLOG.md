@@ -234,3 +234,14 @@
   4. 升级版本至 v0.2.7（Android `versionCode` 11），打包发布全套产物。
 - **验证** `tsc --noEmit`、App 106 项与宿主 46 项单测全部通过（覆盖满队列取消保活并发 SSE、满队列零 `unhandledRejection`、原子合并失败保留原记录、超时副作用派发、600ms 长按后 `offsetY=0` 拦截及惯性中断恢复）。
 - **关联文件** `host-plugin/remote/stream.js`、`host-plugin/remote/channel.js`、`host-plugin/remote/client.js`、`host-plugin/remote/host.js`、`host-plugin/test/remote.test.mjs`、`app/src/core/imageAttachment.ts`、`app/src/features/chat/hooks/useAttachments.ts`、`app/src/core/chatScroll.ts`、`app/src/screens/ChatScreen.tsx`、`app/test/chatScroll.test.ts`、`app/test/imageAttachment.test.ts`。
+
+## [2027-01-01] Tether 0.2.8 收口 Remote 请求取消竞态、延迟取消补发与 SSE 溢出通知
+
+- **背景/动机** 三轮复查确认聊天滚动与附件合并已通过审查，同时发现 Remote 拥塞路径的最后三处生命周期边界：请求与取消消息合包到达时已取消请求仍会进入宿主 `dispatch`、数据与控制队列全满时丢弃的取消消息在队列恢复后未补发导致宿主订阅残留、以及宿主因队列溢出销毁 SSE 时未向客户端发送终止响应导致等待 35s 看门狗。
+- **核心操作**
+  1. 在 `host-plugin/remote/host.js` 的异步分发前检查 `channel.closed || res.destroyed || res.writableEnded`，并在 `host-plugin/index.js` 的 `requestController` 创建时同步检测已销毁/已中止状态。
+  2. 在 `host-plugin/remote/client.js` 新增有界 `pendingCancels` 集合，配合 `stream.js` 在脱离控制区饱和/高水位时触发 `ondrain` 自动补发 `tether.cancel`，通道关闭或收到响应时自动清理。
+  3. 区分客户端主动取消（`destroy(false)`）与宿主队列溢出终止 SSE（`destroy(true, 503/413)`），通过控制预留区及时通知客户端重连续传。
+  4. 补充 3 项双端客户端+宿主集成测试，升级版本至 v0.2.8（Android `versionCode` 12）并构建发布。
+- **验证** `tsc --noEmit`、App 106 项与宿主 49 项单测全部通过（含合包取消不进 `dispatch`、双端满队列恢复补发取消释放宿主 SSE、双端宿主 SSE 溢出立即收到 503 通知）。
+- **关联文件** `host-plugin/remote/stream.js`、`host-plugin/remote/client.js`、`host-plugin/remote/host.js`、`host-plugin/index.js`、`host-plugin/test/remote.test.mjs`。

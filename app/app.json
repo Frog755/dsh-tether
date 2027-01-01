@@ -2,7 +2,7 @@
   "expo": {
     "name": "Tether",
     "slug": "dsh-native-client",
-    "version": "0.2.7",
+    "version": "0.2.8",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "scheme": "dshnative",
@@ -10,7 +10,7 @@
     "newArchEnabled": true,
     "android": {
       "package": "com.frog755.dshnative",
-      "versionCode": 11,
+      "versionCode": 12,
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundImage": "./assets/adaptive-background.png",

@@ -61,8 +61,9 @@ export function serveChannel(channel, dispatch) {
         if (this.destroyed || this.writableEnded) return false
         const result = reply(this.statusCode, String(chunk), true)
         if (!result.ok) {
-          // Tear down only this stream on overflow so the client resyncs cleanly without dropping frames.
-          this.destroy(false)
+          // Host-initiated stream termination on overflow/oversized frame:
+          // notify client via reserved control lane so it reconnects immediately instead of waiting 35s.
+          this.destroy(true, result.code === 'remote/message-too-large' ? 413 : 503)
           return false
         }
         return !result.drain
@@ -90,19 +91,30 @@ export function serveChannel(channel, dispatch) {
         requests.delete(id)
         this.emit('close')
       },
-      destroy(notify = true) {
+      destroy(notify = true, status = 502) {
         if (this.destroyed) return
         this.destroyed = true
         requests.delete(id)
         this.emit('close')
         if (notify !== false && !channel.closed) {
-          reply(502, '', false, true)
+          const code = typeof status === 'number' ? status : 502
+          const body = code === 503
+            ? JSON.stringify({ ok: false, error: { code: 'remote-queue-full', message: 'DSH Remote 传输队列繁忙，请稍后重试' } })
+            : code === 413
+              ? JSON.stringify({ ok: false, error: { code: 'remote-response-too-large', message: '响应内容超过 DSH Remote 单条上限' } })
+              : ''
+          reply(code, body, false, true)
         }
       },
     })
     requests.set(id, res)
     // Dispatch exclusively to the existing phone API, never to an arbitrary URL.
-    Promise.resolve().then(() => dispatch(req, res)).catch(() => res.destroy(true))
+    Promise.resolve()
+      .then(() => {
+        if (channel.closed || res.destroyed || res.writableEnded) return
+        return dispatch(req, res)
+      })
+      .catch(() => res.destroy(true))
   }
 }
 

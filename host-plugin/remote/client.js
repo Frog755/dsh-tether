@@ -1,6 +1,8 @@
 import { negotiate } from './stream.js'
 import { Control, envelope } from './channel.js'
 
+const MAX_PENDING_CANCELS = 128
+
 export class RemoteClient {
   constructor(account) {
     this.account = account
@@ -45,11 +47,44 @@ export class RemoteClient {
 
   attach(channel) {
     const pending = channel.pending = new Map()
+    const pendingCancels = channel.pendingCancels = new Set()
+    const sendCancel = requestId => {
+      if (channel.closed) return true
+      try {
+        channel.post(
+          envelope(this.account.uuid(), 'rpc.request', { method: 'tether.cancel', params: { requestId } }),
+          { control: true },
+        )
+        return true
+      } catch (error) {
+        if (error?.code === 'remote/queue-full') {
+          if (pendingCancels.size < MAX_PENDING_CANCELS) pendingCancels.add(requestId)
+          return false
+        }
+        if (error?.code !== 'remote/message-too-large') {
+          channel.close()
+        }
+        return true
+      }
+    }
+    const flushPendingCancels = () => {
+      if (channel.closed || !pendingCancels.size) return
+      for (const requestId of [...pendingCancels]) {
+        if (!sendCancel(requestId)) break
+        pendingCancels.delete(requestId)
+      }
+    }
+    channel.sendCancel = sendCancel
+    channel.ondrain = flushPendingCancels
     channel.onclose = () => {
+      pendingCancels.clear()
       this.channels.delete(channel.peer.deviceId)
       for (const request of pending.values()) request.finish(new Error('DSH Remote 连接中断'))
     }
     channel.onmessage = ({ type, payload }) => {
+      if (type === 'rpc.response' || type === 'rpc.error') {
+        pendingCancels.delete(payload.requestId)
+      }
       const request = pending.get(payload.requestId)
       if (!request) return
       if (type === 'event' && payload.name === 'tether.data') request.chunk(payload.data.body)
@@ -80,16 +115,7 @@ export class RemoteClient {
             channel.retire()
             return
           }
-          try {
-            channel.post(
-              envelope(this.account.uuid(), 'rpc.request', { method: 'tether.cancel', params: { requestId: id } }),
-              { control: true },
-            )
-          } catch (error) {
-            if (error?.code !== 'remote/queue-full' && error?.code !== 'remote/message-too-large') {
-              channel.close()
-            }
-          }
+          channel.sendCancel?.(id)
         }
       }
       const chunk = text => {

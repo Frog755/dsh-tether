@@ -422,3 +422,207 @@ test('serveChannel on saturated Remote queue never leaks unhandledRejection and 
   releaseWrite()
   await new Promise(resolve => setImmediate(resolve))
 })
+
+test('coalesced request + cancel in one stream chunk never invokes host dispatch', async () => {
+  const { serveChannel } = await import('../remote/host.js')
+  const packets = []
+  const sender = streamChannel({ deviceId: 'c1' }, async packet => packets.push(packet), () => {})
+  const hostStream = streamChannel({ deviceId: 'c1' }, async () => {}, () => {})
+
+  let dispatched = 0
+  serveChannel(hostStream, async (_req, res) => {
+    dispatched += 1
+    res.writeHead(200)
+    res.end(JSON.stringify({ ok: true }))
+  })
+
+  const reqId = randomUUID()
+  sender.post(envelope(reqId, 'rpc.request', {
+    method: 'tether.request',
+    params: { method: 'POST', path: '/api/companion/v1/session/send', body: '{"sessionId":"s1","content":[{"type":"text","text":"hi"}]}' },
+  }))
+  sender.post(envelope(randomUUID(), 'rpc.request', {
+    method: 'tether.cancel',
+    params: { requestId: reqId },
+  }), { control: true })
+  await new Promise(resolve => setImmediate(resolve))
+
+  // Deliver BOTH packets coalesced in a single receive() call.
+  hostStream.receive(Buffer.concat(packets))
+  await new Promise(resolve => setTimeout(resolve, 20))
+
+  assert.equal(dispatched, 0)
+  assert.equal(hostStream.closed, false)
+})
+
+test('dual-endpoint RemoteClient + serveChannel replays deferred cancel on drain and releases host SSE subscription', async () => {
+  const { RemoteClient } = await import('../remote/client.js')
+  const { Control } = await import('../remote/channel.js')
+  const { serveChannel } = await import('../remote/host.js')
+  const url = 'wss://example.org'
+
+  let gate = null
+  const blockClientSend = () => {
+    let release
+    gate = new Promise(resolve => { release = resolve })
+    return () => { const r = release; gate = null; r() }
+  }
+
+  let clientStream, hostStream
+  clientStream = streamChannel({ deviceId: 'host-dual' }, async packet => {
+    if (gate) await gate
+    hostStream.receive(packet)
+  }, () => { hostStream?.close() })
+  hostStream = streamChannel({ deviceId: 'client-dual' }, async packet => {
+    clientStream.receive(packet)
+  }, () => { clientStream?.close() })
+
+  const activeHostRequests = new Map()
+  serveChannel(hostStream, async (req, res) => {
+    const token = randomUUID()
+    activeHostRequests.set(token, res)
+    res.on('close', () => activeHostRequests.delete(token))
+    if (req.url === '/api/companion/v1/session/follow') {
+      res.writeHead(200)
+      res.write('event: session/heartbeat\ndata: {}\n\n')
+      return
+    }
+    res.writeHead(200)
+    res.end(JSON.stringify({ ok: true, path: req.url }))
+  })
+
+  const client = new RemoteClient({ uuid: randomUUID, verify: async deviceId => ({ deviceId }), gateway: async () => url })
+  const control = Object.create(Control.prototype)
+  Object.assign(control, { ready: { promise: Promise.resolve(), reject() {} }, channels: new Map(), socket: { close() {} } })
+  client.controls.set(url, control)
+  client.attach(clientStream)
+  client.channels.set('host-dual', Promise.resolve(clientStream))
+
+  // 1. Establish an active SSE subscription across client and host.
+  const sseChunks = []
+  const sseAc = new AbortController()
+  const ssePromise = client.request(
+    'host-dual',
+    { method: 'GET', path: '/api/companion/v1/session/follow' },
+    sseAc.signal,
+    chunk => sseChunks.push(chunk),
+  )
+  await new Promise(resolve => setTimeout(resolve, 25))
+  assert.equal(activeHostRequests.size, 1)
+  assert.equal(clientStream.pending.size, 1)
+  assert.equal(sseChunks.length, 1)
+
+  // 2. Block client transport and saturate BOTH 8 MiB data queue and 256 KiB control reserve.
+  const unblock = blockClientSend()
+  const big = envelope(randomUUID(), 'event', { pad: 'X'.repeat(4 * 1024 * 1024 - 1024) })
+  clientStream.post(big)
+  clientStream.post(big)
+  const small = envelope(randomUUID(), 'event', { pad: 's'.repeat(128) })
+  while (true) { try { clientStream.post(small) } catch { break } }
+  const ctrl = envelope(randomUUID(), 'rpc.error', { pad: 'C'.repeat(4000) })
+  while (true) { try { clientStream.post(ctrl, { control: true }) } catch { break } }
+  const tiny = envelope(randomUUID(), 'rpc.error', { pad: 'c'.repeat(64) })
+  while (true) { try { clientStream.post(tiny, { control: true }) } catch { break } }
+
+  // 3. Client cancels SSE while queues are 100% full -> queued in pendingCancels, shared channel stays open.
+  sseAc.abort()
+  await assert.rejects(ssePromise, /取消或超时/)
+  assert.equal(clientStream.closed, false)
+  assert.equal(clientStream.pending.size, 0)
+  assert.equal(clientStream.pendingCancels.size, 1)
+  assert.equal(activeHostRequests.size, 1)
+
+  // 4. Unblock transport -> queue drains -> ondrain replays tether.cancel -> host releases SSE subscription!
+  unblock()
+  await new Promise(resolve => setTimeout(resolve, 60))
+  assert.equal(clientStream.pendingCancels.size, 0)
+  assert.equal(activeHostRequests.size, 0)
+  assert.equal(clientStream.closed, false)
+  assert.equal(hostStream.closed, false)
+
+  // 5. Subsequent normal request on the exact same shared channel succeeds end-to-end.
+  const res = await client.request('host-dual', { method: 'GET', path: '/api/companion/v1/sessions' })
+  assert.equal(res.status, 200)
+  assert.equal(JSON.parse(res.body).ok, true)
+})
+
+test('dual-endpoint host SSE overflow notifies client immediately via control lane without closing channel', async () => {
+  const { RemoteClient } = await import('../remote/client.js')
+  const { Control } = await import('../remote/channel.js')
+  const { serveChannel } = await import('../remote/host.js')
+  const url = 'wss://example.org'
+
+  let hostGate = null
+  const blockHostSend = () => {
+    let release
+    hostGate = new Promise(resolve => { release = resolve })
+    return () => { const r = release; hostGate = null; r() }
+  }
+
+  let clientStream, hostStream
+  clientStream = streamChannel({ deviceId: 'host-sse-ovf' }, async packet => {
+    hostStream.receive(packet)
+  }, () => { hostStream?.close() })
+  hostStream = streamChannel({ deviceId: 'client-sse-ovf' }, async packet => {
+    if (hostGate) await hostGate
+    clientStream.receive(packet)
+  }, () => { clientStream?.close() })
+
+  let sseRes = null
+  serveChannel(hostStream, async (req, res) => {
+    if (req.url === '/api/companion/v1/session/follow') {
+      sseRes = res
+      res.writeHead(200)
+      res.write('event: session/heartbeat\ndata: {}\n\n')
+      return
+    }
+    res.writeHead(200)
+    res.end(JSON.stringify({ ok: true, data: 'hello' }))
+  })
+
+  const client = new RemoteClient({ uuid: randomUUID, verify: async deviceId => ({ deviceId }), gateway: async () => url })
+  const control = Object.create(Control.prototype)
+  Object.assign(control, { ready: { promise: Promise.resolve(), reject() {} }, channels: new Map(), socket: { close() {} } })
+  client.controls.set(url, control)
+  client.attach(clientStream)
+  client.channels.set('host-sse-ovf', Promise.resolve(clientStream))
+
+  // Establish SSE stream first.
+  const sseChunks = []
+  const ssePromise = client.request(
+    'host-sse-ovf',
+    { method: 'GET', path: '/api/companion/v1/session/follow' },
+    undefined,
+    chunk => sseChunks.push(chunk),
+  )
+  await new Promise(resolve => setTimeout(resolve, 25))
+  assert.ok(sseRes)
+  assert.equal(sseChunks.length, 1)
+
+  // Block host send and fill ONLY the 8 MiB data queue (control reserve still has space).
+  const unblockHost = blockHostSend()
+  const big = envelope(randomUUID(), 'event', { pad: 'H'.repeat(4 * 1024 * 1024 - 1024) })
+  hostStream.post(big)
+  hostStream.post(big)
+  const small = envelope(randomUUID(), 'event', { pad: 'h'.repeat(128) })
+  while (true) { try { hostStream.post(small) } catch { break } }
+
+  // Trigger a normal GET AND an SSE chunk write while host data queue is 100% full.
+  const getPromise = client.request('host-sse-ovf', { method: 'GET', path: '/api/companion/v1/sessions' })
+  await new Promise(resolve => setTimeout(resolve, 15))
+  const wrote = sseRes.write('event: assistant-stream\ndata: {"delta":"overflow"}\n\n')
+  assert.equal(wrote, false)
+  assert.equal(sseRes.destroyed, true)
+
+  // Unblock host -> BOTH GET and terminated SSE immediately receive HTTP 503 via control lane!
+  unblockHost()
+  const [getRes, sseEndRes] = await Promise.all([getPromise, ssePromise])
+  assert.equal(getRes.status, 503)
+  assert.equal(sseEndRes.status, 503)
+  assert.equal(clientStream.closed, false)
+  assert.equal(hostStream.closed, false)
+
+  // Shared channel remains healthy for new requests.
+  const healthy = await client.request('host-sse-ovf', { method: 'GET', path: '/api/companion/v1/sessions' })
+  assert.equal(healthy.status, 200)
+})

@@ -432,6 +432,9 @@ function requestController(req, res, activeRequests) {
   const abort = () => controller.abort()
   const close = () => { if (!res.writableFinished) abort() }
   activeRequests.set(controller, null)
+  if (req.aborted || req.destroyed || (res.destroyed && !res.writableFinished)) {
+    abort()
+  }
   req.once('aborted', abort)
   res.once('close', close)
   return {

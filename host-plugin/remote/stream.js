@@ -54,8 +54,16 @@ export function streamChannel(peer, write, shutdown) {
           if (!this.closed) await write(packet)
         } finally {
           const wasHigh = queued >= HIGH_WATER_BYTES
+          const wasControlSaturated = queued > MAX_QUEUED_BYTES
           queued = Math.max(0, queued - bytes.length)
-          if (wasHigh && queued < HIGH_WATER_BYTES && !this.closed) {
+          if (
+            !this.closed &&
+            (
+              (wasHigh && queued < HIGH_WATER_BYTES) ||
+              (wasControlSaturated && queued <= MAX_QUEUED_BYTES) ||
+              (wasHigh && queued === 0)
+            )
+          ) {
             try { this.ondrain?.() } catch {}
           }
         }
