@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   CHAT_LIST_PADDING_TOP,
   SCROLL_ANCHOR_GUARD_MS,
+  SCROLL_LONG_PRESS_DETACH_MS,
   SCROLL_SETTLE_GUARD_MS,
   SCROLL_TOUCH_GUARD_MS,
   computeStreamingAnswerAdjustment,
@@ -13,8 +14,10 @@ import {
   onListScroll,
   onListScrollBeginDrag,
   onListScrollEndDrag,
+  onListTouchEnd,
   onListTouchStart,
   onRequestScrollToBottom,
+  reconcileExpiredJump,
   shouldAutoScrollOnContentSizeChange,
 } from '../src/core/chatScroll.ts';
 
@@ -71,10 +74,41 @@ test('user upward drag immediately cancels auto-scroll and detaches follow mode'
   );
 });
 
+test('long-pressing streaming message suppresses auto-scroll past 600ms and detaches on release for selection', () => {
+  const state = createChatScrollState();
+  const t0 = 1000;
+
+  onListTouchStart(state, t0);
+  // Still holding finger after 600ms (well beyond 250ms touch guard) -> MUST NOT auto-scroll.
+  assert.equal(
+    shouldAutoScrollOnContentSizeChange(state, { followReplies: true, isSearchActive: false, now: t0 + 600 }),
+    false,
+  );
+
+  // Finger lifts (or Android selection cancels touch) after long press -> detaches so handles/Copy bar stay still.
+  const endFx = onListTouchEnd(state, t0 + SCROLL_LONG_PRESS_DETACH_MS + 250, { cancelled: true });
+  assert.equal(state.isTouching, false);
+  assert.equal(state.followMode, 'detached');
+  assert.equal(endFx.markReadThrough, true);
+  assert.equal(
+    shouldAutoScrollOnContentSizeChange(state, { followReplies: true, isSearchActive: false, now: t0 + 1200 }),
+    false,
+  );
+
+  // Short tap (< 350ms) at bottom keeps following once released.
+  const tapState = createChatScrollState();
+  onListTouchStart(tapState, t0);
+  onListTouchEnd(tapState, t0 + 80);
+  assert.equal(tapState.followMode, 'following');
+  assert.equal(
+    shouldAutoScrollOnContentSizeChange(tapState, { followReplies: true, isSearchActive: false, now: t0 + 90 }),
+    true,
+  );
+});
+
 test('fast upward flick from offset 0 does not snap back during drag-to-momentum gap', () => {
   const state = createChatScrollState();
   onListScrollBeginDrag(state, 1000);
-  // Finger lifts with upward velocity before native scroll offset leaves 0..2.
   const endFx = onListScrollEndDrag(state, 1, 2.4, {
     followReplies: true,
     isSearchActive: false,
@@ -96,6 +130,55 @@ test('fast upward flick from offset 0 does not snap back during drag-to-momentum
   );
 });
 
+test('touch interrupting jump-to-bottom before RAF or jump timeout never leaves state stuck in jumpingToBottom', () => {
+  // Case 1: Touch starts before RAF executes.
+  const state = createChatScrollState();
+  state.viewportHeight = 700;
+  state.offset = 420;
+  state.followMode = 'detached';
+
+  onRequestScrollToBottom(state, { reduceMotion: false, now: 1000 });
+  assert.equal(state.followMode, 'jumpingToBottom');
+
+  const touchFx = onListTouchStart(state, 1005);
+  assert.equal(touchFx.cancelPendingAutoScroll, true);
+  assert.equal(state.followMode, 'detached');
+  assert.equal(touchFx.awayFromBottom, true);
+
+  onListTouchEnd(state, 1050);
+  // Streaming compensation works immediately without waiting for any onScroll event.
+  const compFx = computeStreamingAnswerAdjustment(state, {
+    prevAnswerHeight: 500,
+    nextAnswerHeight: 540,
+    followReplies: true,
+    isSearchActive: false,
+    now: 3200,
+  });
+  assert.equal(compFx.scrollToOffset, 460);
+
+  // Case 2: Jump times out with zero scroll events arriving -> active recovery reconciles mode.
+  const state2 = createChatScrollState();
+  state2.offset = 300;
+  state2.followMode = 'detached';
+  onRequestScrollToBottom(state2, { reduceMotion: false, now: 5000 });
+  assert.equal(state2.followMode, 'jumpingToBottom');
+  const recFx = reconcileExpiredJump(state2, 7000);
+  assert.equal(state2.followMode, 'detached');
+  assert.equal(recFx.awayFromBottom, true);
+  assert.equal(recFx.markReadThrough, true);
+
+  // If offset was already 0 when expired, restores following.
+  const state3 = createChatScrollState();
+  state3.offset = 0;
+  state3.followMode = 'jumpingToBottom';
+  state3.jumpUntil = 5900;
+  assert.equal(
+    shouldAutoScrollOnContentSizeChange(state3, { followReplies: true, isSearchActive: false, now: 7000 }),
+    true,
+  );
+  assert.equal(state3.followMode, 'following');
+});
+
 test('returning to bottom or tapping jump-to-bottom restores follow mode, and dragging interrupts jump', () => {
   const state = createChatScrollState();
   onListScrollBeginDrag(state, 1000);
@@ -103,19 +186,16 @@ test('returning to bottom or tapping jump-to-bottom restores follow mode, and dr
   onListScrollEndDrag(state, 420, 0, { followReplies: true, isSearchActive: false, now: 1040 });
   assert.equal(state.followMode, 'detached');
 
-  // Tap scroll-to-bottom button -> enters jumpingToBottom.
   const reqFx = onRequestScrollToBottom(state, { reduceMotion: false, now: 1100 });
   assert.equal(state.followMode, 'jumpingToBottom');
   assert.equal(reqFx.clearReadThrough, true);
   assert.equal(reqFx.awayFromBottom, false);
 
-  // User grabs list mid-jump -> immediately cancels jump and detaches.
   onListScrollBeginDrag(state, 1200);
   assert.equal(state.followMode, 'detached');
 
-  // Scroll smoothly back to 0 and release -> restores following.
   onListScroll(state, 0, { followReplies: true, isSearchActive: false, now: 1250 });
-  assert.equal(state.followMode, 'detached'); // Still dragging; don't re-attach mid-drag!
+  assert.equal(state.followMode, 'detached');
   const settleFx = onListScrollEndDrag(state, 0, 0, { followReplies: true, isSearchActive: false, now: 1300 });
   assert.equal(state.followMode, 'following');
   assert.equal(settleFx.clearReadThrough, true);
@@ -131,7 +211,6 @@ test('streaming answer compensation skips older history anchored by MVCP and blo
   state.headerHeight = 40;
   state.followMode = 'detached';
 
-  // Reading older history past header + streaming bubble -> native MVCP handles it; JS must not touch scroll.
   state.offset = CHAT_LIST_PADDING_TOP + 40 + 500 + 20;
   const historyFx = computeStreamingAnswerAdjustment(state, {
     prevAnswerHeight: 500,
@@ -142,7 +221,6 @@ test('streaming answer compensation skips older history anchored by MVCP and blo
   });
   assert.equal(historyFx.scrollToOffset, undefined);
 
-  // Reading inside the streaming bubble itself -> JS compensates growth and guards stale onScroll.
   state.offset = 300;
   const insideFx = computeStreamingAnswerAdjustment(state, {
     prevAnswerHeight: 500,
@@ -154,17 +232,14 @@ test('streaming answer compensation skips older history anchored by MVCP and blo
   assert.equal(insideFx.scrollToOffset, 360);
   assert.equal(state.offset, 360);
 
-  // Stale native scroll frame with old offset=300 (or 0) must not pull offset backwards or re-attach followMode!
   onListScroll(state, 300, { followReplies: true, isSearchActive: false, now: 2120 });
   assert.equal(state.offset, 360);
   assert.equal(state.followMode, 'detached');
 
-  // Once native reports the new offset or guard expires, state syncs cleanly.
   onListScroll(state, 360, { followReplies: true, isSearchActive: false, now: 2140 });
-  assert.equal(state.pendingAnchorOffset, null);
+  assert.equal(state.pendingAnchorTarget, null);
   assert.equal(state.offset, 360);
 
-  // Shrinking height never triggers negative jump.
   const shrinkFx = computeStreamingAnswerAdjustment(state, {
     prevAnswerHeight: 560,
     nextAnswerHeight: 520,
@@ -173,6 +248,27 @@ test('streaming answer compensation skips older history anchored by MVCP and blo
     now: 2140 + SCROLL_ANCHOR_GUARD_MS,
   });
   assert.equal(shrinkFx.scrollToOffset, undefined);
+});
+
+test('keyboard close reverse compensation ignores stale higher offset and computes exact next offset', () => {
+  const state = createChatScrollState();
+  state.viewportHeight = 380;
+  state.offset = 400;
+  state.followMode = 'detached';
+
+  // Keyboard closes -> viewport grows from 380 to 680 -> target offset decreases 400 -> 100.
+  const closeFx = computeViewportResizeAdjustment(state, 680, { isSearchActive: false, now: 3000 });
+  assert.equal(closeFx.scrollToOffset, 100);
+  assert.equal(state.offset, 100);
+
+  // Delayed stale onScroll with previous offset 400 must be ignored (direction-aware guard).
+  onListScroll(state, 400, { followReplies: true, isSearchActive: false, now: 3020 });
+  assert.equal(state.offset, 100);
+
+  // Subsequent layout resize 680 -> 700 adjusts from 100 -> 80 (not 400 -> 380).
+  const nextFx = computeViewportResizeAdjustment(state, 700, { isSearchActive: false, now: 3040 });
+  assert.equal(nextFx.scrollToOffset, 80);
+  assert.equal(state.offset, 80);
 });
 
 test('viewport resize (keyboard) preserves reading offset when detached and never runs during drag/momentum', () => {

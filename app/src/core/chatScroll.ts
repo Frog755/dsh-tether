@@ -7,11 +7,15 @@ export const CHAT_LIST_PADDING_TOP = 12;
 export const SCROLL_BOTTOM_EPSILON = 2;
 export const SCROLL_AWAY_FAB_THRESHOLD = 220;
 export const SCROLL_TOUCH_GUARD_MS = 250;
+export const SCROLL_LONG_PRESS_DETACH_MS = 350;
 export const SCROLL_SETTLE_GUARD_MS = 240;
 export const SCROLL_ANCHOR_GUARD_MS = 160;
 
 export interface ChatScrollState {
   followMode: ScrollFollowMode;
+  /** True while a finger is physically pressed on the list (from touchStart until touchEnd/touchCancel). */
+  isTouching: boolean;
+  touchStartedAt: number;
   isDragging: boolean;
   isMomentum: boolean;
   offset: number;
@@ -20,7 +24,8 @@ export interface ChatScrollState {
   jumpUntil: number;
   touchGuardUntil: number;
   settleUntil: number;
-  pendingAnchorOffset: number | null;
+  pendingAnchorFrom: number | null;
+  pendingAnchorTarget: number | null;
   pendingAnchorUntil: number;
 }
 
@@ -35,6 +40,8 @@ export interface ScrollEffect {
 export function createChatScrollState(): ChatScrollState {
   return {
     followMode: 'following',
+    isTouching: false,
+    touchStartedAt: 0,
     isDragging: false,
     isMomentum: false,
     offset: 0,
@@ -43,16 +50,84 @@ export function createChatScrollState(): ChatScrollState {
     jumpUntil: 0,
     touchGuardUntil: 0,
     settleUntil: 0,
-    pendingAnchorOffset: null,
+    pendingAnchorFrom: null,
+    pendingAnchorTarget: null,
     pendingAnchorUntil: 0,
   };
 }
 
-export function onListTouchStart(state: ChatScrollState, now: number): ScrollEffect {
-  state.touchGuardUntil = now + SCROLL_TOUCH_GUARD_MS;
-  state.pendingAnchorOffset = null;
+function clearPendingAnchor(state: ChatScrollState) {
+  state.pendingAnchorFrom = null;
+  state.pendingAnchorTarget = null;
   state.pendingAnchorUntil = 0;
-  return { cancelPendingAutoScroll: true };
+}
+
+/**
+ * Reconcile an expired `jumpingToBottom` window even when no trailing `onScroll` event arrived.
+ */
+export function reconcileExpiredJump(state: ChatScrollState, now: number): ScrollEffect {
+  if (state.followMode !== 'jumpingToBottom' || now < state.jumpUntil) return {};
+  state.jumpUntil = 0;
+  if (state.offset <= SCROLL_BOTTOM_EPSILON) {
+    state.followMode = 'following';
+    return { clearReadThrough: true, awayFromBottom: false };
+  }
+  state.followMode = 'detached';
+  return {
+    markReadThrough: true,
+    awayFromBottom: state.offset > SCROLL_AWAY_FAB_THRESHOLD,
+  };
+}
+
+export function onListTouchStart(state: ChatScrollState, now: number): ScrollEffect {
+  state.isTouching = true;
+  state.touchStartedAt = now;
+  state.touchGuardUntil = now + SCROLL_TOUCH_GUARD_MS;
+  clearPendingAnchor(state);
+
+  const effect: ScrollEffect = { cancelPendingAutoScroll: true };
+  if (state.followMode === 'jumpingToBottom') {
+    state.jumpUntil = 0;
+    if (state.offset <= SCROLL_BOTTOM_EPSILON) {
+      state.followMode = 'following';
+      effect.clearReadThrough = true;
+      effect.awayFromBottom = false;
+    } else {
+      state.followMode = 'detached';
+      effect.markReadThrough = true;
+      effect.awayFromBottom = state.offset > SCROLL_AWAY_FAB_THRESHOLD;
+    }
+  }
+  return effect;
+}
+
+export function onListTouchEnd(
+  state: ChatScrollState,
+  now: number,
+  opts?: { cancelled?: boolean },
+): ScrollEffect {
+  const holdMs = state.touchStartedAt > 0 ? Math.max(0, now - state.touchStartedAt) : 0;
+  state.isTouching = false;
+  state.touchStartedAt = 0;
+
+  const effect = reconcileExpiredJump(state, now);
+  // A long press (e.g. selecting text while streaming) should detach follow mode
+  // so selection handles and the floating Copy toolbar do not get scrolled away.
+  if (!state.isDragging && holdMs >= SCROLL_LONG_PRESS_DETACH_MS) {
+    if (state.followMode !== 'detached') {
+      state.followMode = 'detached';
+      effect.markReadThrough = true;
+    }
+    effect.cancelPendingAutoScroll = true;
+    return effect;
+  }
+
+  // If touch was cancelled because ScrollView took over for dragging, keep drag state untouched.
+  if (opts?.cancelled && state.isDragging) {
+    return effect;
+  }
+  state.touchGuardUntil = 0;
+  return effect;
 }
 
 export function onListScrollBeginDrag(state: ChatScrollState, now: number): ScrollEffect {
@@ -61,11 +136,12 @@ export function onListScrollBeginDrag(state: ChatScrollState, now: number): Scro
   state.jumpUntil = 0;
   state.settleUntil = 0;
   state.touchGuardUntil = Math.max(state.touchGuardUntil, now + SCROLL_TOUCH_GUARD_MS);
-  state.pendingAnchorOffset = null;
-  state.pendingAnchorUntil = 0;
+  clearPendingAnchor(state);
   const effect: ScrollEffect = { cancelPendingAutoScroll: true };
   if (state.followMode === 'jumpingToBottom') {
     state.followMode = 'detached';
+    effect.markReadThrough = true;
+    effect.awayFromBottom = state.offset > SCROLL_AWAY_FAB_THRESHOLD;
   }
   return effect;
 }
@@ -79,23 +155,31 @@ export function onListScroll(
   const offsetY = Math.max(0, rawOffsetY);
   const effect: ScrollEffect = {};
 
-  // Ignore stale pre-command native scroll frames right after JS adjusts the reading anchor.
-  if (!state.isDragging && !state.isMomentum && state.pendingAnchorOffset !== null) {
+  // Ignore stale pre-command native scroll frames right after JS adjusts the reading anchor,
+  // checking direction so both upward growth (+delta) and keyboard-close shrinking (-delta) are guarded.
+  if (
+    !state.isDragging &&
+    !state.isMomentum &&
+    !state.isTouching &&
+    state.pendingAnchorTarget !== null &&
+    state.pendingAnchorFrom !== null
+  ) {
     if (opts.now < state.pendingAnchorUntil) {
-      if (Math.abs(offsetY - state.pendingAnchorOffset) <= SCROLL_BOTTOM_EPSILON) {
-        state.pendingAnchorOffset = null;
-        state.pendingAnchorUntil = 0;
+      const target = state.pendingAnchorTarget;
+      const from = state.pendingAnchorFrom;
+      if (Math.abs(offsetY - target) <= SCROLL_BOTTOM_EPSILON) {
+        clearPendingAnchor(state);
         state.offset = offsetY;
-      } else if (offsetY < state.pendingAnchorOffset) {
+      } else if (target > from && offsetY < target) {
+        return {};
+      } else if (target < from && offsetY > target) {
         return {};
       } else {
-        state.pendingAnchorOffset = null;
-        state.pendingAnchorUntil = 0;
+        clearPendingAnchor(state);
         state.offset = offsetY;
       }
     } else {
-      state.pendingAnchorOffset = null;
-      state.pendingAnchorUntil = 0;
+      clearPendingAnchor(state);
       state.offset = offsetY;
     }
   } else {
@@ -121,7 +205,7 @@ export function onListScroll(
   }
 
   const userInteracting =
-    state.isDragging || state.isMomentum || opts.now < state.settleUntil;
+    state.isTouching || state.isDragging || state.isMomentum || opts.now < state.settleUntil;
 
   if (userInteracting) {
     if (offsetY > SCROLL_BOTTOM_EPSILON) {
@@ -130,7 +214,7 @@ export function onListScroll(
         effect.markReadThrough = true;
         effect.cancelPendingAutoScroll = true;
       }
-    } else if (!state.isDragging && offsetY <= SCROLL_BOTTOM_EPSILON) {
+    } else if (!state.isDragging && !state.isTouching && offsetY <= SCROLL_BOTTOM_EPSILON) {
       // Momentum decelerated cleanly to bottom.
       state.isMomentum = false;
       state.settleUntil = 0;
@@ -165,6 +249,8 @@ export function onListScrollEndDrag(
   const offsetY = Math.max(0, rawOffsetY);
   const effect = onListScroll(state, offsetY, opts);
   state.isDragging = false;
+  state.isTouching = false;
+  state.touchStartedAt = 0;
   state.touchGuardUntil = 0;
   if (opts.isSearchActive) return effect;
 
@@ -201,8 +287,7 @@ export function onListScrollEndDrag(
 export function onListMomentumScrollBegin(state: ChatScrollState): ScrollEffect {
   state.isMomentum = true;
   state.settleUntil = 0;
-  state.pendingAnchorOffset = null;
-  state.pendingAnchorUntil = 0;
+  clearPendingAnchor(state);
   return { cancelPendingAutoScroll: true };
 }
 
@@ -212,6 +297,8 @@ export function onListMomentumScrollEnd(
   opts: { followReplies: boolean; isSearchActive: boolean; now: number },
 ): ScrollEffect {
   state.isMomentum = false;
+  state.isTouching = false;
+  state.touchStartedAt = 0;
   state.settleUntil = 0;
   state.jumpUntil = 0;
   return onListScroll(state, rawOffsetY, opts);
@@ -221,14 +308,16 @@ export function onRequestScrollToBottom(
   state: ChatScrollState,
   opts: { reduceMotion: boolean; now: number },
 ): ScrollEffect {
+  state.isTouching = false;
+  state.touchStartedAt = 0;
   state.isDragging = false;
   state.isMomentum = false;
   state.settleUntil = 0;
   state.touchGuardUntil = 0;
-  state.pendingAnchorOffset = null;
-  state.pendingAnchorUntil = 0;
-  state.followMode = state.offset <= SCROLL_BOTTOM_EPSILON ? 'following' : 'jumpingToBottom';
-  state.jumpUntil = opts.now + (opts.reduceMotion ? 100 : 900);
+  clearPendingAnchor(state);
+  const alreadyAtBottom = state.offset <= SCROLL_BOTTOM_EPSILON;
+  state.followMode = alreadyAtBottom ? 'following' : 'jumpingToBottom';
+  state.jumpUntil = alreadyAtBottom ? 0 : opts.now + (opts.reduceMotion ? 100 : 900);
   return {
     clearReadThrough: true,
     awayFromBottom: false,
@@ -239,9 +328,10 @@ export function shouldAutoScrollOnContentSizeChange(
   state: ChatScrollState,
   opts: { followReplies: boolean; isSearchActive: boolean; now: number },
 ): boolean {
+  reconcileExpiredJump(state, opts.now);
   if (opts.isSearchActive || !opts.followReplies) return false;
   if (state.followMode !== 'following') return false;
-  if (state.isDragging || state.isMomentum) return false;
+  if (state.isTouching || state.isDragging || state.isMomentum) return false;
   if (opts.now < state.settleUntil || opts.now < state.touchGuardUntil) return false;
   if (opts.now < state.jumpUntil) return false;
   return true;
@@ -252,25 +342,30 @@ export function computeViewportResizeAdjustment(
   nextViewportHeight: number,
   opts: { isSearchActive: boolean; now: number },
 ): ScrollEffect {
+  const effect = reconcileExpiredJump(state, opts.now);
   const prevHeight = state.viewportHeight;
   state.viewportHeight = nextViewportHeight;
   if (
     opts.isSearchActive ||
     state.followMode !== 'detached' ||
+    state.isTouching ||
     state.isDragging ||
     state.isMomentum ||
     opts.now < state.settleUntil ||
     opts.now < state.touchGuardUntil ||
     opts.now < state.jumpUntil
   ) {
-    return {};
+    return effect;
   }
-  const nextOffset = readingOffset(state.offset, prevHeight, nextViewportHeight, 0);
-  if (Math.abs(nextOffset - state.offset) < 1) return {};
+  const prevOffset = state.offset;
+  const nextOffset = readingOffset(prevOffset, prevHeight, nextViewportHeight, 0);
+  if (Math.abs(nextOffset - prevOffset) < 1) return effect;
   state.offset = nextOffset;
-  state.pendingAnchorOffset = nextOffset;
+  state.pendingAnchorFrom = prevOffset;
+  state.pendingAnchorTarget = nextOffset;
   state.pendingAnchorUntil = opts.now + SCROLL_ANCHOR_GUARD_MS;
-  return { scrollToOffset: nextOffset };
+  effect.scrollToOffset = nextOffset;
+  return effect;
 }
 
 export function computeStreamingAnswerAdjustment(
@@ -283,19 +378,20 @@ export function computeStreamingAnswerAdjustment(
     now: number;
   },
 ): ScrollEffect {
+  const effect = reconcileExpiredJump(state, opts.now);
   const growth = opts.nextAnswerHeight - opts.prevAnswerHeight;
-  if (opts.isSearchActive || growth <= 0 || state.viewportHeight <= 0) return {};
+  if (opts.isSearchActive || growth <= 0 || state.viewportHeight <= 0) return effect;
 
   // Native maintainVisibleContentPosition already anchors older messages once
   // the scroll offset is past the list header and the streaming message itself.
   const answerEndOffset = CHAT_LIST_PADDING_TOP + state.headerHeight + opts.prevAnswerHeight;
-  if (state.offset >= answerEndOffset) return {};
+  if (state.offset >= answerEndOffset) return effect;
 
-  const effect: ScrollEffect = {};
   if (
     !opts.followReplies &&
     state.followMode === 'following' &&
     opts.prevAnswerHeight >= state.viewportHeight &&
+    !state.isTouching &&
     !state.isDragging &&
     !state.isMomentum &&
     opts.now >= state.settleUntil &&
@@ -308,6 +404,7 @@ export function computeStreamingAnswerAdjustment(
 
   if (
     state.followMode !== 'detached' ||
+    state.isTouching ||
     state.isDragging ||
     state.isMomentum ||
     opts.now < state.settleUntil ||
@@ -317,10 +414,12 @@ export function computeStreamingAnswerAdjustment(
     return effect;
   }
 
-  const nextOffset = readingOffset(state.offset, state.viewportHeight, state.viewportHeight, growth);
-  if (Math.abs(nextOffset - state.offset) < 1) return effect;
+  const prevOffset = state.offset;
+  const nextOffset = readingOffset(prevOffset, state.viewportHeight, state.viewportHeight, growth);
+  if (Math.abs(nextOffset - prevOffset) < 1) return effect;
   state.offset = nextOffset;
-  state.pendingAnchorOffset = nextOffset;
+  state.pendingAnchorFrom = prevOffset;
+  state.pendingAnchorTarget = nextOffset;
   state.pendingAnchorUntil = opts.now + SCROLL_ANCHOR_GUARD_MS;
   effect.scrollToOffset = nextOffset;
   return effect;

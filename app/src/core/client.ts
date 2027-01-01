@@ -1,4 +1,8 @@
 import { isRemote, remoteFetch } from './remote.ts';
+import {
+  buildSendMessageBody,
+  validateSerializedRequestSize,
+} from './imageAttachment.ts';
 import { SseParser, consumeSseStream, consumeSseWithXhr } from './sse.ts';
 import type { ChannelHealthLedger } from './channelHealth.ts';
 import { DEFAULT_ROUTE_PREFIX } from './types.ts';
@@ -787,6 +791,39 @@ export class DshBridgeClient {
     this.getBudgets = options.getBudgets;
   }
 
+  isRemoteTransport(): boolean {
+    return isRemote(this.baseUrl);
+  }
+
+  validateSendMessagePayload(
+    params: {
+      sessionId: string;
+      text: string;
+      images?: Array<{
+        mediaType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
+        data: string;
+        name?: string;
+      }>;
+      mode?: 'queue' | 'steer';
+      requestId?: string;
+      clientTimeZone?: string;
+      modelSelection?: ModelSelection | null;
+    },
+    originalImage = false,
+  ) {
+    const body = buildSendMessageBody(params);
+    const bodyJson = JSON.stringify(body);
+    return validateSerializedRequestSize({
+      bodyJson,
+      isRemote: isRemote(this.baseUrl),
+      path: `${this.routePrefix}/session/send`,
+      method: 'POST',
+      authorization: this.token ? `Bearer ${this.token}` : undefined,
+      hasImages: Boolean(params.images && params.images.length > 0),
+      originalImage,
+    });
+  }
+
   static fromProfile(
     profile: HostProfile,
     deviceToken: string,
@@ -839,6 +876,21 @@ export class DshBridgeClient {
     if (body !== undefined) headers['content-type'] = 'application/json';
 
     const isWrite = method === 'POST' && suffix !== 'pair';
+    const bodyJson = body === undefined ? undefined : JSON.stringify(body);
+    if (bodyJson !== undefined) {
+      const sizeCheck = validateSerializedRequestSize({
+        bodyJson,
+        isRemote: isRemote(this.baseUrl),
+        path: `${this.routePrefix}/${suffix}${qs ? `?${qs}` : ''}`,
+        method,
+        authorization: headers.authorization,
+        hasImages: suffix === 'session/send' && Array.isArray(body?.content) &&
+          (body.content as Array<{ type?: string }>).some(block => block?.type === 'image'),
+      });
+      if (!sizeCheck.ok) {
+        throw new BridgeApiError(413, 'payload-too-large', sizeCheck.message);
+      }
+    }
     const budgets = this.getBudgets?.(this.baseUrl);
     const effectiveTimeoutMs = timeoutMs ?? (isWrite ? (budgets?.writeGraceMs ?? 30_000) : (budgets?.requestMs ?? 15_000));
     const maxAttempts = !isWrite && suffix !== 'instance' && suffix !== 'pair' ? 2 : 1;
@@ -866,7 +918,7 @@ export class DshBridgeClient {
         const options = {
           method,
           headers,
-          ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+          ...(bodyJson === undefined ? {} : { body: bodyJson }),
           signal: ctrl.signal,
         };
         response = isRemote(this.baseUrl)
@@ -1267,20 +1319,6 @@ export class DshBridgeClient {
     modelSelection?: ModelSelection | null;
     signal?: AbortSignal;
   }) {
-    const content: Array<Record<string, unknown>> = [];
-    if (params.text.trim()) {
-      content.push({ type: 'text', text: params.text });
-    }
-    if (params.images && params.images.length > 0) {
-      for (const img of params.images) {
-        content.push({
-          type: 'image',
-          mediaType: img.mediaType,
-          data: img.data,
-          ...(img.name ? { name: img.name } : {}),
-        });
-      }
-    }
     return this.request<{
       ok: true;
       instanceId: string;
@@ -1290,14 +1328,7 @@ export class DshBridgeClient {
       result?: unknown;
     }>('session/send', {
       method: 'POST',
-      body: {
-        sessionId: params.sessionId,
-        content,
-        ...(params.mode ? { mode: params.mode } : {}),
-        ...(params.requestId ? { requestId: params.requestId } : {}),
-        ...(params.clientTimeZone ? { clientTimeZone: params.clientTimeZone } : {}),
-        ...(params.modelSelection ? { modelSelection: params.modelSelection } : {}),
-      },
+      body: buildSendMessageBody(params),
       signal: params.signal,
     });
   }

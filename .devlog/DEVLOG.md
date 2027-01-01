@@ -212,3 +212,14 @@
   4. 同步升级版本至 v0.2.5（Android `versionCode` 9），打包通用 APK、`arm64-v8a` APK 与宿主插件 ZIP 及 `.sha256`。
 - **验证** `tsc --noEmit`、App 100 项与宿主 43 项单测全部通过；Android API 35 KVM 模拟器隔离宿主实测确认：240 段流式输出上翻 0px 漂移、助手与用户消息原生选词/拖动扩选/复制栏正常且无焦点跳屏、压缩模式 PNG 自动识别为 `image/jpeg` 与原图多张 PNG 均通过真实 DSH `validateImageFile`。测试结束后已清理模拟器临时 CA 证书并恢复 `adb unroot`。
 - **关联文件** `app/src/core/chatScroll.ts`、`app/src/core/imageAttachment.ts`、`app/src/screens/ChatScreen.tsx`、`app/src/features/chat/hooks/useAttachments.ts`、`app/src/components/MessageRow.tsx`、`app/src/components/MarkdownText.tsx`、`app/src/components/MarkdownLite.tsx`、`app/src/components/ChatTable.tsx`、`app/src/components/DshUiBlock.tsx`、`app/src/components/SelectableContainer.tsx`、`app/android/app/src/main/java/com/frog755/dshnative/TetherSelectableContainer.kt`、`app/package.json`。
+
+## [2027-01-01] Tether 0.2.6 收尾修复 Remote 大图通道保护、滚动边界与气泡圆角
+
+- **背景/动机** 代码复查发现 v0.2.5 存在 5 处边界问题：Remote 通道 4 MiB 上限未纳入图片发送预算且超限时直接关闭共享通道、长按超过 250ms 自动跟随可能恢复、键盘收起反向补偿会被过期 `onScroll` 覆盖、回底 RAF 被触摸打断后 `jumpingToBottom` 可能滞留、自定义原生容器直接承载用户气泡样式导致圆角丢失，以及失败草稿合并附件未校验总字节预算。
+- **核心操作**
+  1. 在 `host-plugin/remote/stream.js` 与 `channel.js` 中对单条超限消息抛出 `DSH Remote 消息过大` 且保持共享通道存活；在 `app/src/core/imageAttachment.ts`、`client.ts`、`useAttachments.ts`、`ChatScreen.tsx` 中区分直连（12 MiB）与 Remote（4 MiB 含 RPC 封装）传输预算，覆盖选图、失败草稿合并、发前（不清空草稿）与传输层四重校验。
+  2. 在 `app/src/core/chatScroll.ts` 与 `ChatScreen.tsx` 中接入 `onTouchEnd`/`onTouchCancel` 真实触摸态与长按自动脱离、方向感知的 `pendingAnchorFrom`/`pendingAnchorTarget` 过期事件过滤、触摸中断即时退出 `jumpingToBottom` 以及超时主动收敛。
+  3. 调整 `MessageRow.tsx`，由原生 `View` 保留全部气泡圆角与边框样式，内嵌无样式 `SelectableContainer` 处理倒置列表焦点保护。
+  4. 升级版本至 v0.2.6（Android `versionCode` 10）并打包通用 APK、`arm64-v8a` APK 与宿主 ZIP。
+- **验证** `tsc --noEmit`、App 105 项与宿主 44 项单测通过；端到端 Noise IK Remote 加密通道实测确认小图通过且 3 MiB 超限拒收不中断共享通道；Android 15 KVM 模拟器实测确认用户气泡圆角恢复且选词无跳屏。
+- **关联文件** `host-plugin/remote/stream.js`、`host-plugin/remote/channel.js`、`app/src/core/imageAttachment.ts`、`app/src/core/client.ts`、`app/src/features/chat/hooks/useAttachments.ts`、`app/src/core/chatScroll.ts`、`app/src/screens/ChatScreen.tsx`、`app/src/components/MessageRow.tsx`、`app/test/chatScroll.test.ts`、`app/test/imageAttachment.test.ts`、`host-plugin/test/remote.test.mjs`。

@@ -210,3 +210,28 @@ test('a timed out probe replaces only an idle peer and leaves concurrent work in
   assert.equal(control.closed, true)
   assert.equal(client.channels.size, 0)
 })
+
+test('oversized outbound message rejects without closing shared Remote stream channel', async () => {
+  let shutdownCalled = 0
+  const frames = []
+  const stream = streamChannel({}, async packet => frames.push(packet), () => { shutdownCalled += 1 })
+  const received = []
+  stream.onmessage = message => received.push(message)
+
+  // Construct an envelope exceeding MAX_SECURE_MESSAGE_BYTES (4 MiB), matching a 3 MiB raw JPEG (~4 MiB Base64 + JSON).
+  const huge = envelope(randomUUID(), 'rpc.request', {
+    method: 'tether.request',
+    params: { method: 'POST', path: '/api/companion/v1/session/send', body: 'A'.repeat(4 * 1024 * 1024) },
+  })
+  assert.throws(() => stream.post(huge), /DSH Remote 消息过大/)
+  assert.equal(stream.closed, false)
+  assert.equal(shutdownCalled, 0)
+
+  // Shared channel remains healthy for subsequent messages / SSE frames.
+  const okMsg = envelope(randomUUID(), 'event', { text: 'still alive' })
+  stream.post(okMsg)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(frames.length, 1)
+  stream.receive(frames[0])
+  assert.deepEqual(received, [okMsg])
+})

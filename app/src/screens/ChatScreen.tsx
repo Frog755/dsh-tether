@@ -48,8 +48,10 @@ import {
   onListScroll,
   onListScrollBeginDrag,
   onListScrollEndDrag,
+  onListTouchEnd,
   onListTouchStart,
   onRequestScrollToBottom,
+  reconcileExpiredJump,
   shouldAutoScrollOnContentSizeChange,
   type ChatScrollState,
   type ScrollEffect,
@@ -513,6 +515,10 @@ export function ChatScreen({
       cancelAnimationFrame(scrollRafRef.current);
       scrollRafRef.current = null;
     }
+    if (jumpTimerRef.current !== null) {
+      clearTimeout(jumpTimerRef.current);
+      jumpTimerRef.current = null;
+    }
     overlay.resetAll();
     if (session.isDraft && !reduceMotion) {
       contentOpacity.value = 0;
@@ -603,6 +609,7 @@ export function ChatScreen({
   const listRef = useRef<FlatList<ChatDisplayMessage>>(null);
   const awayFromBottomRef = useRef(false);
   const scrollRafRef = useRef<number | null>(null);
+  const jumpTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scrollStateRef = useRef<ChatScrollState>(createChatScrollState());
   const lastSequenceRef = useRef(-1);
   const answerLayout = useRef<{ key: string; height: number; streaming: boolean } | null>(null);
@@ -614,6 +621,10 @@ export function ChatScreen({
     if (scrollRafRef.current !== null) {
       cancelAnimationFrame(scrollRafRef.current);
       scrollRafRef.current = null;
+    }
+    if (jumpTimerRef.current !== null) {
+      clearTimeout(jumpTimerRef.current);
+      jumpTimerRef.current = null;
     }
   }, []);
 
@@ -649,7 +660,7 @@ export function ChatScreen({
           ) {
             return;
           }
-        } else if (state.isDragging || state.isMomentum || state.followMode === 'detached') {
+        } else if (state.isTouching || state.isDragging || state.isMomentum || state.followMode === 'detached') {
           return;
         }
         listRef.current?.scrollToOffset({ offset: 0, animated: animated && !reduceMotion });
@@ -666,12 +677,20 @@ export function ChatScreen({
 
   const handleScrollToBottom = useCallback(() => {
     cancelPendingAutoScroll();
+    const now = Date.now();
     const effect = onRequestScrollToBottom(scrollStateRef.current, {
       reduceMotion: Boolean(reduceMotion),
-      now: Date.now(),
+      now,
     });
     applyScrollEffect(effect);
     scrollToBottomCoalesced(true, true);
+    const remainingMs = scrollStateRef.current.jumpUntil - now;
+    if (remainingMs > 0) {
+      jumpTimerRef.current = setTimeout(() => {
+        jumpTimerRef.current = null;
+        applyScrollEffect(reconcileExpiredJump(scrollStateRef.current, Date.now()));
+      }, remainingMs + 40);
+    }
   }, [applyScrollEffect, cancelPendingAutoScroll, reduceMotion, scrollToBottomCoalesced]);
 
   // Bridge callbacks between delivery & sync hooks via refs to keep hooks decoupled and cycle-free.
@@ -747,18 +766,49 @@ export function ChatScreen({
     return map;
   }, [delivery.outgoingList]);
 
-  // Send handler: clear composer immediately so user can edit next message without risk of overwrite (P0-02).
+  // Send handler: validate exact serialized payload budget first so over-limit sends keep draft/attachments intact.
   const handleSend = useCallback(() => {
     if (modelState.modelPending) return;
     const text = draft.input;
     const images = attach.attachments;
     if ((!text.trim() && images.length === 0) || delivery.sending) return;
+    const sizeCheck = client.validateSendMessagePayload(
+      {
+        sessionId: session.sessionId,
+        text: text.trim(),
+        images: images.map(img => ({
+          mediaType: img.mediaType,
+          data: img.data,
+          ...(img.name ? { name: img.name } : {}),
+        })),
+        mode: preferences.defaultSendMode,
+        requestId: '00000000-0000-4000-8000-000000000000',
+        clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        ...(modelState.activeModel ? { modelSelection: modelState.activeModel } : {}),
+      },
+      attach.originalImage,
+    );
+    if (!sizeCheck.ok) {
+      onSendError(sizeCheck.message);
+      return;
+    }
     draft.clearInputImmediate();
     attach.clearAttachments();
     const records = sync.syncRef.current.records;
     const afterSeq = records[records.length - 1]?.event?.seq ?? -1;
     void delivery.executeSend({ text, images, afterSeq });
-  }, [attach, delivery, draft, modelState.modelPending, sync.syncRef]);
+  }, [
+    attach,
+    client,
+    delivery,
+    draft,
+    modelState.activeModel,
+    modelState.modelPending,
+    onSendError,
+    preferences.defaultSendMode,
+    session.sessionId,
+    sync.syncRef,
+  ]);
 
   // Restore failed message to composer only on explicit user action; protect non-empty drafts!
   const handleEditFailedMessage = useCallback(
@@ -1175,6 +1225,16 @@ export function ChatScreen({
 
   const handleListTouchStart = useCallback(() => {
     const effect = onListTouchStart(scrollStateRef.current, Date.now());
+    applyScrollEffect(effect);
+  }, [applyScrollEffect]);
+
+  const handleListTouchEnd = useCallback(() => {
+    const effect = onListTouchEnd(scrollStateRef.current, Date.now());
+    applyScrollEffect(effect);
+  }, [applyScrollEffect]);
+
+  const handleListTouchCancel = useCallback(() => {
+    const effect = onListTouchEnd(scrollStateRef.current, Date.now(), { cancelled: true });
     applyScrollEffect(effect);
   }, [applyScrollEffect]);
 
@@ -1637,6 +1697,8 @@ export function ChatScreen({
                     }}
                     onLayout={e => handleViewportLayout(e.nativeEvent.layout.height)}
                     onTouchStart={handleListTouchStart}
+                    onTouchEnd={handleListTouchEnd}
+                    onTouchCancel={handleListTouchCancel}
                     onScrollBeginDrag={beginReading}
                     onScrollEndDrag={handleListScrollEndDrag}
                     onMomentumScrollBegin={handleListMomentumBegin}

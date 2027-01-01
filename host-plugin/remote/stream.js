@@ -23,11 +23,13 @@ export function streamChannel(peer, write, shutdown) {
     post(message) {
       if (this.closed) return
       const bytes = new TextEncoder().encode(JSON.stringify(message))
-      queued += bytes.length
-      if (bytes.length > MAX_SECURE_MESSAGE_BYTES || queued > MAX_SECURE_MESSAGE_BYTES * 2) {
-        this.close()
+      if (bytes.length > MAX_SECURE_MESSAGE_BYTES) {
         throw new Error('DSH Remote 消息过大')
       }
+      if (queued + bytes.length > MAX_SECURE_MESSAGE_BYTES * 2) {
+        throw new Error('DSH Remote 传输队列已满，请稍后重试')
+      }
+      queued += bytes.length
       const packet = new Uint8Array(bytes.length + 4)
       new DataView(packet.buffer).setUint32(0, bytes.length)
       packet.set(bytes, 4)

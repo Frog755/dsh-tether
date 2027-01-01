@@ -53,7 +53,11 @@ export class Channel {
   }
 
   post(message) {
-    const frames = this.codec.encode(utf8(JSON.stringify(message)))
+    const encoded = utf8(JSON.stringify(message))
+    if (encoded.byteLength > this.codec.maxMessageBytes) {
+      throw new Error('DSH Remote 消息过大')
+    }
+    const frames = this.codec.encode(encoded)
     for (const frame of frames) {
       const counter = Number(this.transport.sendingNonce())
       this.forward('relay', { counter, ciphertext: base64.encode(this.transport.sendVec(frame)) })

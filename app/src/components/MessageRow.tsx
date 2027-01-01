@@ -127,56 +127,58 @@ const TraceStepItem = React.memo(function TraceStepItem({
       </Pressable>
 
       {hasDetail && stepOpen ? (
-        <SelectableContainer style={[styles.traceDetailBox, { backgroundColor: theme.codeBg, borderColor: theme.divider }]}>
-          {showFull ? (
-            <ScrollView
-              nestedScrollEnabled
-              style={styles.detailScrollBox}
-              showsVerticalScrollIndicator
-            >
+        <View style={[styles.traceDetailBox, { backgroundColor: theme.codeBg, borderColor: theme.divider }]}>
+          <SelectableContainer style={styles.selectableContent}>
+            {showFull ? (
+              <ScrollView
+                nestedScrollEnabled
+                style={styles.detailScrollBox}
+                showsVerticalScrollIndicator
+              >
+                <Text
+                  selectable
+                  style={[styles.detailMonoText, { color: theme.textSecondary }]}
+                >
+                  {detail}
+                </Text>
+              </ScrollView>
+            ) : (
               <Text
                 selectable
+                numberOfLines={step.kind === 'thinking' ? 8 : 5}
                 style={[styles.detailMonoText, { color: theme.textSecondary }]}
               >
                 {detail}
               </Text>
-            </ScrollView>
-          ) : (
-            <Text
-              selectable
-              numberOfLines={step.kind === 'thinking' ? 8 : 5}
-              style={[styles.detailMonoText, { color: theme.textSecondary }]}
-            >
-              {detail}
-            </Text>
-          )}
-          <View style={[styles.detailActionBar, { borderTopColor: theme.divider }]}>
-            {longDetail ? (
+            )}
+            <View style={[styles.detailActionBar, { borderTopColor: theme.divider }]}>
+              {longDetail ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={showFull ? `收起${step.title}全文` : `展开${step.title}全文`}
+                  accessibilityState={{ expanded: showFull }}
+                  onPress={() => setShowFull(v => !v)}
+                  style={({ pressed }) => [styles.inlineActionBtn, { opacity: pressed ? 0.65 : 1 }]}
+                >
+                  <Text style={[styles.inlineActionText, { color: theme.accent }]}>
+                    {showFull ? '收起全文' : '展开全文'}
+                  </Text>
+                </Pressable>
+              ) : (
+                <View style={{ flex: 1 }} />
+              )}
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel={showFull ? `收起${step.title}全文` : `展开${step.title}全文`}
-                accessibilityState={{ expanded: showFull }}
-                onPress={() => setShowFull(v => !v)}
+                accessibilityLabel={`复制${step.title}详情`}
+                onPress={() => onCopy(detail, '已复制详情')}
                 style={({ pressed }) => [styles.inlineActionBtn, { opacity: pressed ? 0.65 : 1 }]}
               >
-                <Text style={[styles.inlineActionText, { color: theme.accent }]}>
-                  {showFull ? '收起全文' : '展开全文'}
-                </Text>
+                <DshIcon name="Copy" size={14} color={theme.accent} />
+                <Text style={[styles.inlineActionText, { color: theme.accent }]}>复制</Text>
               </Pressable>
-            ) : (
-              <View style={{ flex: 1 }} />
-            )}
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={`复制${step.title}详情`}
-              onPress={() => onCopy(detail, '已复制详情')}
-              style={({ pressed }) => [styles.inlineActionBtn, { opacity: pressed ? 0.65 : 1 }]}
-            >
-              <DshIcon name="Copy" size={14} color={theme.accent} />
-              <Text style={[styles.inlineActionText, { color: theme.accent }]}>复制</Text>
-            </Pressable>
-          </View>
-        </SelectableContainer>
+            </View>
+          </SelectableContainer>
+        </View>
       ) : null}
     </View>
   );
@@ -209,7 +211,7 @@ export const MessageRow = React.memo(function MessageRow({
     const userLineHeight = Math.round(fontSize * 1.55);
     return (
       <View style={[styles.userMsgBlock, { maxWidth: userBubbleMaxWidth }]}>
-        <SelectableContainer
+        <View
           accessibilityState={{ busy: Boolean(item.pending) }}
           style={[
             styles.userBubble,
@@ -220,13 +222,15 @@ export const MessageRow = React.memo(function MessageRow({
             },
           ]}
         >
-          <Text
-            selectable
-            style={{ color: theme.userText, fontSize, lineHeight: userLineHeight }}
-          >
-            {item.text}
-          </Text>
-        </SelectableContainer>
+          <SelectableContainer>
+            <Text
+              selectable
+              style={{ color: theme.userText, fontSize, lineHeight: userLineHeight }}
+            >
+              {item.text}
+            </Text>
+          </SelectableContainer>
+        </View>
         <View style={styles.userActionRow}>
           {item.failed ? (
             <View style={styles.statusMetaRow} accessible accessibilityRole="alert" accessibilityLabel="消息发送失败">
@@ -369,64 +373,66 @@ export const MessageRow = React.memo(function MessageRow({
         </Pressable>
 
         {toolExpanded && detailText ? (
-          <SelectableContainer style={[styles.toolDetailWrap, { borderTopColor: theme.divider }]}>
-            <View style={styles.detailActionBar}>
-              {longToolText ? (
+          <View style={[styles.toolDetailWrap, { borderTopColor: theme.divider }]}>
+            <SelectableContainer style={styles.selectableContent}>
+              <View style={styles.detailActionBar}>
+                {longToolText ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={toolShowFull ? '收起工具全文' : '展开工具全文'}
+                    accessibilityState={{ expanded: toolShowFull }}
+                    onPress={() => setToolShowFull(v => !v)}
+                    style={({ pressed }) => [styles.inlineActionBtn, { opacity: pressed ? 0.65 : 1 }]}
+                  >
+                    <Text style={[styles.inlineActionText, { color: theme.accent }]}>
+                      {toolShowFull ? '收起全文' : '展开全文'}
+                    </Text>
+                  </Pressable>
+                ) : (
+                  <View style={{ flex: 1 }} />
+                )}
                 <Pressable
                   accessibilityRole="button"
-                  accessibilityLabel={toolShowFull ? '收起工具全文' : '展开工具全文'}
-                  accessibilityState={{ expanded: toolShowFull }}
-                  onPress={() => setToolShowFull(v => !v)}
+                  accessibilityLabel="复制工具详情"
+                  onPress={() => onCopy(detailText, '已复制工具详情')}
                   style={({ pressed }) => [styles.inlineActionBtn, { opacity: pressed ? 0.65 : 1 }]}
                 >
-                  <Text style={[styles.inlineActionText, { color: theme.accent }]}>
-                    {toolShowFull ? '收起全文' : '展开全文'}
-                  </Text>
+                  <DshIcon name="Copy" size={14} color={theme.accent} />
+                  <Text style={[styles.inlineActionText, { color: theme.accent }]}>复制详情</Text>
                 </Pressable>
-              ) : (
-                <View style={{ flex: 1 }} />
-              )}
+              </View>
+              <ScrollView
+                nestedScrollEnabled
+                showsVerticalScrollIndicator
+                style={[
+                  styles.toolBodyScroll,
+                  {
+                    backgroundColor: theme.codeBg,
+                    maxHeight: toolShowFull ? 440 : 200,
+                  },
+                ]}
+              >
+                <Text
+                  selectable
+                  style={[styles.toolBodyText, { color: theme.textSecondary }]}
+                >
+                  {detailText}
+                </Text>
+              </ScrollView>
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="复制工具详情"
-                onPress={() => onCopy(detailText, '已复制工具详情')}
-                style={({ pressed }) => [styles.inlineActionBtn, { opacity: pressed ? 0.65 : 1 }]}
+                accessibilityLabel="收起工具详情"
+                onPress={() => onToggleTool(item.id)}
+                style={({ pressed }) => [
+                  styles.collapseFooterBtn,
+                  { borderTopColor: theme.divider, marginTop: 8, opacity: pressed ? 0.65 : 1 },
+                ]}
               >
-                <DshIcon name="Copy" size={14} color={theme.accent} />
-                <Text style={[styles.inlineActionText, { color: theme.accent }]}>复制详情</Text>
+                <DshIcon name="ChevronUp" size={15} color={theme.accent} />
+                <Text style={[styles.collapseFooterText, { color: theme.accent }]}>收起详情</Text>
               </Pressable>
-            </View>
-            <ScrollView
-              nestedScrollEnabled
-              showsVerticalScrollIndicator
-              style={[
-                styles.toolBodyScroll,
-                {
-                  backgroundColor: theme.codeBg,
-                  maxHeight: toolShowFull ? 440 : 200,
-                },
-              ]}
-            >
-              <Text
-                selectable
-                style={[styles.toolBodyText, { color: theme.textSecondary }]}
-              >
-                {detailText}
-              </Text>
-            </ScrollView>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="收起工具详情"
-              onPress={() => onToggleTool(item.id)}
-              style={({ pressed }) => [
-                styles.collapseFooterBtn,
-                { borderTopColor: theme.divider, marginTop: 8, opacity: pressed ? 0.65 : 1 },
-              ]}
-            >
-              <DshIcon name="ChevronUp" size={15} color={theme.accent} />
-              <Text style={[styles.collapseFooterText, { color: theme.accent }]}>收起详情</Text>
-            </Pressable>
-          </SelectableContainer>
+            </SelectableContainer>
+          </View>
         ) : null}
       </View>
     );

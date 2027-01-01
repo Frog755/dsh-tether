@@ -4,21 +4,31 @@ import * as DocumentPicker from 'expo-document-picker';
 import type { DshBridgeClient } from '../../../core/client.ts';
 import {
   MAX_IMAGE_ATTACHMENTS,
+  getUploadFileMaxBytes,
+  mergeImageAttachmentsWithBudget,
   prepareImageAttachment,
   totalAttachmentsBase64Bytes,
 } from '../../../core/imageAttachment.ts';
 import type { ImageAttachment } from '../../../core/types.ts';
 
 export { MAX_IMAGE_ATTACHMENTS };
-const MAX_UPLOAD_FILE_BYTES = 8 * 1024 * 1024; // Match the host limit before Base64 expansion.
 
-function formatImageRejectReason(reason: 'empty' | 'unsupported-format' | 'too-large', originalImage: boolean): string {
+function formatImageRejectReason(
+  reason: 'empty' | 'unsupported-format' | 'too-large',
+  originalImage: boolean,
+  isRemote: boolean,
+): string {
   if (reason === 'unsupported-format') {
     return originalImage
       ? '不支持的图片格式，请切换为“压缩”模式或选择 JPG/PNG/WebP/GIF 图片'
       : '不支持的图片格式，请选择 JPG/PNG/WebP/GIF 图片';
   }
   if (reason === 'too-large') {
+    if (isRemote) {
+      return originalImage
+        ? '当前通过 DSH Remote 连接，图片总大小超过单次发送上限（约 2.8 MB），请切换“压缩”模式或减少图片数量'
+        : '当前通过 DSH Remote 连接，图片总大小超过单次发送上限（约 2.8 MB），请减少图片数量';
+    }
     return originalImage
       ? '图片总大小超过单次发送上限（约 8 MB），请切换“压缩”模式或减少图片数量'
       : '图片总大小超过单次发送上限（约 8 MB），请减少图片数量';
@@ -77,13 +87,23 @@ export function useAttachments({
     setAttachments(next.slice(0, MAX_IMAGE_ATTACHMENTS));
   }, []);
 
-  const mergeAttachments = useCallback((incoming: ImageAttachment[]) => {
-    setAttachments(prev => {
-      const remaining = MAX_IMAGE_ATTACHMENTS - prev.length;
-      if (remaining <= 0) return prev;
-      return [...prev, ...incoming.slice(0, remaining)];
-    });
-  }, []);
+  const mergeAttachments = useCallback(
+    (incoming: ImageAttachment[]) => {
+      const isRemote = client.isRemoteTransport();
+      const result = mergeImageAttachmentsWithBudget(attachmentsRef.current, incoming, { isRemote });
+      if (result.addedCount > 0) {
+        setAttachments(result.merged);
+      }
+      if (result.skippedSizeLimit > 0) {
+        onError(
+          `部分图片未合并（${result.skippedSizeLimit} 张）：${formatImageRejectReason('too-large', originalImage, isRemote)}`,
+        );
+      } else if (result.skippedCountLimit > 0) {
+        onToast(`最多添加 ${MAX_IMAGE_ATTACHMENTS} 张图片，已跳过超出数量的图片`);
+      }
+    },
+    [client, onError, onToast, originalImage],
+  );
 
   const handleTakePhoto = useCallback(async () => {
     if (attachmentsRef.current.length >= MAX_IMAGE_ATTACHMENTS) {
@@ -110,15 +130,17 @@ export function useAttachments({
         onToast(`最多添加 ${MAX_IMAGE_ATTACHMENTS} 张图片`);
         return;
       }
+      const isRemote = client.isRemoteTransport();
       const prepared = prepareImageAttachment(asset, {
         existingBase64Bytes: totalAttachmentsBase64Bytes(attachmentsRef.current),
         fallbackPrefix: 'photo',
+        isRemote,
       });
       if (!prepared.ok) {
         onError(
           prepared.reason === 'empty'
             ? '读取照片数据失败'
-            : formatImageRejectReason(prepared.reason, originalImage),
+            : formatImageRejectReason(prepared.reason, originalImage, isRemote),
         );
         return;
       }
@@ -129,7 +151,7 @@ export function useAttachments({
       if (capturedEpoch !== epochRef.current) return;
       onError(err instanceof Error ? err.message : '拍照失败');
     }
-  }, [onError, onToast, originalImage]);
+  }, [client, onError, onToast, originalImage]);
 
   const handlePickMedia = useCallback(async () => {
     const remainingBefore = MAX_IMAGE_ATTACHMENTS - attachmentsRef.current.length;
@@ -159,6 +181,7 @@ export function useAttachments({
         onToast(`最多添加 ${MAX_IMAGE_ATTACHMENTS} 张图片`);
         return;
       }
+      const isRemote = client.isRemoteTransport();
       const valid: ImageAttachment[] = [];
       let runningBytes = totalAttachmentsBase64Bytes(attachmentsRef.current);
       let firstReject: 'empty' | 'unsupported-format' | 'too-large' | null = null;
@@ -173,6 +196,7 @@ export function useAttachments({
         const prepared = prepareImageAttachment(asset, {
           existingBase64Bytes: runningBytes,
           fallbackPrefix: 'image',
+          isRemote,
         });
         if (!prepared.ok) {
           rejectedCount += 1;
@@ -185,7 +209,7 @@ export function useAttachments({
 
       if (valid.length === 0) {
         if (firstReject) {
-          onError(formatImageRejectReason(firstReject, originalImage));
+          onError(formatImageRejectReason(firstReject, originalImage, isRemote));
         }
         return;
       }
@@ -193,7 +217,7 @@ export function useAttachments({
       setAttachments(prev => [...prev, ...valid].slice(0, MAX_IMAGE_ATTACHMENTS));
       if (rejectedCount > 0 && firstReject) {
         onError(
-          `已添加 ${valid.length} 张图片，另有 ${rejectedCount} 张未添加：${formatImageRejectReason(firstReject, originalImage)}`,
+          `已添加 ${valid.length} 张图片，另有 ${rejectedCount} 张未添加：${formatImageRejectReason(firstReject, originalImage, isRemote)}`,
         );
       } else if (overflowCount > 0) {
         onToast(`已添加 ${valid.length} 张图片（已达 ${MAX_IMAGE_ATTACHMENTS} 张上限）`);
@@ -204,7 +228,7 @@ export function useAttachments({
       if (capturedEpoch !== epochRef.current) return;
       onError(err instanceof Error ? err.message : '选择图片失败');
     }
-  }, [onError, onToast, originalImage]);
+  }, [client, onError, onToast, originalImage]);
 
   const handlePickFile = useCallback(async () => {
     if (!sessionCwd) {
@@ -217,9 +241,12 @@ export function useAttachments({
       if (capturedEpoch !== epochRef.current) return;
       if (res.canceled || !res.assets?.length) return;
       const asset = res.assets[0];
-      if (typeof asset.size === 'number' && asset.size > MAX_UPLOAD_FILE_BYTES) {
+      const isRemote = client.isRemoteTransport();
+      const maxUploadBytes = getUploadFileMaxBytes(isRemote);
+      const maxMbLabel = isRemote ? '2.8 MB（DSH Remote 上限）' : '8 MB';
+      if (typeof asset.size === 'number' && asset.size > maxUploadBytes) {
         const mb = (asset.size / (1024 * 1024)).toFixed(1);
-        onError(`文件过大（${mb} MB），单次上传上限为 8 MB`);
+        onError(`文件过大（${mb} MB），当前连接单次上传上限为 ${maxMbLabel}`);
         return;
       }
       uploadAbortRef.current?.abort();
@@ -230,9 +257,9 @@ export function useAttachments({
       const response = await fetch(asset.uri, { signal: ac.signal });
       if (capturedEpoch !== epochRef.current || ac.signal.aborted) return;
       const blob = await response.blob();
-      if (blob.size > MAX_UPLOAD_FILE_BYTES) {
+      if (blob.size > maxUploadBytes) {
         const mb = (blob.size / (1024 * 1024)).toFixed(1);
-        onError(`文件过大（${mb} MB），单次上传上限为 8 MB`);
+        onError(`文件过大（${mb} MB），当前连接单次上传上限为 ${maxMbLabel}`);
         return;
       }
       const base64 = await new Promise<string>((resolve, reject) => {
